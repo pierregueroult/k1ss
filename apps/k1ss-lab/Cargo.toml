@@ -1,0 +1,6 @@
+[package]
+name = "k1ss-lab"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
