@@ -1,4 +1,6 @@
 mod m20261205_000001_create_settings;
+mod m20261205_000002_create_auth_tables;
+mod m20261205_000003_drop_settings;
 
 use sea_orm_migration::prelude::*;
 
@@ -7,6 +9,10 @@ pub(super) struct Migrator;
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(m20261205_000001_create_settings::Migration)]
+        vec![
+            Box::new(m20261205_000001_create_settings::Migration),
+            Box::new(m20261205_000002_create_auth_tables::Migration),
+            Box::new(m20261205_000003_drop_settings::Migration),
+        ]
     }
 }

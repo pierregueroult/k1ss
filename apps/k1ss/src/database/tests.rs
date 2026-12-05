@@ -1,6 +1,6 @@
 use super::*;
-use crate::database::entity::setting;
-use sea_orm::{ActiveValue::Set, EntityTrait, sqlx};
+use crate::database::entity::user;
+use sea_orm::{ActiveValue::Set, ConnectionTrait, EntityTrait, sqlx};
 
 #[tokio::test]
 async fn pool_configures_each_sqlite_connection() -> Result<()> {
@@ -34,25 +34,30 @@ async fn pool_configures_each_sqlite_connection() -> Result<()> {
 }
 
 #[tokio::test]
-async fn migration_creates_database_and_preserves_settings_on_reopen() -> Result<()> {
+async fn migration_creates_database_and_preserves_users_on_reopen() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("k1ss.db");
     let database = open(&path).await?;
     assert!(path.is_file());
-    setting::Entity::insert(setting::ActiveModel {
-        key: Set("test".to_owned()),
-        value: Set("persisted".to_owned()),
+    let now = sea_orm::prelude::DateTimeUtc::UNIX_EPOCH;
+    user::Entity::insert(user::ActiveModel {
+        id: Set("test".to_owned()),
+        name: Set("Test user".to_owned()),
+        email: Set("test@example.com".to_owned()),
+        email_verified: Set(false),
+        created_at: Set(now),
+        updated_at: Set(now),
     })
     .exec(&database)
     .await?;
     database.close().await?;
 
     let database = open(&path).await?;
-    let setting = setting::Entity::find_by_id("test")
+    let user = user::Entity::find_by_id("test")
         .one(&database)
         .await?
-        .context("Setting missing after reopening database")?;
-    assert_eq!(setting.value, "persisted");
+        .context("User missing after reopening database")?;
+    assert_eq!(user.email, "test@example.com");
     database.close().await?;
     Ok(())
 }
@@ -64,5 +69,86 @@ async fn connection_fails_when_database_path_is_a_directory() -> Result<()> {
         .await
         .expect_err("Expected SQLite to reject a directory");
     assert!(error.to_string().contains("Failed to open SQLite database"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn auth_migration_upgrades_and_rolls_back_an_existing_database() -> Result<()> {
+    use crate::database::migration::Migrator;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("k1ss.db");
+    let existing = Database::connect(format!("sqlite://{}?mode=rwc", path.display())).await?;
+    Migrator::up(&existing, Some(1)).await?;
+    existing
+        .execute_unprepared("INSERT INTO settings (key, value) VALUES ('test', 'persisted')")
+        .await?;
+    existing.close().await?;
+
+    let database = open(&path).await?;
+    let pool = database.get_sqlite_connection_pool();
+    let settings_exist: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'settings')",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert!(!settings_exist);
+
+    for statement in [
+        "INSERT INTO user VALUES ('u', 'User', 'test@example.com', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        "INSERT INTO session (id, userId, token, expiresAt, createdAt, updatedAt)
+         VALUES ('s', 'u', 'token', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        "INSERT INTO account (id, userId, accountId, providerId, createdAt, updatedAt)
+         VALUES ('a', 'u', 'u', 'credential', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        "INSERT INTO verification VALUES ('v', 'test@example.com', 'value', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+    ] {
+        sqlx::query(statement).execute(pool).await?;
+    }
+
+    let user = user::Entity::find_by_id("u")
+        .one(&database)
+        .await?
+        .context("Auth user missing after insert")?;
+    assert!(user.email_verified);
+
+    for statement in [
+        "INSERT INTO user VALUES ('other', 'User', 'test@example.com', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        "INSERT INTO session (id, userId, token, expiresAt, createdAt, updatedAt)
+         VALUES ('duplicate', 'u', 'token', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        "INSERT INTO session (id, userId, token, expiresAt, createdAt, updatedAt)
+         VALUES ('orphan', 'missing', 'new', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        "INSERT INTO account (id, userId, accountId, providerId, createdAt, updatedAt)
+         VALUES ('orphan', 'missing', 'missing', 'credential', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        "INSERT INTO account (id, userId, accountId, providerId, createdAt, updatedAt)
+         VALUES ('invalid', 'u', 'other', 'credential', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+    ] {
+        let error = sqlx::query(statement)
+            .execute(pool)
+            .await
+            .expect_err("Expected auth constraint violation");
+        assert!(error.to_string().contains("constraint failed"), "{error}");
+    }
+
+    Migrator::down(&database, Some(1)).await?;
+    let settings: i64 = sqlx::query_scalar("SELECT count(*) FROM settings")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(settings, 0);
+    assert!(
+        user::Entity::find_by_id("u")
+            .one(&database)
+            .await?
+            .is_some()
+    );
+
+    Migrator::down(&database, Some(1)).await?;
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table'
+         AND name IN ('user', 'session', 'account', 'verification')",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(tables, 0);
+    database.close().await?;
     Ok(())
 }
