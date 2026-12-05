@@ -5,6 +5,8 @@ mod commands;
 #[cfg(any(target_os = "linux", test))]
 mod config;
 #[cfg(target_os = "linux")]
+mod database;
+#[cfg(target_os = "linux")]
 mod http;
 #[cfg(target_os = "linux")]
 mod path;

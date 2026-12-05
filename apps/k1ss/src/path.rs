@@ -9,7 +9,6 @@ pub(crate) fn config_file() -> PathBuf {
     Path::new(CONFIG_DIR).join("config.toml")
 }
 
-#[expect(dead_code)]
 pub(crate) fn database_file() -> PathBuf {
     Path::new(DATA_DIR).join("k1ss.db")
 }

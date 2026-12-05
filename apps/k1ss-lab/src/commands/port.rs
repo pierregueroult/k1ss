@@ -7,18 +7,20 @@ use std::{
 };
 
 const ADDRESS: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5477));
+const HEALTH_PATH: &str = "/api/health";
 
 pub(super) fn check() -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         match probe() {
             Ok(()) => {
-                println!("k1ss is healthy at http://{ADDRESS}/health");
+                println!("k1ss is healthy at http://{ADDRESS}{HEALTH_PATH}");
                 return Ok(());
             }
             Err(error) if Instant::now() >= deadline => {
-                return Err(error)
-                    .with_context(|| format!("Health check failed at http://{ADDRESS}/health"));
+                return Err(error).with_context(|| {
+                    format!("Health check failed at http://{ADDRESS}{HEALTH_PATH}")
+                });
             }
             Err(_) => thread::sleep(Duration::from_millis(250)),
         }
@@ -32,7 +34,7 @@ fn probe() -> Result<()> {
     connection.set_write_timeout(Some(timeout))?;
     write!(
         connection,
-        "GET /health HTTP/1.1\r\nHost: {ADDRESS}\r\nConnection: close\r\n\r\n"
+        "GET {HEALTH_PATH} HTTP/1.1\r\nHost: {ADDRESS}\r\nConnection: close\r\n\r\n"
     )?;
     let mut response = String::new();
     connection.take(4096).read_to_string(&mut response)?;
@@ -40,8 +42,14 @@ fn probe() -> Result<()> {
         .split_once("\r\n\r\n")
         .context("Incomplete HTTP response")?;
     ensure!(
-        headers.starts_with("HTTP/1.1 200 ") && body == "k1ss ok\n",
-        "Unexpected HTTP response"
+        headers.starts_with("HTTP/1.1 200 "),
+        "Unexpected HTTP status"
+    );
+    let health: serde_json::Value =
+        serde_json::from_str(body).context("Invalid health response")?;
+    ensure!(
+        health["status"].as_str() == Some("ok"),
+        "Unexpected health response"
     );
     Ok(())
 }

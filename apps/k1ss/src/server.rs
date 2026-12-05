@@ -1,11 +1,11 @@
-use anyhow::{Context, Result};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     server::graceful::GracefulShutdown,
     service::TowerToHyperService,
 };
-use std::{net::SocketAddr, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
+use thiserror::Error;
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -15,17 +15,50 @@ use tokio::{
 
 const MAX_CONNECTIONS: usize = 128;
 
+#[derive(Debug, Error)]
+pub(crate) enum ServerError {
+    #[error("Failed to register {signal} handler")]
+    Signal {
+        signal: &'static str,
+        #[source]
+        source: io::Error,
+    },
+    #[error("Failed to bind {address}")]
+    Bind {
+        address: SocketAddr,
+        #[source]
+        source: io::Error,
+    },
+    #[error(transparent)]
+    OpenDatabase(anyhow::Error),
+    #[error("Failed to notify systemd that k1ss is ready")]
+    NotifyReady(#[source] io::Error),
+    #[error("Failed to accept a connection")]
+    Accept(#[source] io::Error),
+    #[error("SQLite shutdown timed out")]
+    DatabaseShutdownTimeout(#[source] tokio::time::error::Elapsed),
+    #[error("Failed to close SQLite database")]
+    CloseDatabase(#[source] sea_orm::DbErr),
+}
+
 #[tokio::main(flavor = "current_thread")]
-pub(crate) async fn run(address: SocketAddr) -> Result<()> {
-    let router = crate::http::router();
-    let mut terminate =
-        signal(SignalKind::terminate()).context("Failed to register SIGTERM handler")?;
-    let mut interrupt =
-        signal(SignalKind::interrupt()).context("Failed to register SIGINT handler")?;
+pub(crate) async fn run(address: SocketAddr) -> Result<(), ServerError> {
+    let mut terminate = signal(SignalKind::terminate()).map_err(|source| ServerError::Signal {
+        signal: "SIGTERM",
+        source,
+    })?;
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|source| ServerError::Signal {
+        signal: "SIGINT",
+        source,
+    })?;
     let listener = TcpListener::bind(address)
         .await
-        .with_context(|| format!("Failed to bind {address}"))?;
-    crate::service::notify_ready()?;
+        .map_err(|source| ServerError::Bind { address, source })?;
+    let database = crate::database::open(&crate::path::database_file())
+        .await
+        .map_err(ServerError::OpenDatabase)?;
+    let router = crate::http::router(database.clone());
+    crate::service::notify_ready().map_err(ServerError::NotifyReady)?;
     println!("k1ss listening on {address}");
 
     let mut http = http1::Builder::new();
@@ -45,7 +78,7 @@ pub(crate) async fn run(address: SocketAddr) -> Result<()> {
                 }
             }
             connection = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let (stream, _) = connection.context("Failed to accept a connection")?;
+                let (stream, _) = connection.map_err(ServerError::Accept)?;
                 let service = TowerToHyperService::new(router.clone());
                 let connection = http.serve_connection(TokioIo::new(stream), service);
                 let connection = graceful.watch(connection);
@@ -65,5 +98,10 @@ pub(crate) async fn run(address: SocketAddr) -> Result<()> {
         connections.abort_all();
     }
     while connections.join_next().await.is_some() {}
+    drop(router);
+    timeout(Duration::from_secs(3), database.close())
+        .await
+        .map_err(ServerError::DatabaseShutdownTimeout)?
+        .map_err(ServerError::CloseDatabase)?;
     Ok(())
 }

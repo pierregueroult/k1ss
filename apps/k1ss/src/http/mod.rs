@@ -1,10 +1,11 @@
+mod api;
 mod dashboard;
-mod health;
 
 use axum::Router;
+use sea_orm::DatabaseConnection;
 
-pub(crate) fn router() -> Router {
+pub(crate) fn router(database: DatabaseConnection) -> Router {
     Router::new()
-        .merge(health::routes())
+        .nest("/api", api::routes(database))
         .merge(dashboard::routes())
 }

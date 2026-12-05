@@ -9,12 +9,7 @@ use crate::config::Config;
 #[cfg(target_os = "linux")]
 pub(crate) fn run() -> Result<Config> {
     use crate::path;
-    for directory in [
-        path::CONFIG_DIR,
-        path::DATA_DIR,
-        path::CACHE_DIR,
-        path::RUNTIME_DIR,
-    ] {
+    for directory in [path::CONFIG_DIR, path::CACHE_DIR, path::RUNTIME_DIR] {
         fs::create_dir_all(directory)
             .with_context(|| format!("Failed to prepare directory {directory}"))?;
     }
