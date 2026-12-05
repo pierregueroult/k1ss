@@ -32,6 +32,12 @@ export const createUserSchema = z.object({
   password: newPassword,
   role: assignableRoleSchema,
 })
+export const managedUserSchema = createUserSchema.extend({
+  role: roleSchema,
+  password: newPassword.optional(),
+  revokeSessions: z.boolean(),
+})
+
 export const changePasswordSchema = z.object({
   currentPassword: password,
   newPassword,

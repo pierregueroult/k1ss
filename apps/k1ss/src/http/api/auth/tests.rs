@@ -84,7 +84,7 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::CREATED);
-    let (member_cookie, _) = sign_in(&router, "member@example.test", PASSWORD).await?;
+    let (member_cookie, member) = sign_in(&router, "member@example.test", PASSWORD).await?;
 
     let (status, _, _) = send(
         &router,
@@ -117,6 +117,133 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     )
     .await?;
     assert_eq!(response["user"]["role"], "owner");
+
+    let member_path = format!("/api/users/{}", member["user"]["id"].as_str().unwrap());
+    let owner_path = format!("/api/users/{}", owner["user"]["id"].as_str().unwrap());
+    let edit = json!({
+        "name": "Edited member", "email": "edited@example.test", "role": "admin",
+        "password": NEW_PASSWORD
+    });
+    let (status, _, users) = send(
+        &router,
+        Method::GET,
+        "/api/users",
+        Some(&admin_cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let users = users.as_array().unwrap();
+    assert_eq!(users.len(), 3);
+    assert!(users.iter().all(|user| user.get("password").is_none()));
+
+    for (method, path, body) in [
+        (Method::GET, "/api/users", None),
+        (Method::PATCH, member_path.as_str(), Some(edit.clone())),
+        (Method::DELETE, member_path.as_str(), None),
+    ] {
+        let (status, _, _) = send(&router, method, path, Some(&member_cookie), None, body).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    for (method, body) in [(Method::PATCH, Some(edit.clone())), (Method::DELETE, None)] {
+        let (status, _, _) = send(
+            &router,
+            method,
+            &owner_path,
+            Some(&admin_cookie),
+            None,
+            body,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    let (status, _, _) = send(
+        &router,
+        Method::PATCH,
+        &member_path,
+        Some(&admin_cookie),
+        Some("https://evil.example.test"),
+        Some(edit.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, updated) = send(
+        &router,
+        Method::PATCH,
+        &member_path,
+        Some(&admin_cookie),
+        None,
+        Some(edit),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["role"], "admin");
+    assert_eq!(updated["email"], "edited@example.test");
+    let (_, _, response) = send(
+        &router,
+        Method::GET,
+        "/api/auth/get-session",
+        Some(&member_cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert!(response.is_null());
+
+    let (edited_cookie, _) = sign_in(&router, "edited@example.test", NEW_PASSWORD).await?;
+    let (status, _, _) = send(
+        &router,
+        Method::DELETE,
+        &member_path,
+        Some(&edited_cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(
+        &router,
+        Method::DELETE,
+        &member_path,
+        Some(&admin_cookie),
+        Some("https://evil.example.test"),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(
+        &router,
+        Method::DELETE,
+        &member_path,
+        Some(&admin_cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, response) = send(
+        &router,
+        Method::GET,
+        "/api/auth/get-session",
+        Some(&edited_cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert!(response.is_null());
+    let (status, _, _) = send(
+        &router,
+        Method::DELETE,
+        &member_path,
+        Some(&admin_cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (other_cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
     let (status, _, _) = send(

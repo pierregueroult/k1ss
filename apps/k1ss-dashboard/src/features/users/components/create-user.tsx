@@ -5,16 +5,18 @@ import { Field, FieldError, FieldGroup, FieldLabel } from '@k1ss/components/fiel
 import { NativeSelect, NativeSelectOption } from '@k1ss/components/native-select'
 import { useMutation } from '@tanstack/react-query'
 import type { FormEvent } from 'react'
-import { authApi } from '../api'
-import { RequestError, TextField } from './forms'
-import { formText, useValidation } from '../hooks/validation'
-import { useCheckSession } from '../hooks/identity'
-import { createUserSchema } from '../schemas'
+import { usersApi } from '../api'
+import { useRefreshUsers } from '../hooks/queries'
+import { RequestError, TextField } from '../../auth/components/forms'
+import { formText, useValidation } from '../../auth/hooks/validation'
+import { useCheckSession } from '../../auth/hooks/identity'
+import { createUserSchema } from '../../auth/schemas'
 
 export function CreateUser() {
   const { errors, validate } = useValidation()
   const checkSession = useCheckSession()
-  const mutation = useMutation({ mutationFn: authApi.createUser, onError: checkSession, gcTime: 0 })
+  const refreshUsers = useRefreshUsers()
+  const mutation = useMutation({ mutationFn: usersApi.create, onError: checkSession, onSuccess: refreshUsers, gcTime: 0 })
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()

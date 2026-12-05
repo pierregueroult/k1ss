@@ -66,7 +66,9 @@ pub(crate) async fn sign_in(
     };
     let result = sqlx::query(
         "INSERT INTO session (id, userId, token, expiresAt, userAgent, createdAt, updatedAt)
-         SELECT ?, userId, ?, ?, ?, ?, ? FROM account WHERE id = ? AND password = ?",
+         SELECT ?, account.userId, ?, ?, ?, ?, ? FROM account
+         JOIN user ON user.id = account.userId
+         WHERE account.id = ? AND account.password = ? AND user.email = ? AND user.role = ?",
     )
     .bind(&session.id)
     .bind(&session.token)
@@ -76,6 +78,8 @@ pub(crate) async fn sign_in(
     .bind(session.updated_at)
     .bind(account.id)
     .bind(hash)
+    .bind(&user.email)
+    .bind(&user.role)
     .execute(database.get_sqlite_connection_pool())
     .await
     .map_err(AuthError::internal)?;

@@ -1,10 +1,11 @@
 pub(crate) mod owner;
 mod password;
 pub(crate) mod sessions;
+pub(crate) mod users;
 
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    QueryFilter, SqlErr, TransactionTrait, prelude::DateTimeUtc,
+    QueryFilter, SqlErr, prelude::DateTimeUtc,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -19,6 +20,8 @@ pub(crate) enum AuthError {
     Unauthorized,
     #[error("Access denied")]
     Forbidden,
+    #[error("User not found")]
+    NotFound,
     #[error("Email already exists")]
     Conflict,
     #[error("Authentication is busy, please retry")]
@@ -64,22 +67,6 @@ impl Role {
     }
 }
 
-pub(crate) async fn create_user(
-    database: &DatabaseConnection,
-    name: String,
-    email: String,
-    password: String,
-    role: Role,
-) -> Result<user::Model, AuthError> {
-    let (name, email) = normalize_user(name, email)?;
-    password::validate(&password)?;
-    let hash = password::hash_async(password).await?;
-    let transaction = database.begin().await?;
-    let user = insert_user(&transaction, name, email, hash, role).await?;
-    transaction.commit().await?;
-    Ok(user)
-}
-
 fn normalize_user(name: String, email: String) -> Result<(String, String), AuthError> {
     let name = normalize_name(&name)?;
     let email = email.trim().to_ascii_lowercase();
@@ -123,10 +110,7 @@ async fn insert_user(
     })
     .exec_with_returning(database)
     .await
-    .map_err(|error| match error.sql_err() {
-        Some(SqlErr::UniqueConstraintViolation(_)) => AuthError::Conflict,
-        _ => error.into(),
-    })?;
+    .map_err(user_write_error)?;
     account::Entity::insert(account::ActiveModel {
         id: Set(random_id()?),
         user_id: Set(id.clone()),
@@ -155,4 +139,11 @@ async fn credential(
         .filter(account::Column::ProviderId.eq("credential"))
         .one(database)
         .await?)
+}
+
+fn user_write_error(error: DbErr) -> AuthError {
+    match error.sql_err() {
+        Some(SqlErr::UniqueConstraintViolation(_)) => AuthError::Conflict,
+        _ => error.into(),
+    }
 }

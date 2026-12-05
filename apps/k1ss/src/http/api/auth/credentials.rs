@@ -1,12 +1,12 @@
 use axum::{
     Json,
     extract::{State, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, header},
 };
 use serde::Deserialize;
 
 use super::{AuthState, IdentityBody, Success, UserBody, input};
-use crate::auth::{self, AuthError, Role, sessions};
+use crate::auth::{AuthError, Role, sessions};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,38 +71,6 @@ pub(super) async fn change_password(
     )
     .await?;
     Ok(Json(Success { success: true }))
-}
-
-#[derive(Deserialize)]
-pub(super) struct CreateUser {
-    name: String,
-    email: String,
-    password: String,
-    role: Role,
-}
-
-pub(super) async fn create_user(
-    State(state): State<AuthState>,
-    headers: HeaderMap,
-    body: Result<Json<CreateUser>, JsonRejection>,
-) -> Result<(StatusCode, Json<UserBody>), AuthError> {
-    let identity = state.require_identity(&headers).await?;
-    Role::require_admin(&identity.user.role)?;
-    let body = input(body)?;
-    if matches!(body.role, Role::Owner) {
-        return Err(AuthError::Invalid(
-            "The owner is created during initialization",
-        ));
-    }
-    let user = auth::create_user(
-        &state.database,
-        body.name,
-        body.email,
-        body.password,
-        body.role,
-    )
-    .await?;
-    Ok((StatusCode::CREATED, Json(user.into())))
 }
 
 #[derive(Deserialize)]

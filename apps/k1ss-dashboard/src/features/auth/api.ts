@@ -1,7 +1,7 @@
 import { queryOptions } from '@tanstack/react-query'
 import { z } from 'zod'
 import {
-  changePasswordSchema, createUserSchema, errorSchema, identitySchema, revokeSessionSchema,
+  changePasswordSchema, errorSchema, identitySchema, revokeSessionSchema,
   sessionSchema, signInSchema, successSchema, updateUserSchema, userSchema,
 } from './schemas'
 
@@ -15,10 +15,10 @@ class ApiError extends Error {
   }
 }
 
-async function request<Schema extends z.ZodType>(
+export async function request<Schema extends z.ZodType>(
   path: string,
   schema: Schema,
-  options: { method?: 'POST'; body?: unknown; signal?: AbortSignal } = {},
+  options: { method?: 'POST' | 'PATCH' | 'DELETE'; body?: unknown; signal?: AbortSignal } = {},
 ): Promise<z.output<Schema>> {
   const { method, body, signal } = options
   const headers = new Headers({ Accept: 'application/json' })
@@ -63,8 +63,6 @@ export const authApi = {
   signIn: (body: z.input<typeof signInSchema>) =>
     request('/auth/sign-in/email', identitySchema, { method: 'POST', body: signInSchema.parse(body) }),
   signOut: () => request('/auth/sign-out', successSchema, { method: 'POST' }),
-  createUser: (body: z.input<typeof createUserSchema>) =>
-    request('/users', userSchema, { method: 'POST', body: createUserSchema.parse(body) }),
   updateUser: (body: z.input<typeof updateUserSchema>) =>
     request('/auth/update-user', userSchema, { method: 'POST', body: updateUserSchema.parse(body) }),
   changePassword: (body: z.input<typeof changePasswordSchema>) =>

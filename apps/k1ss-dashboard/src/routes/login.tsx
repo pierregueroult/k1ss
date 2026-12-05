@@ -1,12 +1,14 @@
 import { useQuery } from '@tanstack/react-query'
 import { createFileRoute, Navigate } from '@tanstack/react-router'
-import { z } from 'zod'
 import { identityQuery } from '../features/auth/api'
 import { Login } from '../features/auth/components/login'
 import { SessionStatus } from '../features/auth/components/session-status'
+import { dashboardRedirect } from '../features/dashboard/navigation'
 
 export const Route = createFileRoute('/login')({
-  validateSearch: z.object({ redirect: z.enum(['/', '/settings']).optional().catch(undefined) }),
+  validateSearch: (search) => ({
+    redirect: dashboardRedirect(typeof search.redirect === 'string' ? search.redirect : undefined),
+  }),
   component: LoginPage,
 })
 

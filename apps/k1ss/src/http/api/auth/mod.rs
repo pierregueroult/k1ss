@@ -2,6 +2,7 @@ mod credentials;
 mod sessions;
 #[cfg(test)]
 mod tests;
+mod users;
 
 use axum::{
     Json, Router,
@@ -9,7 +10,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use sea_orm::{DatabaseConnection, prelude::DateTimeUtc};
 use serde::Serialize;
@@ -41,7 +42,8 @@ pub(super) fn routes(state: AuthState) -> Router {
         .route("/update-user", post(credentials::update_user));
     Router::new()
         .nest("/auth", auth)
-        .route("/users", post(credentials::create_user))
+        .route("/users", get(users::list).post(users::create))
+        .route("/users/{id}", patch(users::update).delete(users::delete))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .layer(middleware::from_fn_with_state(state.clone(), protect))
         .with_state(state)
@@ -90,8 +92,10 @@ impl AuthState {
 }
 
 async fn protect(State(state): State<AuthState>, request: Request, next: Next) -> Response {
-    let mut response = if request.method() == Method::POST
-        && !valid_origin(request.headers(), state.secure_cookies)
+    let mut response = if !matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    ) && !valid_origin(request.headers(), state.secure_cookies)
     {
         AuthError::Forbidden.into_response()
     } else {
@@ -136,6 +140,7 @@ impl IntoResponse for AuthError {
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict => StatusCode::CONFLICT,
             Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(error) => {
