@@ -2,5 +2,11 @@
 name = "k1ss"
 version.workspace = true
 edition.workspace = true
+description = "Self-deployable complete personal cloud platform"
 
 [dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
+tempfile = "3.27.0"
+toml = "1.2.3"

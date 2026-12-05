@@ -24,7 +24,7 @@ pub(super) fn run_k1ss(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
         lima.shell(&paths.root).args([
             "bash",
             "-c",
-            r#"export CARGO_TARGET_DIR="$HOME/.cache/k1ss-lab/target"; exec "$HOME/.cargo/bin/cargo" run --locked -p k1ss -- start"#,
+            r#"export CARGO_TARGET_DIR="$HOME/.cache/k1ss-lab/target"; "$HOME/.cargo/bin/cargo" build --locked -p k1ss && exec sudo -n "$CARGO_TARGET_DIR/debug/k1ss" start"#,
         ]),
         "build and run k1ss in the VM",
     )
