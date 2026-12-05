@@ -5,7 +5,9 @@ use sea_orm::{
 use serde::Deserialize;
 
 use super::{
-    AuthError, Role, insert_user, normalize_user, password, sessions::Identity, user_write_error,
+    AuthError, Role, insert_user, normalize_user, password,
+    sessions::{Identity, require_current_admin},
+    user_write_error,
 };
 use crate::database::entity::{account, session, user, verification};
 
@@ -140,22 +142,6 @@ pub(crate) async fn delete(
     user::Entity::delete_by_id(id).exec(&transaction).await?;
     transaction.commit().await?;
     Ok(())
-}
-
-async fn require_current_admin(
-    transaction: &DatabaseTransaction,
-    actor: &Identity,
-) -> Result<(), AuthError> {
-    let now = DateTimeUtc::from(std::time::SystemTime::now());
-    let identity = session::Entity::find_by_id(&actor.session.id)
-        .filter(session::Column::ExpiresAt.gt(now))
-        .find_also_related(user::Entity)
-        .one(transaction)
-        .await?;
-    let Some((_, Some(user))) = identity else {
-        return Err(AuthError::Unauthorized);
-    };
-    Role::require_admin(&user.role)
 }
 
 async fn find_user(transaction: &DatabaseTransaction, id: &str) -> Result<user::Model, AuthError> {

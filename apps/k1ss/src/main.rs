@@ -10,7 +10,11 @@ mod config;
 #[cfg(target_os = "linux")]
 mod database;
 #[cfg(target_os = "linux")]
+mod enrollment;
+#[cfg(target_os = "linux")]
 mod http;
+#[cfg(target_os = "linux")]
+mod network;
 #[cfg(target_os = "linux")]
 mod path;
 #[cfg(target_os = "linux")]

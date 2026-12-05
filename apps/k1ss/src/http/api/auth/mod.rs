@@ -72,7 +72,10 @@ impl AuthState {
         }
     }
 
-    async fn require_identity(&self, headers: &HeaderMap) -> Result<Identity, AuthError> {
+    pub(super) async fn require_identity(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Identity, AuthError> {
         self.identity(headers).await?.ok_or(AuthError::Unauthorized)
     }
 
@@ -91,7 +94,11 @@ impl AuthState {
     }
 }
 
-async fn protect(State(state): State<AuthState>, request: Request, next: Next) -> Response {
+pub(super) async fn protect(
+    State(state): State<AuthState>,
+    request: Request,
+    next: Next,
+) -> Response {
     let mut response = if !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
@@ -158,7 +165,7 @@ impl IntoResponse for AuthError {
     }
 }
 
-fn input<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, AuthError> {
+pub(super) fn input<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, AuthError> {
     body.map(|Json(body)| body)
         .map_err(|_| AuthError::Invalid("Invalid JSON body"))
 }

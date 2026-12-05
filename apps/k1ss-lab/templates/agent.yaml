@@ -1,0 +1,11 @@
+base:
+  - ./base.yaml
+
+cpus: 1
+memory: "2GiB"
+
+portForwards:
+  - guestIP: "0.0.0.0"
+    guestIPMustBeZero: false
+    proto: any
+    ignore: true

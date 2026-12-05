@@ -1,0 +1,15 @@
+base:
+  - ./base.yaml
+
+portForwards:
+  - guestPort: 5477
+    hostPort: 5477
+    guestIP: "0.0.0.0"
+    guestIPMustBeZero: false
+    hostIP: "127.0.0.1"
+    proto: tcp
+
+  - guestIP: "0.0.0.0"
+    guestIPMustBeZero: false
+    proto: any
+    ignore: true

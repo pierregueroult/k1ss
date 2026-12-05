@@ -11,6 +11,7 @@ use std::{
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
     pub(crate) server: ServerConfig,
+    pub(crate) wireguard: Option<WireguardConfig>,
 }
 
 impl Config {
@@ -20,6 +21,12 @@ impl Config {
 
         toml::from_str(&contents).with_context(|| format!("Invalid config in {}", path.display()))
     }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WireguardConfig {
+    pub(crate) endpoint: SocketAddr,
 }
 
 #[derive(Deserialize, Serialize)]

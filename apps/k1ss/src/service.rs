@@ -20,15 +20,27 @@ const UNIT_DIR: &str = "/etc/systemd/system";
 const BINARY_DIR: &str = "/usr/local/libexec/k1ss";
 const UNIT: &str = include_str!("../resources/k1ss.service");
 
-pub(crate) fn install() -> Result<bool> {
+pub(crate) fn install(wireguard: bool) -> Result<bool> {
     let unit_dir = Path::new(UNIT_DIR);
     let unit_path = unit_dir.join(UNIT_NAME);
+    let network_unit = UNIT.replace(
+        "DynamicUser=yes\n",
+        "DynamicUser=yes\nAmbientCapabilities=CAP_NET_ADMIN\nCapabilityBoundingSet=CAP_NET_ADMIN\n",
+    );
+    let desired_unit = if wireguard {
+        network_unit.as_str()
+    } else {
+        UNIT
+    };
     let previous_unit = UNIT.replace("LoadCredential=owner.toml:/etc/k1ss/owner.toml\n", "");
     let legacy_unit = previous_unit.replace("StateDirectory=k1ss\nStateDirectoryMode=0700\n", "");
     let (install_unit, upgrade_unit) = match fs::read(&unit_path) {
-        Ok(existing) if existing == UNIT.as_bytes() => (false, false),
+        Ok(existing) if existing == desired_unit.as_bytes() => (false, false),
         Ok(existing)
-            if existing == previous_unit.as_bytes() || existing == legacy_unit.as_bytes() =>
+            if existing == UNIT.as_bytes()
+                || existing == network_unit.as_bytes()
+                || existing == previous_unit.as_bytes()
+                || existing == legacy_unit.as_bytes() =>
         {
             (true, true)
         }
@@ -57,7 +69,7 @@ pub(crate) fn install() -> Result<bool> {
     if install_unit {
         let mut unit =
             NamedTempFile::new_in(unit_dir).context("Failed to stage the k1ss systemd unit")?;
-        unit.write_all(UNIT.as_bytes())?;
+        unit.write_all(desired_unit.as_bytes())?;
         unit.as_file()
             .set_permissions(fs::Permissions::from_mode(0o644))?;
         unit.as_file().sync_all()?;
@@ -67,7 +79,7 @@ pub(crate) fn install() -> Result<bool> {
         } else if let Err(error) = unit.persist_noclobber(&unit_path) {
             ensure!(
                 error.error.kind() == io::ErrorKind::AlreadyExists
-                    && fs::read(&unit_path)? == UNIT.as_bytes(),
+                    && fs::read(&unit_path)? == desired_unit.as_bytes(),
                 "Failed to install {}: {error}",
                 unit_path.display()
             );

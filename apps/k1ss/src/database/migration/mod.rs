@@ -2,6 +2,9 @@ mod m20261205_000001_create_settings;
 mod m20261205_000002_create_auth_tables;
 mod m20261205_000003_drop_settings;
 mod m20261205_000004_add_user_role;
+mod m20261205_000005_create_fleet_tables;
+mod m20261205_000006_create_enrollment_tables;
+mod m20261205_000007_update_node_roles;
 
 use sea_orm_migration::prelude::*;
 
@@ -15,6 +18,9 @@ impl MigratorTrait for Migrator {
             Box::new(m20261205_000002_create_auth_tables::Migration),
             Box::new(m20261205_000003_drop_settings::Migration),
             Box::new(m20261205_000004_add_user_role::Migration),
+            Box::new(m20261205_000005_create_fleet_tables::Migration),
+            Box::new(m20261205_000006_create_enrollment_tables::Migration),
+            Box::new(m20261205_000007_update_node_roles::Migration),
         ]
     }
 }

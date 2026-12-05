@@ -1,7 +1,12 @@
+mod network;
 mod port;
 mod up;
 
-use crate::{cli::Commands, lima::Lima, paths::Paths};
+use crate::{
+    cli::Commands,
+    lima::{AGENT, CONTROLLER, Lima},
+    paths::Paths,
+};
 use anyhow::Result;
 
 pub(crate) fn dispatch(command: Commands) -> Result<()> {
@@ -9,11 +14,27 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
     let lima = Lima::new(&paths.lima_home);
     match command {
         Commands::Up => up::run(&lima, &paths),
-        Commands::Down => lima.instance("stop"),
-        Commands::Status => lima.instance("list"),
-        Commands::Shell => Lima::run(&mut lima.shell(&paths.root), "open the VM shell"),
+        Commands::Down => lifecycle(&lima, "stop"),
+        Commands::Status => lifecycle(&lima, "list"),
+        Commands::Shell { agent } => Lima::run(
+            &mut lima.shell(if agent { AGENT } else { CONTROLLER }, &paths.root),
+            "open the VM shell",
+        ),
         Commands::Reload => up::run_k1ss(&lima, &paths, "restart"),
-        Commands::Test => port::check(),
-        Commands::Destroy => lima.instance("delete"),
+        Commands::Test { lifecycle } => {
+            port::check()?;
+            network::check(&lima, &paths)?;
+            if lifecycle {
+                network::check_lifecycle(&lima, &paths)?;
+            }
+            Ok(())
+        }
+        Commands::Destroy => lifecycle(&lima, "delete"),
     }
+}
+
+fn lifecycle(lima: &Lima<'_>, action: &str) -> Result<()> {
+    let agent = lima.instance(action, AGENT);
+    let controller = lima.instance(action, CONTROLLER);
+    agent.and(controller)
 }

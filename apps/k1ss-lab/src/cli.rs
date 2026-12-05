@@ -9,18 +9,27 @@ pub(crate) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
-    #[command(about = "Start the VM and run k1ss")]
+    #[command(about = "Start both VMs and run k1ss")]
     Up,
-    #[command(about = "Stop the VM")]
+    #[command(about = "Stop both VMs")]
     Down,
-    #[command(about = "Show VM status")]
+    #[command(about = "Show both VMs")]
     Status,
     #[command(about = "Open a shell in the VM")]
-    Shell,
-    #[command(about = "Rebuild and run k1ss in the VM")]
+    Shell {
+        #[arg(long)]
+        agent: bool,
+    },
+    #[command(about = "Rebuild and run k1ss in both VMs")]
     Reload,
-    #[command(about = "Check k1ss through the forwarded port")]
-    Test,
-    #[command(about = "Delete the VM and its data")]
+    #[command(about = "Check dashboard forwarding and the WireGuard tunnel")]
+    Test {
+        #[arg(
+            long,
+            help = "Check interface cleanup and persistence across a service restart"
+        )]
+        lifecycle: bool,
+    },
+    #[command(about = "Delete both VMs and their data")]
     Destroy,
 }

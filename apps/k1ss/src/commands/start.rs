@@ -4,9 +4,9 @@ use std::{env, path::PathBuf};
 use crate::{bootstrap, config::Config, path, server, service};
 
 pub(super) fn run(action: &str) -> Result<()> {
-    bootstrap::run()?;
+    let config = bootstrap::run()?;
     crate::auth::owner::prepare_credential()?;
-    let upgraded = service::install()?;
+    let upgraded = service::install(config.wireguard.is_some())?;
     service::systemctl(if upgraded { "restart" } else { action })?;
     service::systemctl("enable")
 }
@@ -21,6 +21,10 @@ pub(super) fn serve() -> Result<()> {
         .map(|directory| PathBuf::from(directory).join("config.toml"))
         .unwrap_or_else(path::config_file);
     let config = Config::load(&config_path)?;
-    server::run(config.server.address(), config.server.secure_cookies())?;
+    server::run(
+        config.server.address(),
+        config.server.secure_cookies(),
+        config.wireguard,
+    )?;
     Ok(())
 }

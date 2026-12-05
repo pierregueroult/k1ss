@@ -4,7 +4,8 @@ use std::{env, path::PathBuf};
 #[derive(Debug)]
 pub(crate) struct Paths {
     pub(crate) root: PathBuf,
-    pub(crate) template: PathBuf,
+    pub(crate) controller_template: PathBuf,
+    pub(crate) agent_template: PathBuf,
     pub(crate) lima_home: PathBuf,
 }
 
@@ -24,12 +25,14 @@ impl Paths {
             })?
             .to_path_buf();
 
-        let template = root.join("apps/k1ss-lab/templates/lima.yaml");
+        let controller_template = root.join("apps/k1ss-lab/templates/controller.yaml");
+        let agent_template = root.join("apps/k1ss-lab/templates/agent.yaml");
         let lima_home = root.join(".state/lima");
 
         Ok(Self {
             root,
-            template,
+            controller_template,
+            agent_template,
             lima_home,
         })
     }

@@ -14,6 +14,16 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
             email,
             password_stdin,
         } => start::init_owner(name, email, password_stdin),
+        Commands::Agent { command } => match command {
+            crate::cli::AgentCommand::Join {
+                controller,
+                name,
+                hostname,
+                allow_http,
+                state_dir,
+            } => crate::network::agent::join(&state_dir, &controller, name, hostname, allow_http),
+            crate::cli::AgentCommand::Run { state_dir } => crate::network::agent::run(&state_dir),
+        },
         Commands::Stop => crate::service::systemctl("stop"),
         Commands::Restart => start::run("restart"),
         Commands::Status => crate::service::systemctl("status"),

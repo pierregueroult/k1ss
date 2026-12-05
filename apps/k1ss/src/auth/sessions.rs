@@ -1,13 +1,14 @@
 use sea_orm::{
     ActiveValue::Set,
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, TransactionTrait,
+    ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    TransactionTrait,
     prelude::{DateTimeUtc, Expr},
     sqlx,
 };
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime};
 
-use super::{AuthError, credential, password, random_id};
+use super::{AuthError, Role, credential, password, random_id};
 use crate::database::entity::{account, session, user};
 
 pub(crate) const REMEMBERED_SESSION: Duration = Duration::from_secs(60 * 60 * 24 * 30);
@@ -209,4 +210,20 @@ fn token_digest(token: &str) -> String {
 
 fn now() -> DateTimeUtc {
     SystemTime::now().into()
+}
+
+pub(crate) async fn require_current_admin(
+    transaction: &DatabaseTransaction,
+    actor: &Identity,
+) -> Result<(), AuthError> {
+    let now = DateTimeUtc::from(std::time::SystemTime::now());
+    let identity = session::Entity::find_by_id(&actor.session.id)
+        .filter(session::Column::ExpiresAt.gt(now))
+        .find_also_related(user::Entity)
+        .one(transaction)
+        .await?;
+    let Some((_, Some(user))) = identity else {
+        return Err(AuthError::Unauthorized);
+    };
+    Role::require_admin(&user.role)
 }

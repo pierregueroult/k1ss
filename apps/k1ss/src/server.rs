@@ -33,6 +33,8 @@ pub(crate) enum ServerError {
     OpenDatabase(anyhow::Error),
     #[error("Failed to initialize the owner account")]
     InitOwner(#[source] anyhow::Error),
+    #[error("Failed to initialize the WireGuard network")]
+    Network(#[source] anyhow::Error),
     #[error("Failed to notify systemd that k1ss is ready")]
     NotifyReady(#[source] io::Error),
     #[error("Failed to accept a connection")]
@@ -44,7 +46,11 @@ pub(crate) enum ServerError {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub(crate) async fn run(address: SocketAddr, secure_cookies: bool) -> Result<(), ServerError> {
+pub(crate) async fn run(
+    address: SocketAddr,
+    secure_cookies: bool,
+    wireguard: Option<crate::config::WireguardConfig>,
+) -> Result<(), ServerError> {
     let mut terminate = signal(SignalKind::terminate()).map_err(|source| ServerError::Signal {
         signal: "SIGTERM",
         source,
@@ -62,7 +68,35 @@ pub(crate) async fn run(address: SocketAddr, secure_cookies: bool) -> Result<(),
     crate::auth::owner::provision(&database)
         .await
         .map_err(ServerError::InitOwner)?;
-    let router = crate::http::router(database.clone(), secure_cookies);
+    let mut router = crate::http::router(database.clone(), secure_cookies);
+    let network = if let Some(config) = wireguard {
+        let directory = std::path::Path::new(crate::path::DATA_DIR);
+        let (mut controller, peer) =
+            crate::network::controller::Controller::start(directory, config.endpoint, &database)
+                .await
+                .map_err(ServerError::Network)?;
+        controller
+            .refresh(&database)
+            .await
+            .map_err(ServerError::Network)?;
+        router = router.layer(axum::Extension(peer));
+
+        let database = database.clone();
+        Some(tokio::spawn(async move {
+            let period = Duration::from_secs(2);
+            let mut refresh =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                refresh.tick().await;
+                if let Err(error) = controller.refresh(&database).await {
+                    eprintln!("Failed to update WireGuard peers: {error:#}");
+                }
+            }
+        }))
+    } else {
+        None
+    };
     crate::service::notify_ready().map_err(ServerError::NotifyReady)?;
     println!("k1ss listening on {address}");
 
@@ -104,6 +138,10 @@ pub(crate) async fn run(address: SocketAddr, secure_cookies: bool) -> Result<(),
     }
     while connections.join_next().await.is_some() {}
     drop(router);
+    if let Some(network) = network {
+        network.abort();
+        let _ = network.await;
+    }
     timeout(Duration::from_secs(3), database.close())
         .await
         .map_err(ServerError::DatabaseShutdownTimeout)?

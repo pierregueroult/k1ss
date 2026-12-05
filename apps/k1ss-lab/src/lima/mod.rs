@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, ensure};
 use std::{io::ErrorKind, path::Path, process::Command};
 
-const INSTANCE: &str = "k1ss-lab";
+pub(crate) const CONTROLLER: &str = "k1ss-lab";
+pub(crate) const AGENT: &str = "k1ss-agent";
 
 pub(crate) struct Lima<'home> {
     home: &'home Path,
@@ -39,42 +40,56 @@ impl<'home> Lima<'home> {
         )
     }
 
-    pub(crate) fn start(&self, root: &Path, template: &Path) -> Result<()> {
-        let instances = self
+    pub(crate) fn start(&self, name: &str, root: &Path, template: &Path) -> Result<()> {
+        let listing = self
             .command()
-            .args(["list", "--quiet"])
+            .args([
+                "list",
+                "--format",
+                "{{.Name}} {{.Status}}{{range .Config.Networks}} {{.Lima}}{{end}}",
+            ])
             .output()
             .context("Failed to list Lima instances")?;
-
         ensure!(
-            instances.status.success(),
+            listing.status.success(),
             "Failed to list Lima instances: {}",
-            String::from_utf8_lossy(&instances.stderr).trim()
+            String::from_utf8_lossy(&listing.stderr).trim()
         );
+        let listing = String::from_utf8(listing.stdout)?;
+        let existing = listing
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(name));
 
         let mut command = self.command();
         command.args(["--tty=false", "start"]);
-        if String::from_utf8_lossy(&instances.stdout)
-            .lines()
-            .any(|name| name == INSTANCE)
-        {
-            command.arg(INSTANCE);
+        if let Some(existing) = existing {
+            if !existing.split_whitespace().any(|field| field == "user-v2") {
+                if existing.split_whitespace().nth(1) != Some("Stopped") {
+                    self.instance("stop", name)?;
+                }
+                Self::run(
+                    self.command()
+                        .args(["--tty=false", "edit", "--network=lima:user-v2", name]),
+                    "enable VM-to-VM networking",
+                )?;
+            }
+            command.arg(name);
         } else {
             command
-                .args(["--name", INSTANCE, "--mount-only"])
+                .args(["--name", name, "--mount-only"])
                 .arg(root)
                 .arg(template);
         }
         Self::run(&mut command, "start the VM")
     }
 
-    pub(crate) fn instance(&self, action: &str) -> Result<()> {
-        Self::run(self.command().args([action, INSTANCE]), action)
+    pub(crate) fn instance(&self, action: &str, name: &str) -> Result<()> {
+        Self::run(self.command().args([action, name]), action)
     }
 
-    pub(crate) fn shell(&self, root: &Path) -> Command {
+    pub(crate) fn shell(&self, name: &str, root: &Path) -> Command {
         let mut command = self.command();
-        command.args(["shell", "--workdir"]).arg(root).arg(INSTANCE);
+        command.args(["shell", "--workdir"]).arg(root).arg(name);
         command
     }
 

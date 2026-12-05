@@ -130,7 +130,7 @@ async fn auth_migration_upgrades_and_rolls_back_an_existing_database() -> Result
         assert!(error.to_string().contains("constraint failed"), "{error}");
     }
 
-    Migrator::down(&database, Some(2)).await?;
+    Migrator::down(&database, Some(5)).await?;
     let settings: i64 = sqlx::query_scalar("SELECT count(*) FROM settings")
         .fetch_one(pool)
         .await?;
@@ -148,6 +148,151 @@ async fn auth_migration_upgrades_and_rolls_back_an_existing_database() -> Result
     .fetch_one(pool)
     .await?;
     assert_eq!(tables, 0);
+    database.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fleet_migration_seeds_once_and_enforces_topology() -> Result<()> {
+    use crate::database::entity::{fleet, node, node_role, site};
+    use sea_orm::{DbBackend, Statement};
+    use uuid::Uuid;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("k1ss.db");
+    let database = open(&path).await?;
+    let fleet = fleet::Entity::find()
+        .one(&database)
+        .await?
+        .context("Default fleet missing")?;
+    let default_site = site::Entity::find()
+        .one(&database)
+        .await?
+        .context("Default site missing")?;
+    assert_eq!(default_site.name, "Default");
+    assert_eq!(default_site.fleet_id, fleet.id);
+
+    let now = fleet.created_at;
+    let other_site_id = Uuid::new_v4();
+    site::Entity::insert(site::ActiveModel {
+        id: Set(other_site_id),
+        fleet_id: Set(fleet.id),
+        name: Set("Other site".to_owned()),
+        created_at: Set(now),
+        updated_at: Set(now),
+    })
+    .exec(&database)
+    .await?;
+
+    let node_id = Uuid::new_v4();
+    node::Entity::insert(node::ActiveModel {
+        id: Set(node_id),
+        site_id: Set(default_site.id),
+        name: Set("Test node".to_owned()),
+        hostname: Set("test.local".to_owned()),
+        status: Set(node::NodeStatus::Offline),
+        created_at: Set(now),
+        updated_at: Set(now),
+        revoked_at: Set(Some(now)),
+    })
+    .exec(&database)
+    .await?;
+
+    for role in [node_role::NodeRole::Relay, node_role::NodeRole::Controller] {
+        node_role::Entity::insert(node_role::ActiveModel {
+            node_id: Set(node_id),
+            role: Set(role),
+        })
+        .exec(&database)
+        .await?;
+    }
+
+    for (sql, id) in [
+        (
+            "INSERT INTO fleets VALUES (?, 'Second fleet', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+            Uuid::new_v4(),
+        ),
+        ("DELETE FROM sites WHERE id = ?", default_site.id),
+        ("UPDATE nodes SET site_id = ? ", Uuid::new_v4()),
+        ("UPDATE nodes SET status = 'unknown' WHERE id = ?", node_id),
+        ("INSERT INTO node_roles VALUES (?, 'relay')", node_id),
+        ("INSERT INTO node_roles VALUES (?, 'unknown')", node_id),
+    ] {
+        let error = database
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                sql,
+                [id.into()],
+            ))
+            .await
+            .expect_err("Expected a fleet constraint violation");
+        assert!(error.to_string().contains("constraint failed"), "{error}");
+    }
+
+    let mut machine: node::ActiveModel = node::Entity::find_by_id(node_id)
+        .one(&database)
+        .await?
+        .context("Node missing after insert")?
+        .into();
+    machine.site_id = Set(other_site_id);
+    node::Entity::update(machine).exec(&database).await?;
+    assert_eq!(
+        site::Entity::delete_by_id(default_site.id)
+            .exec(&database)
+            .await?
+            .rows_affected,
+        1
+    );
+    database.close().await?;
+
+    let database = open(&path).await?;
+    assert_eq!(fleet::Entity::find().all(&database).await?, [fleet]);
+    assert!(
+        site::Entity::find_by_id(default_site.id)
+            .one(&database)
+            .await?
+            .is_none()
+    );
+    assert_eq!(node_role::Entity::find().all(&database).await?.len(), 2);
+    node::Entity::delete_by_id(node_id).exec(&database).await?;
+    assert!(node_role::Entity::find().all(&database).await?.is_empty());
+    database.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn role_migration_keeps_legacy_assignments_and_upgrades_controllers() -> Result<()> {
+    use crate::database::{entity::node_role, migration::Migrator};
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("k1ss.db");
+    let existing = Database::connect(format!("sqlite://{}?mode=rwc", path.display())).await?;
+    Migrator::up(&existing, Some(5)).await?;
+    existing.execute_unprepared(
+        "INSERT INTO nodes (id, site_id, name, hostname, status, created_at, updated_at)
+         SELECT randomblob(16), id, 'Old node', 'old-node', 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+         FROM sites;
+         INSERT INTO node_roles SELECT id, 'control_plane' FROM nodes;
+         INSERT INTO node_roles SELECT id, 'worker' FROM nodes;",
+    ).await?;
+    existing.close().await?;
+
+    let database = open(&path).await?;
+    let roles = node_role::Entity::find().all(&database).await?;
+    assert_eq!(roles.len(), 1);
+    assert_eq!(roles[0].role, node_role::NodeRole::Controller);
+    let pool = database.get_sqlite_connection_pool();
+    let legacy: Vec<String> =
+        sqlx::query_scalar("SELECT role FROM legacy_node_roles ORDER BY role")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(legacy, ["control_plane", "worker"]);
+
+    Migrator::down(&database, Some(1)).await?;
+    let restored: Vec<String> = sqlx::query_scalar("SELECT role FROM node_roles ORDER BY role")
+        .fetch_all(pool)
+        .await?;
+    assert_eq!(restored, legacy);
     database.close().await?;
     Ok(())
 }
