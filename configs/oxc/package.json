@@ -1,0 +1,19 @@
+{
+  "name": "@k1ss/oxc-config",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./astro": "./src/astro.ts",
+    "./base": "./src/base.ts",
+    "./react": "./src/react.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "oxlint": "^1.94.0"
+  },
+  "devDependencies": {
+    "typescript": "~7.0.2"
+  }
+}

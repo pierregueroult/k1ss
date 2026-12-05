@@ -8,10 +8,22 @@
   "scripts": {
     "dev": "astro dev",
     "build": "astro build",
+    "lint": "oxlint",
     "preview": "astro preview",
     "astro": "astro"
   },
   "dependencies": {
-    "astro": "^7.4.14"
+    "@astrojs/react": "^7.1.9",
+    "@k1ss/components": "workspace:*",
+    "astro": "^7.4.14",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@k1ss/oxc-config": "workspace:*",
+    "oxlint": "^1.94.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0"
   }
 }
