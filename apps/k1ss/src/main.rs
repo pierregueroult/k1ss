@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod auth;
+
 #[cfg(any(target_os = "linux", test))]
 mod bootstrap;
 mod cli;

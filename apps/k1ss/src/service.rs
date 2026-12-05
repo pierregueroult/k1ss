@@ -23,10 +23,15 @@ const UNIT: &str = include_str!("../resources/k1ss.service");
 pub(crate) fn install() -> Result<bool> {
     let unit_dir = Path::new(UNIT_DIR);
     let unit_path = unit_dir.join(UNIT_NAME);
-    let previous_unit = UNIT.replace("StateDirectory=k1ss\nStateDirectoryMode=0700\n", "");
+    let previous_unit = UNIT.replace("LoadCredential=owner.toml:/etc/k1ss/owner.toml\n", "");
+    let legacy_unit = previous_unit.replace("StateDirectory=k1ss\nStateDirectoryMode=0700\n", "");
     let (install_unit, upgrade_unit) = match fs::read(&unit_path) {
         Ok(existing) if existing == UNIT.as_bytes() => (false, false),
-        Ok(existing) if existing == previous_unit.as_bytes() => (true, true),
+        Ok(existing)
+            if existing == previous_unit.as_bytes() || existing == legacy_unit.as_bytes() =>
+        {
+            (true, true)
+        }
         Ok(_) => anyhow::bail!("A different unit already exists at {}", unit_path.display()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (true, false),
         Err(error) => {

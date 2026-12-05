@@ -9,6 +9,11 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
     #[cfg(target_os = "linux")]
     match command {
         Commands::Start => start::run("start"),
+        Commands::InitOwner {
+            name,
+            email,
+            password_stdin,
+        } => start::init_owner(name, email, password_stdin),
         Commands::Stop => crate::service::systemctl("stop"),
         Commands::Restart => start::run("restart"),
         Commands::Status => crate::service::systemctl("status"),

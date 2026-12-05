@@ -1,0 +1,235 @@
+use anyhow::{Context, Result};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode, header},
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use crate::{auth, database, http};
+
+const PASSWORD: &str = "test password 123";
+const NEW_PASSWORD: &str = "test password 456";
+
+#[tokio::test]
+async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = database::open(&directory.path().join("k1ss.db")).await?;
+    use argon2::{
+        Argon2,
+        password_hash::{PasswordHasher, SaltString},
+    };
+
+    let salt =
+        SaltString::encode_b64(b"test-static-salt").map_err(|error| anyhow::anyhow!("{error}"))?;
+    let owner_hash = Argon2::default()
+        .hash_password(PASSWORD.as_bytes(), &salt)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let owner_credential =
+        format!("name = 'Owner'\nemail = 'owner@example.test'\nhash = '{owner_hash}'");
+    auth::owner::provision_from_credential(&database, &owner_credential).await?;
+    auth::owner::provision_from_credential(&database, &owner_credential).await?;
+    let router = http::router(database.clone(), true);
+
+    let (owner_cookie, owner) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    assert_eq!(owner["user"]["role"], "owner");
+    assert_ne!(
+        owner_cookie.split_once('=').unwrap().1,
+        owner["session"]["token"]
+    );
+
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        "/api/auth/sign-up/email",
+        None,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let create = |email: &str, role: &str| json!({"name": "Test", "email": email, "password": PASSWORD, "role": role});
+
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        "/api/users",
+        Some(&owner_cookie),
+        None,
+        Some(create("admin@example.test", "admin")),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let (admin_cookie, _) = sign_in(&router, "admin@example.test", PASSWORD).await?;
+
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        "/api/users",
+        Some(&admin_cookie),
+        Some("https://evil.example.test"),
+        Some(create("member@example.test", "member")),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        "/api/users",
+        Some(&admin_cookie),
+        Some("https://k1ss.example.test"),
+        Some(create("member@example.test", "member")),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let (member_cookie, _) = sign_in(&router, "member@example.test", PASSWORD).await?;
+
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        "/api/users",
+        Some(&member_cookie),
+        None,
+        Some(create("unauthorized@example.test", "admin")),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        "/api/auth/revoke-session",
+        Some(&member_cookie),
+        None,
+        Some(json!({"token": owner["session"]["token"]})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, response) = send(
+        &router,
+        Method::GET,
+        "/api/auth/get-session",
+        Some(&owner_cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(response["user"]["role"], "owner");
+
+    let (other_cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let (status, _, _) = send(
+        &router, Method::POST, "/api/auth/change-password", Some(&owner_cookie), None,
+        Some(json!({"currentPassword": PASSWORD, "newPassword": NEW_PASSWORD, "revokeOtherSessions": true})),
+    ).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, response) = send(
+        &router,
+        Method::GET,
+        "/api/auth/get-session",
+        Some(&other_cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert!(response.is_null());
+
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        "/api/auth/sign-in/email",
+        None,
+        None,
+        Some(json!({"email": "owner@example.test", "password": PASSWORD})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, cookie, _) = send(
+        &router,
+        Method::POST,
+        "/api/auth/sign-out",
+        Some(&owner_cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        cookie
+            .context("missing sign-out cookie")?
+            .contains("Max-Age=0")
+    );
+    let (_, _, response) = send(
+        &router,
+        Method::GET,
+        "/api/auth/get-session",
+        Some(&owner_cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert!(response.is_null());
+    Ok(())
+}
+
+async fn sign_in(router: &Router, email: &str, password: &str) -> Result<(String, Value)> {
+    let (status, cookie, response) = send(
+        router,
+        Method::POST,
+        "/api/auth/sign-in/email",
+        None,
+        None,
+        Some(json!({"email": email, "password": password, "rememberMe": false})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let cookie = cookie.context("missing login cookie")?;
+    assert!(cookie.contains("HttpOnly; SameSite=Strict; Secure"));
+    assert!(!cookie.contains("Max-Age"));
+    let (cookie, _) = cookie
+        .split_once(';')
+        .context("missing cookie attributes")?;
+    Ok((cookie.to_owned(), response))
+}
+
+async fn send(
+    router: &Router,
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+    origin: Option<&str>,
+    body: Option<Value>,
+) -> Result<(StatusCode, Option<String>, Value)> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "k1ss.example.test");
+    if let Some(cookie) = cookie {
+        request = request.header(header::COOKIE, cookie);
+    }
+    if let Some(origin) = origin {
+        request = request.header(header::ORIGIN, origin);
+    }
+    let body = if let Some(body) = body {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+        Body::from(body.to_string())
+    } else {
+        Body::empty()
+    };
+    let response = router.clone().oneshot(request.body(body)?).await?;
+    let status = response.status();
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .map(|cookie| cookie.to_str().map(str::to_owned))
+        .transpose()?;
+    let body = to_bytes(response.into_body(), 16 * 1024).await?;
+    let json = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    Ok((status, cookie, json))
+}

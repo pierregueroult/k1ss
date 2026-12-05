@@ -43,6 +43,7 @@ async fn migration_creates_database_and_preserves_users_on_reopen() -> Result<()
     user::Entity::insert(user::ActiveModel {
         id: Set("test".to_owned()),
         name: Set("Test user".to_owned()),
+        role: Set("member".to_owned()),
         email: Set("test@example.com".to_owned()),
         email_verified: Set(false),
         created_at: Set(now),
@@ -95,7 +96,7 @@ async fn auth_migration_upgrades_and_rolls_back_an_existing_database() -> Result
     assert!(!settings_exist);
 
     for statement in [
-        "INSERT INTO user VALUES ('u', 'User', 'test@example.com', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        "INSERT INTO user (id, name, email, emailVerified, createdAt, updatedAt) VALUES ('u', 'User', 'test@example.com', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
         "INSERT INTO session (id, userId, token, expiresAt, createdAt, updatedAt)
          VALUES ('s', 'u', 'token', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
         "INSERT INTO account (id, userId, accountId, providerId, createdAt, updatedAt)
@@ -112,7 +113,7 @@ async fn auth_migration_upgrades_and_rolls_back_an_existing_database() -> Result
     assert!(user.email_verified);
 
     for statement in [
-        "INSERT INTO user VALUES ('other', 'User', 'test@example.com', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+        "INSERT INTO user (id, name, email, emailVerified, createdAt, updatedAt) VALUES ('other', 'User', 'test@example.com', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
         "INSERT INTO session (id, userId, token, expiresAt, createdAt, updatedAt)
          VALUES ('duplicate', 'u', 'token', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
         "INSERT INTO session (id, userId, token, expiresAt, createdAt, updatedAt)
@@ -129,17 +130,15 @@ async fn auth_migration_upgrades_and_rolls_back_an_existing_database() -> Result
         assert!(error.to_string().contains("constraint failed"), "{error}");
     }
 
-    Migrator::down(&database, Some(1)).await?;
+    Migrator::down(&database, Some(2)).await?;
     let settings: i64 = sqlx::query_scalar("SELECT count(*) FROM settings")
         .fetch_one(pool)
         .await?;
     assert_eq!(settings, 0);
-    assert!(
-        user::Entity::find_by_id("u")
-            .one(&database)
-            .await?
-            .is_some()
-    );
+    let users: i64 = sqlx::query_scalar("SELECT count(*) FROM user")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(users, 1);
 
     Migrator::down(&database, Some(1)).await?;
     let tables: i64 = sqlx::query_scalar(

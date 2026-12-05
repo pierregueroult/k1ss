@@ -31,6 +31,8 @@ pub(crate) enum ServerError {
     },
     #[error(transparent)]
     OpenDatabase(anyhow::Error),
+    #[error("Failed to initialize the owner account")]
+    InitOwner(#[source] anyhow::Error),
     #[error("Failed to notify systemd that k1ss is ready")]
     NotifyReady(#[source] io::Error),
     #[error("Failed to accept a connection")]
@@ -42,7 +44,7 @@ pub(crate) enum ServerError {
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub(crate) async fn run(address: SocketAddr) -> Result<(), ServerError> {
+pub(crate) async fn run(address: SocketAddr, secure_cookies: bool) -> Result<(), ServerError> {
     let mut terminate = signal(SignalKind::terminate()).map_err(|source| ServerError::Signal {
         signal: "SIGTERM",
         source,
@@ -57,7 +59,10 @@ pub(crate) async fn run(address: SocketAddr) -> Result<(), ServerError> {
     let database = crate::database::open(&crate::path::database_file())
         .await
         .map_err(ServerError::OpenDatabase)?;
-    let router = crate::http::router(database.clone());
+    crate::auth::owner::provision(&database)
+        .await
+        .map_err(ServerError::InitOwner)?;
+    let router = crate::http::router(database.clone(), secure_cookies);
     crate::service::notify_ready().map_err(ServerError::NotifyReady)?;
     println!("k1ss listening on {address}");
 

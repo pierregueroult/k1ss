@@ -6,6 +6,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: String,
     pub name: String,
+    pub role: String,
     pub email: String,
     #[sea_orm(column_name = "emailVerified")]
     pub email_verified: bool,
