@@ -3,6 +3,7 @@
   "type": "module",
   "private": true,
   "exports": {
+    "./theme-provider": "./src/providers/theme-provider.tsx",
     "./*": "./src/components/*.tsx",
     "./styles.css": "./src/styles/globals.css"
   },
