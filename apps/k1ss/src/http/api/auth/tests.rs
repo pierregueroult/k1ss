@@ -245,6 +245,43 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     .await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
+    {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        use uuid::Uuid;
+
+        let node_id = Uuid::new_v4();
+        database.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO nodes (id, site_id, name, hostname, status, created_at, updated_at)
+             SELECT ?, id, 'Test Agent', 'test-agent', 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+             FROM sites",
+            [node_id.into()],
+        )).await?;
+        let path = format!("/api/fleet/nodes/{node_id}/revoke");
+        let (status, _, _) = send(
+            &router,
+            Method::POST,
+            &path,
+            Some(&owner_cookie),
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, inventory) = send(
+            &router,
+            Method::GET,
+            "/api/fleet",
+            Some(&owner_cookie),
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(inventory["nodes"][0]["id"], node_id.to_string());
+        assert_eq!(inventory["nodes"][0]["revoked"], true);
+    }
+
     let (other_cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
     let (status, _, _) = send(
         &router, Method::POST, "/api/auth/change-password", Some(&owner_cookie), None,
