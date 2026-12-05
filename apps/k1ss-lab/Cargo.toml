@@ -2,5 +2,8 @@
 name = "k1ss-lab"
 version.workspace = true
 edition.workspace = true
+description = "Local development and testing environment for k1ss"
 
 [dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }

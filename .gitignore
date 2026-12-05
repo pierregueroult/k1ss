@@ -45,3 +45,5 @@ coverage
 *.tsbuildinfo
 
 .DS_Store
+
+/.state/
