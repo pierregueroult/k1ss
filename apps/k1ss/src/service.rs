@@ -1,0 +1,107 @@
+use anyhow::{Context, Result, ensure};
+use std::{
+    env, fs,
+    io::{self, Write},
+    os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            ffi::OsStrExt,
+            fs::PermissionsExt,
+            net::{SocketAddr, UnixDatagram},
+        },
+    },
+    path::{Path, PathBuf},
+    process::Command,
+};
+use tempfile::NamedTempFile;
+
+const UNIT_NAME: &str = "k1ss.service";
+const UNIT_DIR: &str = "/etc/systemd/system";
+const BINARY_DIR: &str = "/usr/local/libexec/k1ss";
+const UNIT: &str = include_str!("../resources/k1ss.service");
+
+pub(crate) fn install() -> Result<()> {
+    let unit_dir = Path::new(UNIT_DIR);
+    let unit_path = unit_dir.join(UNIT_NAME);
+    let existing = match fs::read(&unit_path) {
+        Ok(existing) => {
+            ensure!(
+                existing == UNIT.as_bytes(),
+                "A different unit already exists at {}",
+                unit_path.display()
+            );
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to inspect {}", unit_path.display()));
+        }
+    };
+
+    let binary_dir = Path::new(BINARY_DIR);
+    fs::create_dir_all(binary_dir)
+        .context("Failed to prepare the k1ss service binary directory")?;
+    let mut binary =
+        NamedTempFile::new_in(binary_dir).context("Failed to stage the k1ss service binary")?;
+    io::copy(&mut fs::File::open("/proc/self/exe")?, &mut binary)?;
+    binary
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    binary.as_file().sync_all()?;
+    binary
+        .persist(binary_dir.join("k1ss"))
+        .context("Failed to install the k1ss service binary")?;
+
+    if !existing {
+        let mut unit =
+            NamedTempFile::new_in(unit_dir).context("Failed to stage the k1ss systemd unit")?;
+        unit.write_all(UNIT.as_bytes())?;
+        unit.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+        unit.as_file().sync_all()?;
+        if let Err(error) = unit.persist_noclobber(&unit_path) {
+            ensure!(
+                error.error.kind() == io::ErrorKind::AlreadyExists
+                    && fs::read(&unit_path)? == UNIT.as_bytes(),
+                "Failed to install {}: {error}",
+                unit_path.display()
+            );
+        }
+    }
+
+    let status = Command::new("systemctl")
+        .arg("daemon-reload")
+        .status()
+        .context("Failed to reload systemd")?;
+    ensure!(
+        status.success(),
+        "systemctl daemon-reload failed ({status})"
+    );
+    Ok(())
+}
+
+pub(crate) fn systemctl(action: &str) -> Result<()> {
+    let status = Command::new("systemctl")
+        .args(["--no-pager", action, UNIT_NAME])
+        .status()
+        .with_context(|| format!("Failed to run systemctl {action}"))?;
+    ensure!(
+        status.success(),
+        "systemctl {action} {UNIT_NAME} failed ({status})"
+    );
+    Ok(())
+}
+
+pub(crate) fn notify_ready() -> Result<()> {
+    if let Some(socket) = env::var_os("NOTIFY_SOCKET") {
+        let address = match socket.as_bytes().strip_prefix(b"@") {
+            Some(name) => SocketAddr::from_abstract_name(name)?,
+            None => SocketAddr::from_pathname(PathBuf::from(socket))?,
+        };
+        UnixDatagram::unbound()?
+            .send_to_addr(b"READY=1", &address)
+            .context("Failed to notify systemd that k1ss is ready")?;
+    }
+    Ok(())
+}

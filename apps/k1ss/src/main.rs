@@ -1,9 +1,17 @@
+#[cfg(any(target_os = "linux", test))]
 mod bootstrap;
 mod cli;
 mod commands;
+#[cfg(any(target_os = "linux", test))]
 mod config;
+#[cfg(target_os = "linux")]
+mod http;
+#[cfg(target_os = "linux")]
 mod path;
+#[cfg(target_os = "linux")]
 mod server;
+#[cfg(target_os = "linux")]
+mod service;
 
 use clap::Parser;
 use std::process::ExitCode;

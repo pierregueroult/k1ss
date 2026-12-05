@@ -1,10 +1,14 @@
-use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "linux")]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use std::{fs, io, io::Write, path::Path};
 use tempfile::NamedTempFile;
 
-use crate::{config::Config, path};
+use crate::config::Config;
 
+#[cfg(target_os = "linux")]
 pub(crate) fn run() -> Result<Config> {
+    use crate::path;
     for directory in [
         path::CONFIG_DIR,
         path::DATA_DIR,
@@ -80,6 +84,7 @@ mod tests {
         prepare_config(&config_path, directory.path())?;
 
         assert_eq!(fs::read_to_string(&config_path)?, existing);
+        assert_eq!(Config::load(&config_path)?.server.address().port(), 6000);
         Ok(())
     }
 }

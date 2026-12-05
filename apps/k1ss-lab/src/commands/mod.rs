@@ -12,8 +12,8 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
         Commands::Down => lima.instance("stop"),
         Commands::Status => lima.instance("list"),
         Commands::Shell => Lima::run(&mut lima.shell(&paths.root), "open the VM shell"),
-        Commands::Reload => up::run_k1ss(&lima, &paths),
-        Commands::Test => port::check(&lima, &paths),
+        Commands::Reload => up::run_k1ss(&lima, &paths, "restart"),
+        Commands::Test => port::check(),
         Commands::Destroy => lima.instance("delete"),
     }
 }

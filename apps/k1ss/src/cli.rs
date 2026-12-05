@@ -14,4 +14,6 @@ pub enum Commands {
     Restart,
     Status,
     Uninstall,
+    #[command(hide = true)]
+    Serve,
 }

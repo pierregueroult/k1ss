@@ -19,7 +19,7 @@ pub(crate) enum Commands {
     Shell,
     #[command(about = "Rebuild and run k1ss in the VM")]
     Reload,
-    #[command(about = "Check the forwarded TCP port")]
+    #[command(about = "Check k1ss through the forwarded port")]
     Test,
     #[command(about = "Delete the VM and its data")]
     Destroy,
