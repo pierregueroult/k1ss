@@ -94,6 +94,8 @@ pub(crate) async fn run(
             Ok((tcp, unix)) => {
                 let broker = crate::clusters::access::Broker::default();
                 router = router.layer(axum::Extension(broker.clone()));
+                let observations = crate::applications::observability::Broker::default();
+                router = router.layer(axum::Extension(observations.clone()));
                 router = router.layer(axum::Extension(
                     crate::clusters::transport::ProvisioningAvailable,
                 ));
@@ -102,6 +104,7 @@ pub(crate) async fn run(
                     unix,
                     database.clone(),
                     broker,
+                    observations,
                 )));
             }
             Err(error) => eprintln!("Cluster provisioning is unavailable: {error:#}"),

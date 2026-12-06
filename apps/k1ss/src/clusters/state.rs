@@ -92,6 +92,8 @@ pub(super) struct Job {
     pub(super) operation: Option<super::namespaces::Job>,
     #[serde(default)]
     pub(super) export: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) observation: Option<crate::applications::observability::Job>,
     #[serde(default)]
     pub(super) retirement: Option<super::retirement::Job>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -112,6 +114,8 @@ pub(super) struct Report {
     pub(super) operation: Option<super::namespaces::Report>,
     #[serde(default)]
     pub(super) exported: Option<super::access::ResultMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) observed: Option<crate::applications::observability::Report>,
     #[serde(default)]
     pub(super) retirement: Option<super::retirement::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -399,6 +403,7 @@ pub(super) async fn poll(
             installed: true,
             operation: None,
             export: None,
+            observation: None,
             retirement: None,
             deletion: Some(mode),
             deployment: None,
@@ -529,6 +534,7 @@ pub(super) async fn poll(
         installed: phase == "installed",
         operation,
         export: None,
+        observation: None,
         retirement,
         deletion: None,
         deployment,
@@ -650,6 +656,7 @@ mod tests {
                 inventory: None,
                 operation: None,
                 exported: None,
+                observed: None,
                 retirement: None,
                 deleted: None,
                 deployment: None,
@@ -676,6 +683,7 @@ mod tests {
                 inventory: None,
                 operation: None,
                 exported: None,
+                observed: None,
                 retirement: None,
                 deleted: None,
                 deployment: None,
@@ -733,6 +741,7 @@ mod tests {
             inventory: None,
             operation: None,
             exported: None,
+            observed: None,
             retirement: None,
             deleted,
             deployment: None,

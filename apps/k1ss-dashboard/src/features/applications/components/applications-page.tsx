@@ -28,6 +28,7 @@ import {
 import type { Configuration, Revision } from "../schemas";
 import { ApplicationForm } from "./application-form";
 import { ApplicationGraph } from "./application-graph";
+import { ApplicationObservability } from "./application-observability";
 import { ApplicationSecrets } from "./application-secrets";
 import { ReleaseHistory } from "./release-history";
 
@@ -414,6 +415,13 @@ export function ApplicationsPage() {
                     </ul>
                   </section>
                 )}
+                <ApplicationObservability
+                  key={`observability-${selected.applicationId}`}
+                  sessionId={session.id}
+                  applicationId={selected.applicationId}
+                  configuration={selected.configuration}
+                  canReadLogs={canManage}
+                />
                 <ApplicationGraph
                   key={`graph-${selected.applicationId}`}
                   sessionId={session.id}

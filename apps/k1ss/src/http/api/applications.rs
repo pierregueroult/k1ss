@@ -1,6 +1,6 @@
 use axum::{
-    Json, Router,
-    extract::{Path, State, rejection::JsonRejection},
+    Extension, Json, Router,
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode},
     middleware,
     response::{IntoResponse, Response},
@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::auth::{AuthState, input, protect};
 use crate::{
-    applications::{self, Configuration, Error, Revision, deployment, secrets},
+    applications::{self, Configuration, Error, Revision, deployment, observability, secrets},
     auth::{AuthError, Role, sessions::require_current_admin},
 };
 
@@ -22,6 +22,16 @@ pub(super) fn routes(state: AuthState) -> Router {
         .route("/{id}", get(detail).patch(update).delete(delete))
         .route("/{id}/revisions", get(history))
         .route("/{id}/layout", get(layout).patch(save_layout))
+        .route(
+            "/{id}/environments/{environment}/observability",
+            get(inventory),
+        )
+        .route("/{id}/environments/{environment}/pods", get(pods))
+        .route("/{id}/environments/{environment}/logs", get(logs))
+        .route(
+            "/{id}/environments/{environment}/logs/stream",
+            get(log_stream),
+        )
         .route("/{id}/builds", get(builds))
         .route("/{id}/secrets", get(list_secrets).post(create_secret))
         .route(
@@ -170,6 +180,124 @@ async fn deploy(
         StatusCode::ACCEPTED,
         Json(serde_json::json!({ "id": operation })),
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LogSelection {
+    pod: String,
+    container: String,
+    #[serde(default)]
+    previous: bool,
+    since_seconds: u32,
+}
+
+impl From<LogSelection> for observability::Query {
+    fn from(selection: LogSelection) -> Self {
+        Self::Logs {
+            pod: selection.pod,
+            container: selection.container,
+            previous: selection.previous,
+            since_seconds: selection.since_seconds,
+        }
+    }
+}
+
+async fn inventory(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Path((id, environment)): Path<(Uuid, Uuid)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.require_identity(&headers).await?;
+    let scope = observability::scope(&state.database, id, environment).await?;
+    Ok(Json(
+        observability::inventory(&state.database, &scope).await?,
+    ))
+}
+
+async fn pods(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Path((id, environment)): Path<(Uuid, Uuid)>,
+    broker: Option<Extension<observability::Broker>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state.require_identity(&headers).await?;
+    let scope = observability::scope(&state.database, id, environment).await?;
+    let broker = observation_broker(broker, &scope)?;
+    Ok(Json(
+        broker
+            .request(&scope, observability::Query::Pods)
+            .await
+            .map_err(|_| Error::Conflict("Pod observation is temporarily unavailable"))?,
+    ))
+}
+
+async fn logs(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Path((id, environment)): Path<(Uuid, Uuid)>,
+    broker: Option<Extension<observability::Broker>>,
+    Query(selection): Query<LogSelection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let identity = state.require_identity(&headers).await?;
+    Role::require_admin(&identity.user.role)?;
+    let scope = observability::scope(&state.database, id, environment).await?;
+    let broker = observation_broker(broker, &scope)?;
+    let query = observability::Query::from(selection);
+    query.validate()?;
+    Ok(Json(broker.request(&scope, query).await.map_err(|_| {
+        Error::Conflict("The requested log window is unavailable")
+    })?))
+}
+
+async fn log_stream(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Path((id, environment)): Path<(Uuid, Uuid)>,
+    broker: Option<Extension<observability::Broker>>,
+    Query(selection): Query<LogSelection>,
+) -> Result<impl IntoResponse, ApiError> {
+    use axum::response::sse::{Event, Sse};
+    use std::{convert::Infallible, time::Duration};
+
+    let identity = state.require_identity(&headers).await?;
+    Role::require_admin(&identity.user.role)?;
+    let scope = observability::scope(&state.database, id, environment).await?;
+    let broker = observation_broker(broker, &scope)?;
+    let query = observability::Query::from(selection);
+    query.validate()?;
+    let stream = futures_util::stream::unfold(
+        (broker, scope, query, 0),
+        |(broker, scope, query, index)| async move {
+            if index == 4 {
+                return None;
+            }
+            if index > 0 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let event = match broker.request(&scope, query.clone()).await {
+                Ok(data) => Event::default().event("logs").data(data.to_string()),
+                Err(_) => Event::default()
+                    .event("unavailable")
+                    .data("The requested log window is unavailable"),
+            };
+            Some((
+                Ok::<_, Infallible>(event),
+                (broker, scope, query, index + 1),
+            ))
+        },
+    );
+    Ok(Sse::new(stream))
+}
+
+fn observation_broker(
+    broker: Option<Extension<observability::Broker>>,
+    scope: &observability::Scope,
+) -> Result<observability::Broker, ApiError> {
+    broker
+        .filter(|_| scope.local)
+        .map(|Extension(broker)| broker)
+        .ok_or_else(|| Error::Conflict("Live observations require a local cluster agent").into())
 }
 
 async fn layout(

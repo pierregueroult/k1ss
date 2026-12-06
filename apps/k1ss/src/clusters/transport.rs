@@ -21,7 +21,7 @@ use super::{
     distribution, node,
     state::{self, Job, Report},
 };
-use crate::{network::CONTROLLER_ADDRESS, path::RUNTIME_DIR};
+use crate::{applications::observability, network::CONTROLLER_ADDRESS, path::RUNTIME_DIR};
 
 const ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(CONTROLLER_ADDRESS), 5479);
 const DEADLINE: Duration = Duration::from_secs(8);
@@ -62,6 +62,7 @@ pub(crate) async fn controller(
     unix: UnixListener,
     database: DatabaseConnection,
     broker: Broker,
+    observations: observability::Broker,
 ) {
     let mut connections = JoinSet::new();
     loop {
@@ -73,7 +74,7 @@ pub(crate) async fn controller(
                         let IpAddr::V4(address) = source.ip() else { continue };
                         let Some(slot) = state::address_slot(address).filter(|slot| *slot > 1) else { continue };
                         let database = database.clone();
-                        connections.spawn(serve(socket, database, slot, broker.clone()));
+                        connections.spawn(serve(socket, database, slot, broker.clone(), observations.clone()));
                     }
                     Err(error) => {
                         eprintln!("Cluster listener failed: {error}");
@@ -84,7 +85,7 @@ pub(crate) async fn controller(
             accepted = unix.accept(), if connections.len() < MAX_CONNECTIONS => {
                 match accepted {
                     Ok((socket, _)) if socket.peer_cred().is_ok_and(|credentials| credentials.uid() == 0) => {
-                        connections.spawn(serve(socket, database.clone(), 1, broker.clone()));
+                        connections.spawn(serve(socket, database.clone(), 1, broker.clone(), observations.clone()));
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -102,9 +103,13 @@ async fn serve(
     database: DatabaseConnection,
     slot: u16,
     broker: Broker,
+    observations: observability::Broker,
 ) {
     let _ = timeout(DEADLINE, async {
         let mut report = read::<Option<Report>>(&mut socket).await?;
+        let observed = report
+            .as_mut()
+            .and_then(|report| report.observed.take().map(|value| (report.cluster, value)));
         let exported = report.as_mut().and_then(|report| {
             report
                 .exported
@@ -126,6 +131,16 @@ async fn serve(
                 && deployment.prepare(&database, job.cluster).await.is_err()
             {
                 eprintln!("Cluster deployment could not open its required application secrets");
+            }
+            if slot == 1 {
+                job.observation = observations
+                    .pending(
+                        job.cluster,
+                        observed
+                            .filter(|(cluster, _)| *cluster == job.cluster)
+                            .map(|(_, value)| value),
+                    )
+                    .await;
             }
             job.export = broker
                 .pending(
@@ -190,6 +205,7 @@ async fn agent(local: bool, wireguard_unit: Option<String>) {
                     inventory: None,
                     operation: None,
                     exported: None,
+                    observed: None,
                     retirement: None,
                     deleted: None,
                     deployment: None,
@@ -218,6 +234,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             inventory: None,
             operation: None,
             exported: None,
+            observed: None,
             retirement: None,
             deleted: Some(result.is_ok()),
             deployment: None,
@@ -247,6 +264,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             inventory: None,
             operation: None,
             exported: None,
+            observed: None,
             retirement,
             deleted: None,
             deployment: None,
@@ -264,6 +282,9 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
     let deployment = job
         .deployment
         .map(|job_deploy| crate::applications::deployment::execute(job.address, job_deploy));
+    let observed = job
+        .observation
+        .map(|observation| observability::execute(job.address, observation));
     let inventory = super::kubernetes::observe(job.address);
     let ready_addresses = inventory
         .nodes
@@ -279,6 +300,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
         inventory: Some(inventory),
         operation,
         exported,
+        observed,
         retirement,
         deleted: None,
         deployment,

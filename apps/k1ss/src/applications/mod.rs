@@ -3,6 +3,7 @@ pub(crate) mod deployment;
 pub(crate) mod git;
 pub(crate) mod layout;
 mod networking;
+pub(crate) mod observability;
 pub(crate) mod secrets;
 mod volumes;
 

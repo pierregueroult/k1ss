@@ -115,6 +115,14 @@ impl Plan {
     }
 }
 
+pub(super) async fn observation_target(
+    db: &impl sea_orm::ConnectionTrait,
+    application: Uuid,
+    environment: Uuid,
+) -> Result<environment::Model, Error> {
+    lifecycle::target(db, application, environment).await
+}
+
 pub(crate) use lifecycle::{EnvironmentState, change_state, environment_states, retry};
 pub(crate) use rollback::{ReleaseSummary, releases, restore_release};
 
