@@ -8,6 +8,14 @@ const componentSchema = z.object({
   name: nameSchema,
   kind: z.enum(["service", "stateful"]),
   image: imageSchema.nullable(),
+  git: z
+    .object({
+      repository: z.string().min(1),
+      branch: z.string().min(1),
+      context: z.string().min(1),
+      dockerfile: z.string().min(1),
+    })
+    .optional(),
   replicas: replicasSchema,
   cpuMillis: z.number().int().positive().max(4294967295).optional(),
   memoryMib: z.number().int().positive().max(4294967295).optional(),

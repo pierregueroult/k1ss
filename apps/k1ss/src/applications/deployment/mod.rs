@@ -1,8 +1,8 @@
 mod kubernetes;
 mod lifecycle;
 mod networking;
-mod reconciliation;
-mod registry;
+pub(super) mod reconciliation;
+pub(super) mod registry;
 mod rollback;
 mod runtime_secrets;
 mod storage;
@@ -129,6 +129,8 @@ struct Workload {
     readiness: Option<Probe>,
     #[serde(default)]
     resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_commit: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -163,7 +165,7 @@ pub(crate) struct Status {
     created_at: DateTimeUtc,
 }
 
-fn now() -> DateTimeUtc {
+pub(super) fn now() -> DateTimeUtc {
     DateTimeUtc::from(std::time::SystemTime::now())
 }
 
@@ -215,15 +217,16 @@ pub(crate) async fn enqueue(
     target: Uuid,
     generation: i32,
 ) -> Result<Uuid, Error> {
-    enqueue_with_artifacts(db, app, target, generation, None).await
+    enqueue_with_artifacts(db, app, target, generation, None, &Default::default()).await
 }
 
-async fn enqueue_with_artifacts(
+pub(super) async fn enqueue_with_artifacts(
     db: &DatabaseTransaction,
     app: Uuid,
     target: Uuid,
     generation: i32,
     artifacts: Option<&operation::Model>,
+    builds: &std::collections::BTreeMap<Uuid, super::git::Artifact>,
 ) -> Result<Uuid, Error> {
     if lifecycle::target(db, app, target).await?.suspended {
         return Err(Error::Conflict(
@@ -259,13 +262,20 @@ async fn enqueue_with_artifacts(
         .into_iter()
         .map(|component| {
             let overrides = environment.overrides.get(&component.id);
-            let image = overrides
-                .and_then(|override_| override_.image.clone())
+            let override_image = overrides.and_then(|override_| override_.image.clone());
+            let artifact = if component.git.is_some() && override_image.is_none() {
+                Some(builds.get(&component.id).ok_or(Error::Conflict(
+                    "The Git image is still waiting for a verified build",
+                ))?)
+            } else {
+                None
+            };
+            let image = artifact
+                .map(|artifact| artifact.image.clone())
+                .or(override_image)
                 .or(component.image)
                 .filter(|image| registry::reference(image).is_some())
-                .ok_or(Error::Invalid(
-                    "Every component needs a supported public Docker Hub image",
-                ))?;
+                .ok_or(Error::Invalid("Every component needs a supported image"))?;
             let replicas = overrides
                 .and_then(|override_| override_.replicas)
                 .unwrap_or(component.replicas);
@@ -282,7 +292,8 @@ async fn enqueue_with_artifacts(
                 cpu_millis: component.cpu_millis,
                 memory_mib: component.memory_mib,
                 readiness: component.readiness,
-                resolved: false,
+                resolved: artifact.is_some(),
+                git_commit: artifact.map(|artifact| artifact.commit.clone()),
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
@@ -317,13 +328,27 @@ async fn enqueue_with_artifacts(
         }
     }
     if let Some(artifacts) = artifacts {
-        let pinned = reconciliation::reuse_images(db, artifacts, &mut plan).await?;
-        if pinned {
-            let release = record_release(db, app, target, generation, &plan).await?;
-            return queue(db, app, target, generation, Some(release), &plan).await;
-        }
+        reconciliation::reuse_images(db, artifacts, &mut plan).await?;
+    }
+    if plan.workloads.iter().all(|workload| workload.resolved) {
+        let release = record_release(db, app, target, generation, &plan).await?;
+        return queue(db, app, target, generation, Some(release), &plan).await;
     }
     queue(db, app, target, generation, None, &plan).await
+}
+
+pub(super) fn git_matches(
+    plan: &str,
+    builds: &std::collections::BTreeMap<Uuid, super::git::Artifact>,
+) -> Result<bool, Error> {
+    let plan: Plan = serde_json::from_str(plan)?;
+    Ok(builds.iter().all(|(component, build)| {
+        plan.workloads.iter().any(|workload| {
+            workload.id == *component
+                && workload.git_commit.as_deref() == Some(build.commit.as_str())
+                && workload.image == build.image
+        })
+    }))
 }
 
 async fn record_release(

@@ -63,7 +63,7 @@ pub(super) fn valid_digest(digest: &str) -> bool {
     })
 }
 
-pub(super) fn resolve(input: &str) -> Result<String> {
+pub(in crate::applications) fn resolve(input: &str) -> Result<String> {
     let (repository, version) =
         reference(input).context("Unsupported Docker Hub image reference")?;
     let config = ureq::Agent::config_builder()

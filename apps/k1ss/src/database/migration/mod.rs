@@ -26,6 +26,8 @@ mod m20261206_000020_create_application_secrets;
 
 mod m20261206_000021_record_environment_suspension;
 
+mod m20261206_000022_create_application_builds;
+
 use sea_orm_migration::prelude::*;
 
 pub(super) struct Migrator;
@@ -55,6 +57,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261206_000019_create_application_deployments::Migration),
             Box::new(m20261206_000020_create_application_secrets::Migration),
             Box::new(m20261206_000021_record_environment_suspension::Migration),
+            Box::new(m20261206_000022_create_application_builds::Migration),
         ]
     }
 }

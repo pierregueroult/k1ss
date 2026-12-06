@@ -25,6 +25,8 @@ pub(super) struct Component {
     name: String,
     pub(super) kind: Kind,
     pub(super) image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) git: Option<super::git::Source>,
     pub(super) replicas: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) cpu_millis: Option<u32>,
@@ -85,6 +87,9 @@ impl Configuration {
                 return Err(Error::Invalid("Component IDs must be unique and non-empty"));
             }
             validate_image(component.image.as_deref())?;
+            if let Some(source) = &component.git {
+                source.validate()?;
+            }
             if component.cpu_millis == Some(0) || component.memory_mib == Some(0) {
                 return Err(Error::Invalid("CPU and memory must be positive"));
             }

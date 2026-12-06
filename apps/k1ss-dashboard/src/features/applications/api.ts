@@ -38,6 +38,26 @@ export const deploymentsQuery = (sessionId: string, id: string) =>
     refetchInterval: 3000,
   });
 
+export const buildsQuery = (sessionId: string, id: string) =>
+  queryOptions({
+    queryKey: [...applicationsQuery(sessionId).queryKey, id, "builds"],
+    queryFn: ({ signal }) =>
+      request(
+        `/applications/${id}/builds`,
+        z.array(
+          z.object({
+            repository: z.string(),
+            commit: z.string(),
+            phase: z.enum(["building", "ready", "failed"]),
+            image: z.string().nullable(),
+          }),
+        ),
+        { signal },
+      ),
+    enabled: Boolean(id),
+    refetchInterval: 3000,
+  });
+
 export const releasesQuery = (sessionId: string, id: string) =>
   queryOptions({
     queryKey: [...applicationsQuery(sessionId).queryKey, id, "releases"],

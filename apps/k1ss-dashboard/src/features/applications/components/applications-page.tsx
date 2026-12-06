@@ -19,6 +19,7 @@ import { clustersQuery } from "../../clusters/api";
 import {
   applicationsApi,
   applicationsQuery,
+  buildsQuery,
   deploymentsQuery,
   environmentStatesQuery,
   revisionsQuery,
@@ -43,6 +44,12 @@ export function ApplicationsPage() {
   const history = useQuery(revisionsQuery(session.id, selected?.applicationId ?? ""));
   const deploymentOptions = deploymentsQuery(session.id, selected?.applicationId ?? "");
   const deployments = useQuery(deploymentOptions);
+  const builds = useQuery(
+    buildsQuery(
+      session.id,
+      selected?.configuration.components.some(({ git }) => git) ? selected.applicationId : "",
+    ),
+  );
   const secretOptions = secretsQuery(session.id, selected?.applicationId ?? "", canManage);
   const secrets = useQuery(secretOptions);
   const statesOptions = environmentStatesQuery(session.id, selected?.applicationId ?? "");
@@ -390,6 +397,22 @@ export function ApplicationsPage() {
                     ))}
                   </ul>
                 </section>
+                {selected.configuration.components.some(({ git }) => git) && (
+                  <section>
+                    <h2 className="font-medium">Builds</h2>
+                    <RequestError error={builds.error} />
+                    {builds.data?.length === 0 && (
+                      <p className="text-muted-foreground">No builds recorded.</p>
+                    )}
+                    <ul>
+                      {builds.data?.map((build, index) => (
+                        <li key={index}>
+                          {build.repository} · {build.commit.slice(0, 12)} · {build.phase}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
                 <ReleaseHistory
                   key={selected.applicationId}
                   sessionId={session.id}

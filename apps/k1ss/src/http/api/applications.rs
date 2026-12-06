@@ -21,6 +21,7 @@ pub(super) fn routes(state: AuthState) -> Router {
         .route("/", get(list).post(create))
         .route("/{id}", get(detail).patch(update).delete(delete))
         .route("/{id}/revisions", get(history))
+        .route("/{id}/builds", get(builds))
         .route("/{id}/secrets", get(list_secrets).post(create_secret))
         .route(
             "/{id}/secrets/{secret}",
@@ -168,6 +169,15 @@ async fn deploy(
         StatusCode::ACCEPTED,
         Json(serde_json::json!({ "id": operation })),
     ))
+}
+
+async fn builds(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<applications::git::BuildSummary>>, ApiError> {
+    state.require_identity(&headers).await?;
+    Ok(Json(applications::git::history(&state.database, id).await?))
 }
 
 async fn releases(

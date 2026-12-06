@@ -110,7 +110,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
         })
 }
 
-fn command() -> Command {
+pub(crate) fn command() -> Command {
     let mut command = Command::new("git");
     command
         .env_clear()
@@ -122,7 +122,7 @@ fn command() -> Command {
     command
 }
 
-async fn git_output(command: &mut Command) -> Result<Vec<u8>> {
+pub(crate) async fn git_output(command: &mut Command) -> Result<Vec<u8>> {
     let output = timeout(Duration::from_secs(10), command.output()).await??;
     ensure!(
         output.status.success(),

@@ -68,6 +68,7 @@ pub(crate) async fn run(
     crate::auth::owner::provision(&database)
         .await
         .map_err(ServerError::InitOwner)?;
+    let builds = tokio::spawn(crate::applications::git::run(database.clone()));
     let mut router = crate::http::router(database.clone(), secure_cookies);
     let mut metrics = None;
     let mut clusters = None;
@@ -175,6 +176,8 @@ pub(crate) async fn run(
         network.abort();
         let _ = network.await;
     }
+    builds.abort();
+    let _ = builds.await;
     timeout(Duration::from_secs(3), database.close())
         .await
         .map_err(ServerError::DatabaseShutdownTimeout)?

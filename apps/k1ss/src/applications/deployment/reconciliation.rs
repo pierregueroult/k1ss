@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::{
     ACTIVE, Configuration, Error, Plan, application, enqueue_with_artifacts, environment,
-    operation, registry, revision,
+    operation, revision,
 };
 
 pub(super) async fn schedule(db: &DatabaseTransaction, cluster: Uuid) -> Result<(), Error> {
@@ -65,7 +65,16 @@ pub(super) async fn schedule(db: &DatabaseTransaction, cluster: Uuid) -> Result<
             .order_by_desc(operation::Column::CreatedAt)
             .one(db)
             .await?;
-        match enqueue_with_artifacts(db, app.id, target.id, next.number, baseline.as_ref()).await {
+        match enqueue_with_artifacts(
+            db,
+            app.id,
+            target.id,
+            next.number,
+            baseline.as_ref(),
+            &Default::default(),
+        )
+        .await
+        {
             Ok(_) | Err(Error::Invalid(_)) | Err(Error::Conflict(_)) => {}
             Err(error) => return Err(error),
         }
@@ -77,11 +86,13 @@ pub(super) async fn reuse_images(
     db: &DatabaseTransaction,
     baseline: &operation::Model,
     plan: &mut Plan,
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let previous: Plan = serde_json::from_str(&baseline.plan)?;
     let source = snapshot(db, baseline.application_id, baseline.revision).await?;
     for workload in &mut plan.workloads {
-        if effective_image(&source, plan.environment, workload.id) == Some(workload.image.as_str())
+        if workload.git_commit.is_none()
+            && effective_image(&source, plan.environment, workload.id)
+                == Some(workload.image.as_str())
             && let Some(pinned) = previous
                 .workloads
                 .iter()
@@ -91,13 +102,7 @@ pub(super) async fn reuse_images(
             workload.resolved = true;
         }
     }
-    Ok(plan.workloads.iter().all(|workload| {
-        workload.resolved
-            && workload
-                .image
-                .split_once('@')
-                .is_some_and(|(_, digest)| registry::valid_digest(digest))
-    }))
+    Ok(())
 }
 
 async fn snapshot(
@@ -123,14 +128,14 @@ fn effective_image(config: &Configuration, target: Uuid, component: Uuid) -> Opt
         .or(item.image.as_deref())
 }
 
-fn effective(config: &Configuration, target: Uuid) -> Option<Value> {
+pub(in crate::applications) fn effective(config: &Configuration, target: Uuid) -> Option<Value> {
     let environment = config.environments.iter().find(|item| item.id == target)?;
     let workloads = config.components.iter().map(|component| {
         let replicas = environment.overrides.get(&component.id).and_then(|value| value.replicas)
             .unwrap_or(component.replicas);
         (component.id, json!({
             "kind":component.kind,"replicas":replicas,"image":effective_image(config,target,component.id),
-            "cpu":component.cpu_millis,"memory":component.memory_mib,"probe":component.readiness
+            "git":component.git,"cpu":component.cpu_millis,"memory":component.memory_mib,"probe":component.readiness
         }))
     }).collect::<BTreeMap<_,_>>();
     let endpoints = config

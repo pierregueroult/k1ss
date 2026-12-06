@@ -1,5 +1,6 @@
 pub(crate) mod account;
 pub(crate) mod application;
+pub(crate) mod application_build;
 pub(crate) mod application_deployment_operation;
 pub(crate) mod application_environment;
 pub(crate) mod application_release;

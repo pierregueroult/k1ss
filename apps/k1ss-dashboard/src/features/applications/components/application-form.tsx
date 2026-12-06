@@ -175,6 +175,55 @@ export function ApplicationForm({ revision, clusters, busy, secrets, onSave, onC
                 Remove
               </Button>
               <details className="md:col-span-5">
+                <summary className="cursor-pointer text-sm">Git source</summary>
+                {component.git ? (
+                  <div className="mt-2 grid gap-2 md:grid-cols-5">
+                    {(["repository", "branch", "context", "dockerfile"] as const).map((field) => (
+                      <label key={field} className="space-y-1 text-sm">
+                        {field}
+                        <Input
+                          required
+                          value={component.git?.[field] ?? ""}
+                          onChange={(event) => {
+                            if (component.git)
+                              changeComponent({
+                                ...component,
+                                git: { ...component.git, [field]: event.target.value },
+                              });
+                          }}
+                        />
+                      </label>
+                    ))}
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => changeComponent({ ...component, git: undefined })}
+                    >
+                      Use OCI
+                    </Button>
+                  </div>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="mt-2"
+                    onClick={() =>
+                      changeComponent({
+                        ...component,
+                        git: {
+                          repository: "",
+                          branch: "main",
+                          context: ".",
+                          dockerfile: "Dockerfile",
+                        },
+                      })
+                    }
+                  >
+                    Use Git
+                  </Button>
+                )}
+              </details>
+              <details className="md:col-span-5">
                 <summary className="cursor-pointer text-sm">Resources and readiness</summary>
                 <div className="mt-2 grid gap-3 md:grid-cols-4">
                   <label className="space-y-1 text-sm">

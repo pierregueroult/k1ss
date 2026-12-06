@@ -1,5 +1,6 @@
 mod configuration;
 pub(crate) mod deployment;
+pub(crate) mod git;
 mod networking;
 pub(crate) mod secrets;
 mod volumes;
