@@ -1,6 +1,7 @@
-import { createFileRoute } from '@tanstack/react-router'
-import { FleetOverview } from '../../features/fleet/components/fleet-overview'
+import { createFileRoute } from "@tanstack/react-router";
 
-export const Route = createFileRoute('/_authenticated/fleet')({
+import { FleetOverview } from "../../features/fleet/components/fleet-overview";
+
+export const Route = createFileRoute("/_authenticated/fleet")({
   component: FleetOverview,
-})
+});

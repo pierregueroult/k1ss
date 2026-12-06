@@ -1,14 +1,14 @@
-"use client"
+"use client";
 
-import * as React from "react"
 import {
   ProgressIndicator as ProgressIndicatorPrimitive,
   ProgressLabel as ProgressLabelPrimitive,
   Progress as ProgressRoot,
   ProgressTrack as ProgressTrackPrimitive,
   ProgressValue as ProgressValuePrimitive,
-} from "@ui-sdk/react/progress"
-import { cn } from "cn"
+} from "@ui-sdk/react/progress";
+import { cn } from "cn";
+import * as React from "react";
 
 function Progress({
   className,
@@ -16,7 +16,7 @@ function Progress({
   value,
   ...props
 }: Omit<React.ComponentProps<typeof ProgressRoot>, "children"> & {
-  children?: React.ReactNode
+  children?: React.ReactNode;
 }) {
   return (
     <ProgressRoot
@@ -30,7 +30,7 @@ function Progress({
         <ProgressIndicator />
       </ProgressTrack>
     </ProgressRoot>
-  )
+  );
 }
 
 function ProgressTrack({
@@ -41,12 +41,12 @@ function ProgressTrack({
     <ProgressTrackPrimitive
       className={cn(
         "relative flex h-1 w-full items-center overflow-x-hidden rounded-md bg-muted",
-        className
+        className,
       )}
       data-slot="progress-track"
       {...props}
     />
-  )
+  );
 }
 
 function ProgressIndicator({
@@ -58,7 +58,7 @@ function ProgressIndicator({
       className={cn("h-full bg-primary transition-all", className)}
       {...props}
     />
-  )
+  );
 }
 
 function ProgressLabel({
@@ -71,7 +71,7 @@ function ProgressLabel({
       data-slot="progress-label"
       {...props}
     />
-  )
+  );
 }
 
 function ProgressValue({
@@ -80,20 +80,11 @@ function ProgressValue({
 }: React.ComponentProps<typeof ProgressValuePrimitive>) {
   return (
     <ProgressValuePrimitive
-      className={cn(
-        "ms-auto text-xs/relaxed text-muted-foreground tabular-nums",
-        className
-      )}
+      className={cn("ms-auto text-xs/relaxed text-muted-foreground tabular-nums", className)}
       data-slot="progress-value"
       {...props}
     />
-  )
+  );
 }
 
-export {
-  Progress,
-  ProgressTrack,
-  ProgressIndicator,
-  ProgressLabel,
-  ProgressValue,
-}
+export { Progress, ProgressTrack, ProgressIndicator, ProgressLabel, ProgressValue };

@@ -16,4 +16,4 @@ export {
   IconSettings,
   IconStack2,
   IconUsers,
-} from "@tabler/icons-react"
+} from "@tabler/icons-react";

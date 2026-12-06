@@ -1,0 +1,25 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "printWidth": 100,
+  "tabWidth": 2,
+  "useTabs": false,
+  "semi": true,
+  "singleQuote": false,
+  "jsxSingleQuote": false,
+  "trailingComma": "all",
+  "bracketSpacing": true,
+  "insertFinalNewline": true,
+  "endOfLine": "lf",
+  "ignorePatterns": [
+    "**/routeTree.gen.ts",
+    "bun.lock",
+    "**/.astro/**",
+    "**/dist/**",
+    "**/*.toml",
+    "**/*.yaml",
+    "**/*.yml"
+  ],
+  "sortTailwindcss": true,
+  "sortImports": true,
+  "sortPackageJson": true
+}

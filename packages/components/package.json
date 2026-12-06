@@ -1,7 +1,7 @@
 {
   "name": "@k1ss/components",
-  "type": "module",
   "private": true,
+  "type": "module",
   "exports": {
     "./icons": "./src/icons/index.tsx",
     "./theme-provider": "./src/providers/theme-provider.tsx",
@@ -9,7 +9,10 @@
     "./styles.css": "./src/styles/globals.css"
   },
   "scripts": {
-    "check": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "oxlint",
+    "test": "vitest run",
+    "clean": "rm -rf node_modules/.tmp"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
@@ -25,15 +28,18 @@
     "tw-animate-css": "^1.4.0",
     "zod": "^4.6.7"
   },
-  "peerDependencies": {
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1"
-  },
   "devDependencies": {
+    "@k1ss/oxc-config": "workspace:*",
+    "@k1ss/tsconfig": "workspace:*",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "oxlint": "^1.96.0",
     "tailwindcss": "^4.3.5",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  },
+  "peerDependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   }
 }

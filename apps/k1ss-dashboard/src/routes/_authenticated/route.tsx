@@ -1,25 +1,32 @@
-import { SidebarInset, SidebarProvider, SidebarTrigger } from '@k1ss/components/sidebar'
-import { useQuery } from '@tanstack/react-query'
-import { createFileRoute, Navigate, Outlet, useMatches } from '@tanstack/react-router'
-import { identityQuery } from '../../features/auth/api'
-import { SessionStatus } from '../../features/auth/components/session-status'
-import { IdentityContext } from '../../features/auth/hooks/identity'
-import { DashboardSidebar } from '../../features/dashboard/components/dashboard-sidebar'
-import { dashboardRedirect } from '../../features/dashboard/navigation'
+import { SidebarInset, SidebarProvider, SidebarTrigger } from "@k1ss/components/sidebar";
+import { useQuery } from "@tanstack/react-query";
+import { createFileRoute, Navigate, Outlet, useMatches } from "@tanstack/react-router";
 
-export const Route = createFileRoute('/_authenticated')({
+import { identityQuery } from "../../features/auth/api";
+import { SessionStatus } from "../../features/auth/components/session-status";
+import { IdentityContext } from "../../features/auth/hooks/identity";
+import { DashboardSidebar } from "../../features/dashboard/components/dashboard-sidebar";
+import { dashboardRedirect } from "../../features/dashboard/navigation";
+
+export const Route = createFileRoute("/_authenticated")({
   component: DashboardLayout,
-})
+});
 
 function DashboardLayout() {
-  const identity = useQuery(identityQuery)
-  const redirect = useMatches({ select: (matches) => dashboardRedirect(matches.at(-1)?.fullPath) })
+  const identity = useQuery(identityQuery);
+  const redirect = useMatches({ select: (matches) => dashboardRedirect(matches.at(-1)?.fullPath) });
 
   if (identity.data === undefined) {
-    return <SessionStatus error={identity.error} fetching={identity.isFetching} retry={() => void identity.refetch()} />
+    return (
+      <SessionStatus
+        error={identity.error}
+        fetching={identity.isFetching}
+        retry={() => void identity.refetch()}
+      />
+    );
   }
   if (!identity.data) {
-    return <Navigate to="/login" search={{ redirect }} replace />
+    return <Navigate to="/login" search={{ redirect }} replace />;
   }
 
   return (
@@ -34,5 +41,5 @@ function DashboardLayout() {
         </SidebarInset>
       </SidebarProvider>
     </IdentityContext.Provider>
-  )
+  );
 }

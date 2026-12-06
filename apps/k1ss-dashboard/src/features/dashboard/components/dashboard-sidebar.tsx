@@ -9,17 +9,20 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   useSidebar,
-} from '@k1ss/components/sidebar'
-import { Link } from '@tanstack/react-router'
-import { useIdentity } from '../../auth/hooks/identity'
-import { canManageUsers } from '../../auth/schemas'
-import { DashboardUserMenu } from './dashboard-user-menu'
-import { navigation } from '../navigation'
+} from "@k1ss/components/sidebar";
+import { Link } from "@tanstack/react-router";
+
+import { useIdentity } from "../../auth/hooks/identity";
+import { canManageUsers } from "../../auth/schemas";
+import { navigation } from "../navigation";
+import { DashboardUserMenu } from "./dashboard-user-menu";
 
 export function DashboardSidebar() {
-  const { user } = useIdentity()
-  const groups = navigation.filter(({ label }) => label !== 'Management' || canManageUsers(user.role))
-  const { setOpenMobile } = useSidebar()
+  const { user } = useIdentity();
+  const groups = navigation.filter(
+    ({ label }) => label !== "Management" || canManageUsers(user.role),
+  );
+  const { setOpenMobile } = useSidebar();
 
   return (
     <Sidebar variant="inset">
@@ -33,7 +36,13 @@ export function DashboardSidebar() {
                   {items.map(({ label: name, to, icon: Icon }) => (
                     <SidebarMenuItem key={to}>
                       <SidebarMenuButton
-                        render={<Link to={to} activeProps={{ 'data-active': '' }} onClick={() => setOpenMobile(false)} />}
+                        render={
+                          <Link
+                            to={to}
+                            activeProps={{ "data-active": "" }}
+                            onClick={() => setOpenMobile(false)}
+                          />
+                        }
                       >
                         <Icon aria-hidden="true" />
                         <span>{name}</span>
@@ -50,5 +59,5 @@ export function DashboardSidebar() {
         <DashboardUserMenu />
       </SidebarFooter>
     </Sidebar>
-  )
+  );
 }

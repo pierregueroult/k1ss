@@ -1,17 +1,17 @@
-import * as React from "react"
-import * as DrawerPrimitive from "@ui-sdk/react/drawer"
-import { cn } from "cn"
+import * as DrawerPrimitive from "@ui-sdk/react/drawer";
+import { cn } from "cn";
+import * as React from "react";
 
-type SwipeDirection = "up" | "down" | "left" | "right"
+type SwipeDirection = "up" | "down" | "left" | "right";
 
 type DrawerContextProps = {
-  hasSnapPoints: boolean
-  modal: React.ComponentProps<typeof DrawerPrimitive.Drawer>["modal"]
-  showSwipeHandle: boolean
-  swipeDirection: SwipeDirection
-}
+  hasSnapPoints: boolean;
+  modal: React.ComponentProps<typeof DrawerPrimitive.Drawer>["modal"];
+  showSwipeHandle: boolean;
+  swipeDirection: SwipeDirection;
+};
 
-const DrawerContext = React.createContext<DrawerContextProps | null>(null)
+const DrawerContext = React.createContext<DrawerContextProps | null>(null);
 
 // UI SDK names the edge a drawer comes from, not the way it swipes out.
 const SIDES = {
@@ -19,16 +19,16 @@ const SIDES = {
   up: "top",
   left: "left",
   right: "right",
-} as const
+} as const;
 
 function useDrawer() {
-  const context = React.useContext(DrawerContext)
+  const context = React.useContext(DrawerContext);
 
   if (!context) {
-    throw new Error("useDrawer must be used within a Drawer.")
+    throw new Error("useDrawer must be used within a Drawer.");
   }
 
-  return context
+  return context;
 }
 
 function Drawer({
@@ -38,14 +38,14 @@ function Drawer({
   swipeDirection = "down",
   ...props
 }: Omit<React.ComponentProps<typeof DrawerPrimitive.Drawer>, "side"> & {
-  showSwipeHandle?: boolean
-  swipeDirection?: SwipeDirection
+  showSwipeHandle?: boolean;
+  swipeDirection?: SwipeDirection;
 }) {
-  const hasSnapPoints = snapPoints != null && snapPoints.length > 0
+  const hasSnapPoints = snapPoints != null && snapPoints.length > 0;
   const contextValue = React.useMemo(
     () => ({ hasSnapPoints, modal, showSwipeHandle, swipeDirection }),
-    [hasSnapPoints, modal, showSwipeHandle, swipeDirection]
-  )
+    [hasSnapPoints, modal, showSwipeHandle, swipeDirection],
+  );
 
   return (
     <DrawerContext.Provider value={contextValue}>
@@ -56,19 +56,15 @@ function Drawer({
         {...props}
       />
     </DrawerContext.Provider>
-  )
+  );
 }
 
-function DrawerTrigger({
-  ...props
-}: React.ComponentProps<typeof DrawerPrimitive.DrawerTrigger>) {
-  return <DrawerPrimitive.DrawerTrigger {...props} />
+function DrawerTrigger({ ...props }: React.ComponentProps<typeof DrawerPrimitive.DrawerTrigger>) {
+  return <DrawerPrimitive.DrawerTrigger {...props} />;
 }
 
-function DrawerClose({
-  ...props
-}: React.ComponentProps<typeof DrawerPrimitive.DrawerClose>) {
-  return <DrawerPrimitive.DrawerClose {...props} />
+function DrawerClose({ ...props }: React.ComponentProps<typeof DrawerPrimitive.DrawerClose>) {
+  return <DrawerPrimitive.DrawerClose {...props} />;
 }
 
 function DrawerOverlay({
@@ -79,11 +75,11 @@ function DrawerOverlay({
     <DrawerPrimitive.DrawerBackdrop
       className={cn(
         "fixed inset-0 bg-black/80 select-none supports-backdrop-filter:backdrop-blur-xs",
-        className
+        className,
       )}
       {...props}
     />
-  )
+  );
 }
 
 function DrawerSwipeHandle({
@@ -95,26 +91,22 @@ function DrawerSwipeHandle({
       aria-label="Resize"
       className={cn(
         "relative z-10 flex shrink-0 cursor-grab group-data-[swipe-axis=x]/drawer-popup:h-full group-data-[swipe-axis=x]/drawer-popup:w-3 group-data-[swipe-axis=x]/drawer-popup:items-center group-data-[swipe-axis=y]/drawer-popup:h-3 group-data-[swipe-axis=y]/drawer-popup:w-full group-data-[swipe-axis=y]/drawer-popup:justify-center group-data-[swipe-direction=down]/drawer-popup:items-end group-data-[swipe-direction=left]/drawer-popup:order-last group-data-[swipe-direction=left]/drawer-popup:justify-start group-data-[swipe-direction=right]/drawer-popup:justify-end group-data-[swipe-direction=up]/drawer-popup:order-last group-data-[swipe-direction=up]/drawer-popup:items-start after:block after:shrink-0 after:rounded-full after:bg-muted group-data-[swipe-axis=x]/drawer-popup:after:h-12 group-data-[swipe-axis=x]/drawer-popup:after:w-1 group-data-[swipe-axis=y]/drawer-popup:after:h-1 group-data-[swipe-axis=y]/drawer-popup:after:w-12 active:cursor-grabbing",
-        className
+        className,
       )}
       {...props}
     />
-  )
+  );
 }
 
 function DrawerContent({
   className,
   children,
   ...props
-}: Omit<
-  React.ComponentProps<typeof DrawerPrimitive.DrawerContent>,
-  "children"
-> & {
-  children?: React.ReactNode
+}: Omit<React.ComponentProps<typeof DrawerPrimitive.DrawerContent>, "children"> & {
+  children?: React.ReactNode;
 }) {
-  const { hasSnapPoints, modal, showSwipeHandle, swipeDirection } = useDrawer()
-  const swipeAxis =
-    swipeDirection === "down" || swipeDirection === "up" ? "y" : "x"
+  const { hasSnapPoints, modal, showSwipeHandle, swipeDirection } = useDrawer();
+  const swipeAxis = swipeDirection === "down" || swipeDirection === "up" ? "y" : "x";
 
   return (
     <>
@@ -125,7 +117,7 @@ function DrawerContent({
         data-snap-points={hasSnapPoints ? "" : undefined}
         className={cn(
           "group/drawer-popup flex min-h-0 flex-col rounded-xl border border-popover bg-popover text-xs/relaxed text-popover-foreground outline-none [--drawer-bleed-background:transparent] [--drawer-inset:--spacing(2)] data-nested-open:overflow-hidden data-nested-open:brightness-95 data-[swipe-axis=x]:h-full data-[swipe-axis=x]:w-3/4 data-[swipe-axis=x]:flex-row data-[swipe-axis=y]:max-h-[calc(100dvh-6rem)] data-[swipe-axis=y]:w-full data-[swipe-axis=x]:sm:max-w-sm dark:border-border",
-          className
+          className,
         )}
         {...props}
       >
@@ -138,7 +130,7 @@ function DrawerContent({
         </div>
       </DrawerPrimitive.DrawerContent>
     </>
-  )
+  );
 }
 
 function DrawerHeader({ className, ...props }: React.ComponentProps<"div">) {
@@ -147,11 +139,11 @@ function DrawerHeader({ className, ...props }: React.ComponentProps<"div">) {
       data-slot="drawer-header"
       className={cn(
         "flex shrink-0 flex-col gap-1 p-4 pb-0 group-data-[swipe-axis=y]/drawer-popup:text-center md:text-start",
-        className
+        className,
       )}
       {...props}
     />
-  )
+  );
 }
 
 function DrawerFooter({ className, ...props }: React.ComponentProps<"div">) {
@@ -161,7 +153,7 @@ function DrawerFooter({ className, ...props }: React.ComponentProps<"div">) {
       className={cn("mt-auto flex shrink-0 flex-col gap-2 p-4 pt-0", className)}
       {...props}
     />
-  )
+  );
 }
 
 function DrawerTitle({
@@ -170,13 +162,10 @@ function DrawerTitle({
 }: React.ComponentProps<typeof DrawerPrimitive.DrawerTitle>) {
   return (
     <DrawerPrimitive.DrawerTitle
-      className={cn(
-        "font-heading text-sm font-medium text-foreground",
-        className
-      )}
+      className={cn("font-heading text-sm font-medium text-foreground", className)}
       {...props}
     />
-  )
+  );
 }
 
 function DrawerDescription({
@@ -185,13 +174,10 @@ function DrawerDescription({
 }: React.ComponentProps<typeof DrawerPrimitive.DrawerDescription>) {
   return (
     <DrawerPrimitive.DrawerDescription
-      className={cn(
-        "text-xs/relaxed text-balance text-muted-foreground",
-        className
-      )}
+      className={cn("text-xs/relaxed text-balance text-muted-foreground", className)}
       {...props}
     />
-  )
+  );
 }
 
 export {
@@ -205,4 +191,4 @@ export {
   DrawerFooter,
   DrawerTitle,
   DrawerDescription,
-}
+};

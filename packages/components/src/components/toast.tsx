@@ -1,14 +1,21 @@
-"use client"
+"use client";
 
-import * as React from "react"
-import * as ToastPrimitive from "@ui-sdk/react/toast"
-import { cn } from "cn"
+import {
+  IconX,
+  IconCircleCheck,
+  IconInfoCircle,
+  IconAlertTriangle,
+  IconAlertOctagon,
+  IconLoader,
+} from "@tabler/icons-react";
+import * as ToastPrimitive from "@ui-sdk/react/toast";
+import { cn } from "cn";
+import * as React from "react";
 
-import { Button } from "./button"
-import { IconX, IconCircleCheck, IconInfoCircle, IconAlertTriangle, IconAlertOctagon, IconLoader } from "@tabler/icons-react"
+import { Button } from "./button";
 
-const toast = ToastPrimitive.toast
-const createToaster = ToastPrimitive.createToaster
+const toast = ToastPrimitive.toast;
+const createToaster = ToastPrimitive.createToaster;
 
 function ToastRegion({
   className,
@@ -18,17 +25,14 @@ function ToastRegion({
     <ToastPrimitive.ToastRegion
       className={cn(
         "pointer-events-none fixed inset-x-4 top-auto bottom-4 z-50 m-0 mx-auto w-auto max-w-sm overflow-visible border-0 bg-transparent p-0 outline-none sm:end-4 sm:start-auto sm:mx-0 sm:w-full",
-        className
+        className,
       )}
       {...props}
     />
-  )
+  );
 }
 
-function Toast({
-  className,
-  ...props
-}: React.ComponentProps<typeof ToastPrimitive.Toast>) {
+function Toast({ className, ...props }: React.ComponentProps<typeof ToastPrimitive.Toast>) {
   return (
     <ToastPrimitive.Toast
       className={cn(
@@ -47,11 +51,11 @@ function Toast({
         "data-expanded:data-ending-style:data-[swipe-direction=left]:[transform:translateX(calc(var(--toast-swipe-x,0px)-150%))_translateY(var(--offset-y))]",
         "data-expanded:data-ending-style:data-[swipe-direction=right]:[transform:translateX(calc(var(--toast-swipe-x,0px)+150%))_translateY(var(--offset-y))]",
         "data-expanded:data-ending-style:data-[swipe-direction=up]:[transform:translateY(calc(var(--toast-swipe-y,0px)-150%))]",
-        className
+        className,
       )}
       {...props}
     />
-  )
+  );
 }
 
 function ToastContent({ className, ...props }: React.ComponentProps<"div">) {
@@ -60,23 +64,18 @@ function ToastContent({ className, ...props }: React.ComponentProps<"div">) {
       data-slot="toast-content"
       className={cn(
         "flex h-full items-center gap-3 overflow-hidden p-4 transition-opacity duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] group-not-data-front/toast:opacity-0 group-data-expanded/toast:opacity-100",
-        className
+        className,
       )}
       {...props}
     />
-  )
+  );
 }
 
 function ToastTitle({
   className,
   ...props
 }: React.ComponentProps<typeof ToastPrimitive.ToastTitle>) {
-  return (
-    <ToastPrimitive.ToastTitle
-      className={cn("text-sm font-medium", className)}
-      {...props}
-    />
-  )
+  return <ToastPrimitive.ToastTitle className={cn("text-sm font-medium", className)} {...props} />;
 }
 
 function ToastDescription({
@@ -88,7 +87,7 @@ function ToastDescription({
       className={cn("text-sm text-muted-foreground", className)}
       {...props}
     />
-  )
+  );
 }
 
 function ToastAction({
@@ -97,12 +96,8 @@ function ToastAction({
   ...props
 }: React.ComponentProps<typeof ToastPrimitive.ToastAction>) {
   return (
-    <ToastPrimitive.ToastAction
-      render={render}
-      className={cn("shrink-0", className)}
-      {...props}
-    />
-  )
+    <ToastPrimitive.ToastAction render={render} className={cn("shrink-0", className)} {...props} />
+  );
 }
 
 function ToastClose({
@@ -117,52 +112,40 @@ function ToastClose({
       render={render}
       className={cn(
         "relative shrink-0 text-muted-foreground after:absolute after:-inset-2 after:content-[''] hover:text-foreground",
-        className
+        className,
       )}
       {...props}
     >
-      {children ?? (
-        <IconX aria-hidden="true" />
-      )}
+      {children ?? <IconX aria-hidden="true" />}
     </ToastPrimitive.ToastClose>
-  )
+  );
 }
 
 function ToastIcon({ type }: { type: string | undefined }) {
-  let icon: React.ReactNode = null
+  let icon: React.ReactNode = null;
 
   if (type === "success") {
-    icon = (
-      <IconCircleCheck aria-hidden="true" />
-    )
+    icon = <IconCircleCheck aria-hidden="true" />;
   }
 
   if (type === "info") {
-    icon = (
-      <IconInfoCircle aria-hidden="true" />
-    )
+    icon = <IconInfoCircle aria-hidden="true" />;
   }
 
   if (type === "warning") {
-    icon = (
-      <IconAlertTriangle aria-hidden="true" />
-    )
+    icon = <IconAlertTriangle aria-hidden="true" />;
   }
 
   if (type === "error") {
-    icon = (
-      <IconAlertOctagon className="text-destructive" aria-hidden="true" />
-    )
+    icon = <IconAlertOctagon className="text-destructive" aria-hidden="true" />;
   }
 
   if (type === "loading") {
-    icon = (
-      <IconLoader className="animate-spin" aria-hidden="true" />
-    )
+    icon = <IconLoader className="animate-spin" aria-hidden="true" />;
   }
 
   if (!icon) {
-    return null
+    return null;
   }
 
   return (
@@ -172,14 +155,14 @@ function ToastIcon({ type }: { type: string | undefined }) {
     >
       {icon}
     </span>
-  )
+  );
 }
 
 function Toaster({
   children,
   ...props
 }: Omit<React.ComponentProps<typeof ToastPrimitive.ToastRegion>, "children"> & {
-  children?: React.ReactNode
+  children?: React.ReactNode;
 }) {
   return (
     <>
@@ -200,7 +183,7 @@ function Toaster({
         )}
       </ToastRegion>
     </>
-  )
+  );
 }
 
 export {
@@ -214,4 +197,4 @@ export {
   ToastTitle,
   createToaster,
   toast,
-}
+};

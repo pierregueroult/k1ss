@@ -5,5 +5,19 @@
     "packages/*",
     "configs/*",
     "apps/*"
-  ]
+  ],
+  "scripts": {
+    "dev": "bun run --filter k1ss-dashboard dev",
+    "build": "bun run --filter './apps/*' --filter './packages/*' --filter './configs/*' build",
+    "lint": "bun run --filter './apps/*' --filter './packages/*' --filter './configs/*' lint",
+    "typecheck": "bun run --filter './apps/*' --filter './packages/*' --filter './configs/*' typecheck",
+    "test": "bun run --filter './apps/*' --filter './packages/*' --filter './configs/*' test",
+    "format": "oxfmt",
+    "format:check": "oxfmt --check",
+    "clean": "bun run --filter './apps/*' --filter './packages/*' --filter './configs/*' clean"
+  },
+  "devDependencies": {
+    "oxfmt": "^0.81.0"
+  },
+  "packageManager": "bun@1.4.5"
 }

@@ -1,13 +1,16 @@
 {
   "name": "k1ss-dashboard",
-  "private": true,
   "version": "0.0.0",
+  "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build && tsc -p tsconfig.json",
+    "build": "vite build",
+    "typecheck": "tsc -p tsconfig.json",
     "lint": "oxlint",
-    "preview": "vite preview"
+    "test": "vitest run",
+    "preview": "vite preview",
+    "clean": "rm -rf dist node_modules/.tmp"
   },
   "dependencies": {
     "@k1ss/components": "workspace:*",
@@ -20,6 +23,7 @@
   },
   "devDependencies": {
     "@k1ss/oxc-config": "workspace:*",
+    "@k1ss/tsconfig": "workspace:*",
     "@tailwindcss/vite": "^4.3.5",
     "@tanstack/router-plugin": "^1.170.0",
     "@types/node": "^26.6.6",
@@ -28,6 +32,7 @@
     "@vitejs/plugin-react": "^6.3.0",
     "oxlint": "^1.94.0",
     "typescript": "~7.0.2",
-    "vite": "^8.4.0"
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
   }
 }

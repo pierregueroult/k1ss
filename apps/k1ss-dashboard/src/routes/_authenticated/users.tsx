@@ -1,17 +1,18 @@
-import { createFileRoute, Navigate } from '@tanstack/react-router'
-import { useIdentity } from '../../features/auth/hooks/identity'
-import { canManageUsers } from '../../features/auth/schemas'
-import { CreateUser } from '../../features/users/components/create-user'
-import { UsersTable } from '../../features/users/components/users-table'
+import { createFileRoute, Navigate } from "@tanstack/react-router";
 
-export const Route = createFileRoute('/_authenticated/users')({
+import { useIdentity } from "../../features/auth/hooks/identity";
+import { canManageUsers } from "../../features/auth/schemas";
+import { CreateUser } from "../../features/users/components/create-user";
+import { UsersTable } from "../../features/users/components/users-table";
+
+export const Route = createFileRoute("/_authenticated/users")({
   component: UsersPage,
-})
+});
 
 function UsersPage() {
-  const { user } = useIdentity()
+  const { user } = useIdentity();
 
-  if (!canManageUsers(user.role)) return <Navigate to="/fleet" replace />
+  if (!canManageUsers(user.role)) return <Navigate to="/fleet" replace />;
 
   return (
     <section className="grid gap-6 px-4 pb-8 sm:px-6">
@@ -21,5 +22,5 @@ function UsersPage() {
         <CreateUser />
       </div>
     </section>
-  )
+  );
 }

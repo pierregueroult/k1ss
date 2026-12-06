@@ -8,12 +8,14 @@
     "./react": "./src/react.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint"
   },
   "dependencies": {
     "oxlint": "^1.94.0"
   },
   "devDependencies": {
+    "@k1ss/tsconfig": "workspace:*",
     "typescript": "~7.0.2"
   }
 }
