@@ -20,6 +20,8 @@ mod network;
 #[cfg(target_os = "linux")]
 mod path;
 #[cfg(target_os = "linux")]
+mod repositories;
+#[cfg(target_os = "linux")]
 mod server;
 #[cfg(target_os = "linux")]
 mod service;

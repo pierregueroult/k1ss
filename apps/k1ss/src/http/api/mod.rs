@@ -1,6 +1,7 @@
 mod auth;
 mod fleet;
 mod monitoring;
+mod repositories;
 mod status;
 
 use axum::{Json, Router, http::StatusCode};
@@ -12,7 +13,11 @@ struct ErrorBody {
     message: &'static str,
 }
 
-pub(super) fn routes(database: DatabaseConnection, secure_cookies: bool) -> Router {
+pub(super) fn routes(
+    database: DatabaseConnection,
+    secure_cookies: bool,
+    store: crate::repositories::Store,
+) -> Router {
     let auth_state = auth::AuthState {
         database: database.clone(),
         secure_cookies,
@@ -21,7 +26,8 @@ pub(super) fn routes(database: DatabaseConnection, secure_cookies: bool) -> Rout
         .merge(status::routes(database))
         .merge(auth::routes(auth_state.clone()))
         .nest("/fleet", fleet::routes(auth_state.clone()))
-        .nest("/monitoring", monitoring::routes(auth_state))
+        .nest("/monitoring", monitoring::routes(auth_state.clone()))
+        .nest("/repositories", repositories::routes(auth_state, store))
         .fallback(|| async {
             (
                 StatusCode::NOT_FOUND,

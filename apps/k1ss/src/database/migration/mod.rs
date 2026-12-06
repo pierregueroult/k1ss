@@ -6,6 +6,7 @@ mod m20261205_000005_create_fleet_tables;
 mod m20261205_000006_create_enrollment_tables;
 mod m20261205_000007_update_node_roles;
 mod m20261206_000008_create_metric_samples;
+mod m20261206_000009_create_repository_tokens;
 
 use sea_orm_migration::prelude::*;
 
@@ -23,6 +24,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261205_000006_create_enrollment_tables::Migration),
             Box::new(m20261205_000007_update_node_roles::Migration),
             Box::new(m20261206_000008_create_metric_samples::Migration),
+            Box::new(m20261206_000009_create_repository_tokens::Migration),
         ]
     }
 }
