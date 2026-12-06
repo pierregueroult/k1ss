@@ -1,0 +1,235 @@
+use std::collections::BTreeMap;
+
+use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::{
+    ACTIVE, Configuration, Error, Plan, application, enqueue_with_artifacts, environment,
+    operation, registry, revision,
+};
+
+pub(super) async fn schedule(db: &DatabaseTransaction, cluster: Uuid) -> Result<(), Error> {
+    for target in environment::Entity::find()
+        .filter(environment::Column::ClusterId.eq(cluster))
+        .filter(environment::Column::Suspended.eq(false))
+        .all(db)
+        .await?
+    {
+        let Some(latest) = operation::Entity::find()
+            .filter(operation::Column::EnvironmentId.eq(target.id))
+            .order_by_desc(operation::Column::CreatedAt)
+            .one(db)
+            .await?
+        else {
+            continue;
+        };
+        if ACTIVE.contains(&latest.phase.as_str()) {
+            continue;
+        }
+        let Some(app) = application::Entity::find_by_id(target.application_id)
+            .one(db)
+            .await?
+        else {
+            continue;
+        };
+        let Some(next) = revision::Entity::find_by_id((app.id, app.generation))
+            .one(db)
+            .await?
+        else {
+            continue;
+        };
+        if next.created_at <= latest.created_at || next.number == latest.revision {
+            continue;
+        }
+        let observed = revision::Entity::find()
+            .filter(revision::Column::ApplicationId.eq(app.id))
+            .filter(revision::Column::CreatedAt.lte(latest.created_at))
+            .order_by_desc(revision::Column::Number)
+            .one(db)
+            .await?;
+        let previous = snapshot(
+            db,
+            app.id,
+            observed.map_or(latest.revision, |revision| revision.number),
+        )
+        .await?;
+        let next_config = serde_json::from_str(&next.snapshot)?;
+        if effective(&previous, target.id) == effective(&next_config, target.id) {
+            continue;
+        }
+        let baseline = operation::Entity::find()
+            .filter(operation::Column::EnvironmentId.eq(target.id))
+            .filter(operation::Column::Phase.eq("succeeded"))
+            .filter(operation::Column::ReleaseId.is_not_null())
+            .order_by_desc(operation::Column::CreatedAt)
+            .one(db)
+            .await?;
+        match enqueue_with_artifacts(db, app.id, target.id, next.number, baseline.as_ref()).await {
+            Ok(_) | Err(Error::Invalid(_)) | Err(Error::Conflict(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn reuse_images(
+    db: &DatabaseTransaction,
+    baseline: &operation::Model,
+    plan: &mut Plan,
+) -> Result<bool, Error> {
+    let previous: Plan = serde_json::from_str(&baseline.plan)?;
+    let source = snapshot(db, baseline.application_id, baseline.revision).await?;
+    for workload in &mut plan.workloads {
+        if effective_image(&source, plan.environment, workload.id) == Some(workload.image.as_str())
+            && let Some(pinned) = previous
+                .workloads
+                .iter()
+                .find(|candidate| candidate.id == workload.id)
+        {
+            workload.image = pinned.image.clone();
+            workload.resolved = true;
+        }
+    }
+    Ok(plan.workloads.iter().all(|workload| {
+        workload.resolved
+            && workload
+                .image
+                .split_once('@')
+                .is_some_and(|(_, digest)| registry::valid_digest(digest))
+    }))
+}
+
+async fn snapshot(
+    db: &DatabaseTransaction,
+    app: Uuid,
+    number: i32,
+) -> Result<Configuration, Error> {
+    let model = revision::Entity::find_by_id((app, number))
+        .one(db)
+        .await?
+        .ok_or(Error::NotFound)?;
+    Ok(serde_json::from_str(&model.snapshot)?)
+}
+
+fn effective_image(config: &Configuration, target: Uuid, component: Uuid) -> Option<&str> {
+    let item = config.components.iter().find(|item| item.id == component)?;
+    config
+        .environments
+        .iter()
+        .find(|env| env.id == target)
+        .and_then(|env| env.overrides.get(&component))
+        .and_then(|value| value.image.as_deref())
+        .or(item.image.as_deref())
+}
+
+fn effective(config: &Configuration, target: Uuid) -> Option<Value> {
+    let environment = config.environments.iter().find(|item| item.id == target)?;
+    let workloads = config.components.iter().map(|component| {
+        let replicas = environment.overrides.get(&component.id).and_then(|value| value.replicas)
+            .unwrap_or(component.replicas);
+        (component.id, json!({
+            "kind":component.kind,"replicas":replicas,"image":effective_image(config,target,component.id),
+            "cpu":component.cpu_millis,"memory":component.memory_mib,"probe":component.readiness
+        }))
+    }).collect::<BTreeMap<_,_>>();
+    let endpoints = config
+        .network
+        .endpoints
+        .iter()
+        .map(|item| {
+            (
+                item.id,
+                json!({"component":item.component_id,"port":item.port,"protocol":item.protocol}),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let connections = config
+        .network
+        .connections
+        .iter()
+        .map(|item| (item.source_id, item.endpoint_id))
+        .collect::<std::collections::BTreeSet<_>>();
+    let volumes = config
+        .volumes
+        .iter()
+        .map(|item| (item.id, json!({"size":item.size_mib,"mount":item.mount})))
+        .collect::<BTreeMap<_, _>>();
+    let bindings = environment
+        .secret_bindings
+        .iter()
+        .map(|item| ((item.component_id, &item.variable), item.secret_id))
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    Some(json!([
+        workloads,
+        endpoints,
+        connections,
+        volumes,
+        bindings
+    ]))
+}
+
+async fn latest(db: &DatabaseTransaction, id: Uuid) -> Result<Option<operation::Model>, Error> {
+    Ok(operation::Entity::find()
+        .filter(operation::Column::EnvironmentId.eq(id))
+        .order_by_desc(operation::Column::CreatedAt)
+        .one(db)
+        .await?)
+}
+
+pub(super) async fn observation(
+    db: &DatabaseTransaction,
+    cluster: Uuid,
+) -> Result<Option<super::Job>, Error> {
+    let targets = environment::Entity::find()
+        .filter(environment::Column::ClusterId.eq(cluster))
+        .filter(environment::Column::Suspended.eq(false))
+        .order_by_asc(environment::Column::Id)
+        .all(db)
+        .await?;
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let position = (super::now().timestamp().unsigned_abs() / 5) as usize % targets.len();
+    let Some(applied) = latest(db, targets[position].id).await? else {
+        return Ok(None);
+    };
+    if applied.phase != "succeeded" || applied.release_id.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(super::Job {
+        id: applied.id,
+        phase: super::Phase::Observe,
+        plan: serde_json::from_str(&applied.plan)?,
+        materials: Vec::new(),
+    }))
+}
+
+pub(super) async fn repair(
+    db: &DatabaseTransaction,
+    applied: operation::Model,
+) -> Result<(), Error> {
+    let target =
+        super::lifecycle::target(db, applied.application_id, applied.environment_id).await?;
+    if target.suspended
+        || latest(db, target.id)
+            .await?
+            .is_none_or(|current| current.id != applied.id)
+    {
+        return Ok(());
+    }
+    let mut plan: Plan = serde_json::from_str(&applied.plan)?;
+    plan.action = super::Action::Deploy;
+    super::queue(
+        db,
+        applied.application_id,
+        target.id,
+        applied.revision,
+        applied.release_id,
+        &plan,
+    )
+    .await?;
+    Ok(())
+}

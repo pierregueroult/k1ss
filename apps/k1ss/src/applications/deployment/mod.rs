@@ -1,6 +1,7 @@
 mod kubernetes;
 mod lifecycle;
 mod networking;
+mod reconciliation;
 mod registry;
 mod rollback;
 mod runtime_secrets;
@@ -52,6 +53,7 @@ enum Phase {
     )]
     Apply,
     Verify,
+    Observe,
 }
 
 impl Phase {
@@ -69,6 +71,7 @@ impl Phase {
             Self::Resolve => "resolving",
             Self::Apply => "applying",
             Self::Verify => "verifying",
+            Self::Observe => "succeeded",
         }
     }
 }
@@ -124,6 +127,8 @@ struct Workload {
     cpu_millis: Option<u32>,
     memory_mib: Option<u32>,
     readiness: Option<Probe>,
+    #[serde(default)]
+    resolved: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -139,6 +144,8 @@ enum Outcome {
     Applied,
     Ready,
     Pending,
+    Unavailable,
+    Drift,
     Failed,
 }
 
@@ -208,6 +215,16 @@ pub(crate) async fn enqueue(
     target: Uuid,
     generation: i32,
 ) -> Result<Uuid, Error> {
+    enqueue_with_artifacts(db, app, target, generation, None).await
+}
+
+async fn enqueue_with_artifacts(
+    db: &DatabaseTransaction,
+    app: Uuid,
+    target: Uuid,
+    generation: i32,
+    artifacts: Option<&operation::Model>,
+) -> Result<Uuid, Error> {
     if lifecycle::target(db, app, target).await?.suspended {
         return Err(Error::Conflict(
             "Resume this environment before deploying another release",
@@ -265,11 +282,12 @@ pub(crate) async fn enqueue(
                 cpu_millis: component.cpu_millis,
                 memory_mib: component.memory_mib,
                 readiness: component.readiness,
+                resolved: false,
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
     let bindings = super::secrets::resolve(db, app, environment).await?;
-    let plan = Plan {
+    let mut plan = Plan {
         environment: target,
         namespace: environment.namespace.clone(),
         workloads,
@@ -298,7 +316,35 @@ pub(crate) async fn enqueue(
             ));
         }
     }
+    if let Some(artifacts) = artifacts {
+        let pinned = reconciliation::reuse_images(db, artifacts, &mut plan).await?;
+        if pinned {
+            let release = record_release(db, app, target, generation, &plan).await?;
+            return queue(db, app, target, generation, Some(release), &plan).await;
+        }
+    }
     queue(db, app, target, generation, None, &plan).await
+}
+
+async fn record_release(
+    db: &DatabaseTransaction,
+    app: Uuid,
+    target: Uuid,
+    generation: i32,
+    plan: &Plan,
+) -> Result<Uuid, Error> {
+    let id = Uuid::new_v4();
+    release::ActiveModel {
+        id: Set(id),
+        environment_id: Set(target),
+        application_id: Set(app),
+        revision: Set(generation),
+        plan: Set(serde_json::to_string(plan)?),
+        created_at: Set(now()),
+    }
+    .insert(db)
+    .await?;
+    Ok(id)
 }
 
 async fn queue(
@@ -486,23 +532,31 @@ pub(crate) async fn poll(
             progress(db, current, report).await?;
         }
     }
+    reconciliation::schedule(db, cluster).await?;
     let job = operation::Entity::find()
         .inner_join(environment::Entity)
         .filter(environment::Column::ClusterId.eq(cluster))
         .filter(operation::Column::Phase.is_in(ACTIVE))
+        .filter(
+            sea_orm::Condition::any()
+                .add(operation::Column::Phase.ne("applying"))
+                .add(operation::Column::UpdatedAt.lte(DateTimeUtc::from(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(10),
+                ))),
+        )
         .order_by_asc(operation::Column::UpdatedAt)
         .one(db)
         .await?;
-    job.map(|model| {
-        Ok(Job {
+    if let Some(model) = job {
+        return Ok(Some(Job {
             id: model.id,
             phase: Phase::from_db(&model.phase)
                 .ok_or(Error::Invalid("Invalid deployment phase"))?,
             plan: serde_json::from_str(&model.plan)?,
             materials: Vec::new(),
-        })
-    })
-    .transpose()
+        }));
+    }
+    reconciliation::observation(db, cluster).await
 }
 
 async fn progress(
@@ -510,6 +564,18 @@ async fn progress(
     current: operation::Model,
     report: Report,
 ) -> Result<(), Error> {
+    if matches!(report.phase, Phase::Observe) {
+        if matches!(report.outcome, Outcome::Drift) {
+            reconciliation::repair(db, current).await?;
+        }
+        return Ok(());
+    }
+    if matches!(report.outcome, Outcome::Unavailable) {
+        let mut active = current.into_active_model();
+        active.updated_at = Set(now());
+        active.update(db).await?;
+        return Ok(());
+    }
     let mut error = None;
     let mut active = current.clone().into_active_model();
     let phase = match (report.phase, report.outcome) {
@@ -527,6 +593,7 @@ async fn progress(
                     return Err(Error::Invalid("Invalid resolved artifact"));
                 }
                 workload.image = image;
+                workload.resolved = true;
             }
             let plan = serde_json::to_string(&plan)?;
             let id = Uuid::new_v4();
@@ -557,6 +624,7 @@ async fn progress(
                         "Kubernetes rejected the deployment. Check the cluster Agent journal."
                     }
                     Phase::Verify => "Workloads did not become ready before the deadline",
+                    Phase::Observe => unreachable!(),
                 }
                 .to_owned(),
             );
@@ -584,9 +652,25 @@ pub(crate) fn execute(address: Ipv4Addr, job: Job) -> Report {
             .plan
             .workloads
             .iter()
-            .map(|workload| registry::resolve(&workload.image))
+            .map(|workload| {
+                if workload.resolved {
+                    Ok(workload.image.clone())
+                } else {
+                    registry::resolve(&workload.image)
+                }
+            })
             .collect::<anyhow::Result<Vec<_>>>()
             .map(Outcome::Resolved),
+        Phase::Apply | Phase::Verify if !kubernetes::api_available(address) => {
+            Ok(Outcome::Unavailable)
+        }
+        Phase::Observe => kubernetes::drifted(address, &job.plan).map(|drifted| {
+            if drifted {
+                Outcome::Drift
+            } else {
+                Outcome::Ready
+            }
+        }),
         Phase::Apply => if job.plan.action.applies_manifest() {
             kubernetes::apply(address, &job.plan, &job.materials)
         } else {

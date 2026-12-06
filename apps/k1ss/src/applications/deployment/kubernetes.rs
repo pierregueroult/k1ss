@@ -401,3 +401,36 @@ pub(super) fn ready(address: Ipv4Addr, plan: &Plan) -> bool {
             })
         })
 }
+
+pub(super) fn api_available(address: Ipv4Addr) -> bool {
+    kubectl(address, &["get", "--raw=/readyz"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+pub(super) fn drifted(address: Ipv4Addr, plan: &Plan) -> Result<bool> {
+    let identity = format!("--as=system:serviceaccount:{}:{MANAGER}", plan.namespace);
+    for workload in &plan.workloads {
+        let Some(actual) = get(
+            address,
+            &[&identity],
+            kind(workload),
+            &name(workload),
+            Some(&plan.namespace),
+        )?
+        else {
+            return Ok(true);
+        };
+        if actual["metadata"]["labels"][OWNER] != json!(plan.environment)
+            || actual["metadata"]["labels"]["app.kubernetes.io/managed-by"] != MANAGER
+        {
+            continue;
+        }
+        if !matches_release(&actual, plan, workload)
+            || actual["spec"]["replicas"] != plan.replicas(workload)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
