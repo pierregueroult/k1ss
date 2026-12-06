@@ -69,6 +69,7 @@ pub(crate) async fn run(
         .await
         .map_err(ServerError::InitOwner)?;
     let mut router = crate::http::router(database.clone(), secure_cookies);
+    let mut metrics = None;
     let network = if let Some(config) = wireguard {
         let directory = std::path::Path::new(crate::path::DATA_DIR);
         let (mut controller, peer) =
@@ -80,6 +81,12 @@ pub(crate) async fn run(
             .await
             .map_err(ServerError::Network)?;
         router = router.layer(axum::Extension(peer));
+        let listener = crate::metrics::transport::listener()
+            .map_err(|error| ServerError::Network(error.into()))?;
+        metrics = Some(tokio::spawn(crate::metrics::transport::controller(
+            listener,
+            database.clone(),
+        )));
 
         let database = database.clone();
         Some(tokio::spawn(async move {
@@ -138,6 +145,10 @@ pub(crate) async fn run(
     }
     while connections.join_next().await.is_some() {}
     drop(router);
+    if let Some(metrics) = metrics {
+        metrics.abort();
+        let _ = metrics.await;
+    }
     if let Some(network) = network {
         network.abort();
         let _ = network.await;

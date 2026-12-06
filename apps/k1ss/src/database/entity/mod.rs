@@ -1,7 +1,7 @@
 pub(crate) mod account;
 #[expect(dead_code)]
 pub(crate) mod fleet;
-#[expect(dead_code)]
+pub(crate) mod metric_sample;
 pub(crate) mod node;
 #[expect(dead_code)]
 pub(crate) mod node_role;

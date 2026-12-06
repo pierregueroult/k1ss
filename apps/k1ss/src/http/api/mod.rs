@@ -1,5 +1,6 @@
 mod auth;
 mod fleet;
+mod monitoring;
 mod status;
 
 use axum::{Json, Router, http::StatusCode};
@@ -19,7 +20,8 @@ pub(super) fn routes(database: DatabaseConnection, secure_cookies: bool) -> Rout
     Router::new()
         .merge(status::routes(database))
         .merge(auth::routes(auth_state.clone()))
-        .nest("/fleet", fleet::routes(auth_state))
+        .nest("/fleet", fleet::routes(auth_state.clone()))
+        .nest("/monitoring", monitoring::routes(auth_state))
         .fallback(|| async {
             (
                 StatusCode::NOT_FOUND,

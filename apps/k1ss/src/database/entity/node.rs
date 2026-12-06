@@ -36,6 +36,8 @@ pub enum Relation {
     Site,
     #[sea_orm(has_many = "super::node_role::Entity")]
     NodeRole,
+    #[sea_orm(has_many = "super::metric_sample::Entity")]
+    MetricSample,
 }
 
 impl Related<super::site::Entity> for Entity {
@@ -47,6 +49,12 @@ impl Related<super::site::Entity> for Entity {
 impl Related<super::node_role::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::NodeRole.def()
+    }
+}
+
+impl Related<super::metric_sample::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::MetricSample.def()
     }
 }
 

@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use wireguard_control::{Backend, Device, DeviceUpdate, InterfaceName, Key};
 
-const INTERFACE: &str = "k1ss0";
+pub(crate) const INTERFACE: &str = "k1ss0";
 const ALIAS: &str = "k1ss managed WireGuard";
 pub(crate) const PREFIX_LENGTH: u8 = 16;
 pub(crate) const CONTROLLER_ADDRESS: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
