@@ -27,6 +27,8 @@ pub struct Model {
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
 pub enum Relation {
+    #[sea_orm(has_many = "super::worker_removal::Entity")]
+    WorkerRemoval,
     #[sea_orm(
         belongs_to = "super::site::Entity",
         from = "Column::SiteId",
@@ -38,6 +40,8 @@ pub enum Relation {
     NodeRole,
     #[sea_orm(has_many = "super::metric_sample::Entity")]
     MetricSample,
+    #[sea_orm(has_one = "super::cluster_node::Entity")]
+    ClusterNode,
 }
 
 impl Related<super::site::Entity> for Entity {
@@ -55,6 +59,18 @@ impl Related<super::node_role::Entity> for Entity {
 impl Related<super::metric_sample::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::MetricSample.def()
+    }
+}
+
+impl Related<super::cluster_node::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::ClusterNode.def()
+    }
+}
+
+impl Related<super::worker_removal::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::WorkerRemoval.def()
     }
 }
 

@@ -1,0 +1,12 @@
+[Unit]
+Description=k1ss cluster provisioner
+After=k1ss.service
+PartOf=k1ss.service
+
+[Service]
+ExecStart=/usr/local/libexec/k1ss/k1ss cluster-agent
+Restart=on-failure
+UMask=0077
+
+[Install]
+WantedBy=k1ss.service

@@ -119,3 +119,34 @@ pub(crate) fn notify_ready() -> io::Result<()> {
     }
     Ok(())
 }
+
+pub(crate) fn start_cluster_agent() -> Result<()> {
+    let unit_name = "k1ss-cluster-agent.service";
+    let unit = include_str!("../resources/k1ss-cluster-agent.service");
+    let directory = Path::new(UNIT_DIR);
+    let path = directory.join(unit_name);
+    match fs::read(&path) {
+        Ok(existing) => ensure!(
+            existing == unit.as_bytes(),
+            "A different unit already exists at {}",
+            path.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut temporary = NamedTempFile::new_in(directory)?;
+            temporary.write_all(unit.as_bytes())?;
+            temporary
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o644))?;
+            temporary.as_file().sync_all()?;
+            temporary.persist_noclobber(&path)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    for args in [vec!["daemon-reload"], vec!["enable", "--now", unit_name]] {
+        ensure!(
+            Command::new("systemctl").args(&args).status()?.success(),
+            "Failed to activate the k1ss cluster provisioner"
+        );
+    }
+    Ok(())
+}

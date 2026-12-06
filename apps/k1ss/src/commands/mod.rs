@@ -29,6 +29,33 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
         Commands::Status => crate::service::systemctl("status"),
         Commands::Uninstall => bail!("Uninstall is not implemented"),
         Commands::Serve => start::serve(),
+        Commands::ClusterAgent => crate::clusters::transport::local_agent(),
+        Commands::ProvisionK3s {
+            cluster,
+            address,
+            server,
+            pod_cidr,
+            service_cidr,
+            dedicated,
+            wireguard_unit,
+        } => crate::clusters::node::provision(crate::clusters::node::Provision {
+            cluster: uuid::Uuid::parse_str(&cluster)?,
+            address,
+            server,
+            pod_cidr: &pod_cidr,
+            service_cidr: &service_cidr,
+            dedicated,
+            wireguard_unit: wireguard_unit.as_deref(),
+            token: None,
+        }),
+        Commands::WaitK3sInterface { address } => {
+            crate::clusters::node::wait_for_interface(address)
+        }
+        Commands::StageK3s { cache_dir } => {
+            let path = crate::clusters::distribution::stage(&cache_dir)?;
+            println!("{}", path.display());
+            Ok(())
+        }
     }
 
     #[cfg(not(target_os = "linux"))]

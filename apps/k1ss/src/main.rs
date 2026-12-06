@@ -4,6 +4,8 @@ mod auth;
 #[cfg(any(target_os = "linux", test))]
 mod bootstrap;
 mod cli;
+#[cfg(target_os = "linux")]
+mod clusters;
 mod commands;
 #[cfg(any(target_os = "linux", test))]
 mod config;

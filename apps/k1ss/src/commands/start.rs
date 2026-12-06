@@ -8,7 +8,11 @@ pub(super) fn run(action: &str) -> Result<()> {
     crate::auth::owner::prepare_credential()?;
     let upgraded = service::install(config.wireguard.is_some())?;
     service::systemctl(if upgraded { "restart" } else { action })?;
-    service::systemctl("enable")
+    service::systemctl("enable")?;
+    if config.wireguard.is_some() {
+        service::start_cluster_agent()?;
+    }
+    Ok(())
 }
 
 pub(super) fn init_owner(name: String, email: String, password_stdin: bool) -> Result<()> {

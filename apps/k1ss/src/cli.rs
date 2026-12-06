@@ -28,6 +28,35 @@ pub enum Commands {
     Uninstall,
     #[command(hide = true)]
     Serve,
+    #[command(hide = true)]
+    ClusterAgent,
+    #[command(hide = true)]
+    ProvisionK3s {
+        #[arg(long)]
+        cluster: String,
+        #[arg(long)]
+        address: std::net::Ipv4Addr,
+        #[arg(long)]
+        server: Option<std::net::Ipv4Addr>,
+        #[arg(long, default_value = "10.42.0.0/16")]
+        pod_cidr: String,
+        #[arg(long, default_value = "10.43.0.0/16")]
+        service_cidr: String,
+        #[arg(long)]
+        dedicated: bool,
+        #[arg(long)]
+        wireguard_unit: Option<String>,
+    },
+    #[command(hide = true)]
+    WaitK3sInterface {
+        #[arg(long)]
+        address: std::net::Ipv4Addr,
+    },
+    #[command(hide = true)]
+    StageK3s {
+        #[arg(long, default_value = "/var/cache/k1ss")]
+        cache_dir: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]

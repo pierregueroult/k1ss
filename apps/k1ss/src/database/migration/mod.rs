@@ -7,6 +7,12 @@ mod m20261205_000006_create_enrollment_tables;
 mod m20261205_000007_update_node_roles;
 mod m20261206_000008_create_metric_samples;
 mod m20261206_000009_create_repository_tokens;
+mod m20261206_000010_create_clusters;
+mod m20261206_000011_record_cluster_observation;
+mod m20261206_000012_record_cluster_inventory;
+mod m20261206_000013_create_namespace_operations;
+mod m20261206_000014_create_worker_removals;
+mod m20261206_000015_allow_ephemeral_worker_eviction;
 
 use sea_orm_migration::prelude::*;
 
@@ -25,6 +31,12 @@ impl MigratorTrait for Migrator {
             Box::new(m20261205_000007_update_node_roles::Migration),
             Box::new(m20261206_000008_create_metric_samples::Migration),
             Box::new(m20261206_000009_create_repository_tokens::Migration),
+            Box::new(m20261206_000010_create_clusters::Migration),
+            Box::new(m20261206_000011_record_cluster_observation::Migration),
+            Box::new(m20261206_000012_record_cluster_inventory::Migration),
+            Box::new(m20261206_000013_create_namespace_operations::Migration),
+            Box::new(m20261206_000014_create_worker_removals::Migration),
+            Box::new(m20261206_000015_allow_ephemeral_worker_eviction::Migration),
         ]
     }
 }

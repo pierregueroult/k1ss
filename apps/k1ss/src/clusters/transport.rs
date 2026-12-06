@@ -1,0 +1,283 @@
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    os::unix::fs::FileTypeExt,
+    path::PathBuf,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use sea_orm::DatabaseConnection;
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpSocket, UnixListener, UnixStream},
+    task::JoinSet,
+    time::{MissedTickBehavior, interval, timeout},
+};
+
+use super::{
+    access::Broker,
+    distribution, node,
+    state::{self, Job, Report},
+};
+use crate::{network::CONTROLLER_ADDRESS, path::RUNTIME_DIR};
+
+const ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(CONTROLLER_ADDRESS), 5479);
+const DEADLINE: Duration = Duration::from_secs(8);
+const MAX_MESSAGE: u32 = 128 * 1024;
+const MAX_CONNECTIONS: usize = 16;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ProvisioningAvailable;
+
+fn local_path() -> PathBuf {
+    std::path::Path::new(RUNTIME_DIR).join("clusters.sock")
+}
+
+pub(crate) fn listeners() -> Result<(TcpListener, UnixListener)> {
+    let socket = crate::metrics::transport::wireguard_socket()?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&ADDRESS.into())?;
+    socket.listen(MAX_CONNECTIONS as i32)?;
+    let tcp = TcpListener::from_std(socket.into())?;
+    let path = local_path();
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            ensure!(
+                metadata.file_type().is_socket(),
+                "Unexpected file at the cluster socket"
+            );
+            std::fs::remove_file(&path)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let unix = UnixListener::bind(path)?;
+    Ok((tcp, unix))
+}
+
+pub(crate) async fn controller(
+    tcp: TcpListener,
+    unix: UnixListener,
+    database: DatabaseConnection,
+    broker: Broker,
+) {
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = connections.join_next(), if !connections.is_empty() => {}
+            accepted = tcp.accept(), if connections.len() < MAX_CONNECTIONS => {
+                match accepted {
+                    Ok((socket, source)) => {
+                        let IpAddr::V4(address) = source.ip() else { continue };
+                        let Some(slot) = state::address_slot(address).filter(|slot| *slot > 1) else { continue };
+                        let database = database.clone();
+                        connections.spawn(serve(socket, database, slot, broker.clone()));
+                    }
+                    Err(error) => {
+                        eprintln!("Cluster listener failed: {error}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+            accepted = unix.accept(), if connections.len() < MAX_CONNECTIONS => {
+                match accepted {
+                    Ok((socket, _)) if socket.peer_cred().is_ok_and(|credentials| credentials.uid() == 0) => {
+                        connections.spawn(serve(socket, database.clone(), 1, broker.clone()));
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("Local cluster listener failed: {error}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn serve(
+    mut socket: impl AsyncRead + AsyncWrite + Unpin,
+    database: DatabaseConnection,
+    slot: u16,
+    broker: Broker,
+) {
+    let _ = timeout(DEADLINE, async {
+        let mut report = read::<Option<Report>>(&mut socket).await?;
+        let exported = report.as_mut().and_then(|report| {
+            report
+                .exported
+                .take()
+                .map(|export| (report.cluster, export))
+        });
+        let mut job = state::poll(&database, slot, report)
+            .await
+            .map_err(|error| {
+                eprintln!("Cluster state reconciliation failed: {error:#}");
+                error
+            })?;
+        if let Some(job) = job
+            .as_mut()
+            .filter(|job| job.server.is_none() && job.installed)
+        {
+            job.export = broker
+                .pending(
+                    job.cluster,
+                    exported
+                        .filter(|(cluster, _)| *cluster == job.cluster)
+                        .map(|(_, export)| export),
+                )
+                .await;
+        }
+        write(&mut socket, &job).await
+    })
+    .await;
+}
+
+#[tokio::main(flavor = "current_thread")]
+pub(crate) async fn local_agent() -> Result<()> {
+    agent(true, Some("k1ss.service".to_owned())).await;
+    Ok(())
+}
+
+pub(crate) async fn remote_agent() {
+    agent(false, std::env::var("K1SS_WIREGUARD_UNIT").ok()).await;
+}
+
+async fn agent(local: bool, wireguard_unit: Option<String>) {
+    let mut ticker = interval(Duration::from_secs(5));
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut report = None;
+    loop {
+        ticker.tick().await;
+        let result = timeout(DEADLINE, async {
+            if local {
+                let mut stream = UnixStream::connect(local_path()).await?;
+                exchange(&mut stream, &report).await
+            } else {
+                let socket = crate::metrics::transport::wireguard_socket()?;
+                let mut stream = TcpSocket::from_std_stream(socket.into())
+                    .connect(ADDRESS)
+                    .await?;
+                exchange(&mut stream, &report).await
+            }
+        })
+        .await;
+        let Ok(Ok(job)) = result else { continue };
+        let Some(job) = job else {
+            report = None;
+            continue;
+        };
+        let id = job.cluster;
+        let unit = wireguard_unit.clone();
+        let was_installed = job.installed;
+        match tokio::task::spawn_blocking(move || execute(job, unit.as_deref())).await {
+            Ok(Ok(next)) => report = next,
+            Ok(Err(error)) => {
+                eprintln!("K3s Agent could not reconcile the assignment: {error:#}");
+                report = (!was_installed).then_some(Report {
+                    cluster: id,
+                    installed: false,
+                    token: None,
+                    ready_addresses: None,
+                    inventory: None,
+                    operation: None,
+                    exported: None,
+                    retirement: None,
+                });
+            }
+            Err(error) => eprintln!("K3s Agent worker failed: {error}"),
+        }
+    }
+}
+
+fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
+    ensure!(
+        job.version == distribution::VERSION,
+        "This Agent must run the k1ss release required by the cluster"
+    );
+    if !job.installed {
+        node::provision(node::Provision {
+            cluster: job.cluster,
+            address: job.address,
+            server: job.server,
+            pod_cidr: &job.pod_cidr,
+            service_cidr: &job.service_cidr,
+            dedicated: job.dedicated,
+            wireguard_unit,
+            token: job.token.as_deref(),
+        })?;
+    }
+    let retirement = job.retirement.map(|action| {
+        super::retirement::execute(job.address, job.cluster, job.server.is_none(), action)
+    });
+    if job.server.is_some() {
+        return Ok((!job.installed || retirement.is_some()).then_some(Report {
+            cluster: job.cluster,
+            installed: true,
+            token: None,
+            ready_addresses: None,
+            inventory: None,
+            operation: None,
+            exported: None,
+            retirement,
+        }));
+    }
+    let token =
+        std::fs::read_to_string(std::path::Path::new(node::DATA_DIR).join("server/agent-token"))
+            .context("K3s server has not published the agent token")?;
+    let operation = job
+        .operation
+        .map(|operation| super::namespaces::execute(job.address, operation));
+    let exported = job
+        .export
+        .map(|request| super::access::issue(job.address, request));
+    let inventory = super::kubernetes::observe(job.address);
+    let ready_addresses = inventory
+        .nodes
+        .iter()
+        .filter(|node| node.ready)
+        .filter_map(|node| node.address)
+        .collect();
+    Ok(Some(Report {
+        cluster: job.cluster,
+        installed: true,
+        token: Some(token.trim().to_owned()),
+        ready_addresses: Some(ready_addresses),
+        inventory: Some(inventory),
+        operation,
+        exported,
+        retirement,
+    }))
+}
+
+async fn exchange(
+    socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    report: &Option<Report>,
+) -> Result<Option<Job>> {
+    write(socket, report).await?;
+    read(socket).await
+}
+
+async fn read<T: DeserializeOwned>(socket: &mut (impl AsyncRead + Unpin)) -> Result<T> {
+    let size = socket.read_u32().await?;
+    ensure!(
+        (1..=MAX_MESSAGE).contains(&size),
+        "Invalid cluster message size"
+    );
+    let mut payload = vec![0; size as usize];
+    socket.read_exact(&mut payload).await?;
+    Ok(serde_json::from_slice(&payload)?)
+}
+
+async fn write(socket: &mut (impl AsyncWrite + Unpin), value: &impl Serialize) -> Result<()> {
+    let payload = serde_json::to_vec(value)?;
+    ensure!(
+        payload.len() <= MAX_MESSAGE as usize,
+        "Cluster message too large"
+    );
+    socket.write_u32(payload.len() as u32).await?;
+    socket.write_all(&payload).await?;
+    Ok(())
+}

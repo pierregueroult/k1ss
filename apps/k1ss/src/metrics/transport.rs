@@ -22,7 +22,7 @@ const DEADLINE: Duration = Duration::from_secs(5);
 const MAX_SAMPLE_SIZE: usize = 64 * 1024;
 const MAX_CONNECTIONS: usize = 32;
 
-fn wireguard_socket() -> io::Result<Socket> {
+pub(crate) fn wireguard_socket() -> io::Result<Socket> {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
     socket.bind_device(Some(INTERFACE.as_bytes()))?;
     socket.set_nonblocking(true)?;

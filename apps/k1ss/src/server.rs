@@ -70,6 +70,7 @@ pub(crate) async fn run(
         .map_err(ServerError::InitOwner)?;
     let mut router = crate::http::router(database.clone(), secure_cookies);
     let mut metrics = None;
+    let mut clusters = None;
     let network = if let Some(config) = wireguard {
         let directory = std::path::Path::new(crate::path::DATA_DIR);
         let (mut controller, peer) =
@@ -87,6 +88,23 @@ pub(crate) async fn run(
             listener,
             database.clone(),
         )));
+
+        match crate::clusters::transport::listeners() {
+            Ok((tcp, unix)) => {
+                let broker = crate::clusters::access::Broker::default();
+                router = router.layer(axum::Extension(broker.clone()));
+                router = router.layer(axum::Extension(
+                    crate::clusters::transport::ProvisioningAvailable,
+                ));
+                clusters = Some(tokio::spawn(crate::clusters::transport::controller(
+                    tcp,
+                    unix,
+                    database.clone(),
+                    broker,
+                )));
+            }
+            Err(error) => eprintln!("Cluster provisioning is unavailable: {error:#}"),
+        }
 
         let database = database.clone();
         Some(tokio::spawn(async move {
@@ -145,6 +163,10 @@ pub(crate) async fn run(
     }
     while connections.join_next().await.is_some() {}
     drop(router);
+    if let Some(clusters) = clusters {
+        clusters.abort();
+        let _ = clusters.await;
+    }
     if let Some(metrics) = metrics {
         metrics.abort();
         let _ = metrics.await;

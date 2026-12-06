@@ -30,6 +30,10 @@ pub(crate) enum Commands {
         )]
         lifecycle: bool,
     },
+    #[command(about = "Provision a Standard K3s cluster on the running lab VMs")]
+    K3sUp,
+    #[command(about = "Check lab Kubernetes readiness and cross-node pod traffic")]
+    K3sTest,
     #[command(about = "Delete both VMs and their data")]
     Destroy,
 }

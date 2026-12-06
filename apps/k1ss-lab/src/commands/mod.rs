@@ -1,3 +1,4 @@
+mod kubernetes;
 mod network;
 mod port;
 mod up;
@@ -29,6 +30,8 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
             }
             Ok(())
         }
+        Commands::K3sUp => kubernetes::up(&lima, &paths),
+        Commands::K3sTest => kubernetes::check(&lima, &paths),
         Commands::Destroy => lifecycle(&lima, "delete"),
     }
 }

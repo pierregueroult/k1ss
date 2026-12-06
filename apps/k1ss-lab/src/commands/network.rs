@@ -9,7 +9,7 @@ use crate::{
 };
 
 const AGENT_BINARY: &str = "/usr/local/libexec/k1ss/k1ss";
-const AGENT_UNIT: &str = "k1ss-lab-agent.service";
+pub(super) const AGENT_UNIT: &str = "k1ss-lab-agent.service";
 
 pub(super) fn run_agent(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
     let checksum = lima
@@ -131,6 +131,7 @@ Wants=network-online.target
 After=network-online.target
 
 [Service]
+Environment=K1SS_WIREGUARD_UNIT=$1
 ExecStart=$2 agent run
 Restart=on-failure
 RestartSec=2s

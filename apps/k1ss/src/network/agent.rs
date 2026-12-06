@@ -95,6 +95,7 @@ pub(crate) async fn run(directory: &Path) -> Result<()> {
     .await?;
     tokio::select! {
         _ = crate::metrics::transport::agent() => {}
+        _ = crate::clusters::transport::remote_agent() => {}
         _ = terminate.recv() => {}
         _ = interrupt.recv() => {}
     }

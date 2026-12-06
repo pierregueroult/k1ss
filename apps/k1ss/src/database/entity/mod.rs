@@ -1,7 +1,10 @@
 pub(crate) mod account;
+pub(crate) mod cluster;
+pub(crate) mod cluster_node;
 #[expect(dead_code)]
 pub(crate) mod fleet;
 pub(crate) mod metric_sample;
+pub(crate) mod namespace_operation;
 pub(crate) mod node;
 #[expect(dead_code)]
 pub(crate) mod node_role;
@@ -12,3 +15,4 @@ pub(crate) mod site;
 pub(crate) mod user;
 #[expect(dead_code)]
 pub(crate) mod verification;
+pub(crate) mod worker_removal;
