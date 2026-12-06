@@ -1,6 +1,7 @@
 mod configuration;
 pub(crate) mod deployment;
 pub(crate) mod git;
+pub(crate) mod layout;
 mod networking;
 pub(crate) mod secrets;
 mod volumes;
@@ -162,6 +163,7 @@ pub(crate) async fn save(
                 id: Set(id),
                 generation: Set(1),
                 created_at: Set(now),
+                ..Default::default()
             }
             .insert(db)
             .await?;

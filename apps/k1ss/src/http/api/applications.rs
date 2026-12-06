@@ -21,6 +21,7 @@ pub(super) fn routes(state: AuthState) -> Router {
         .route("/", get(list).post(create))
         .route("/{id}", get(detail).patch(update).delete(delete))
         .route("/{id}/revisions", get(history))
+        .route("/{id}/layout", get(layout).patch(save_layout))
         .route("/{id}/builds", get(builds))
         .route("/{id}/secrets", get(list_secrets).post(create_secret))
         .route(
@@ -169,6 +170,30 @@ async fn deploy(
         StatusCode::ACCEPTED,
         Json(serde_json::json!({ "id": operation })),
     ))
+}
+
+async fn layout(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<applications::layout::Layout>, ApiError> {
+    state.require_identity(&headers).await?;
+    Ok(Json(applications::layout::read(&state.database, id).await?))
+}
+
+async fn save_layout(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Result<Json<applications::layout::Layout>, JsonRejection>,
+) -> Result<Json<applications::layout::Layout>, ApiError> {
+    let actor = state.require_identity(&headers).await?;
+    Role::require_admin(&actor.user.role)?;
+    let transaction = state.database.begin().await.map_err(AuthError::from)?;
+    require_current_admin(&transaction, &actor).await?;
+    let saved = applications::layout::save(&transaction, id, input(body)?).await?;
+    transaction.commit().await.map_err(AuthError::from)?;
+    Ok(Json(saved))
 }
 
 async fn builds(

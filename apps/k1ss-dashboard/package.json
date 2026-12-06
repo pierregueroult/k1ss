@@ -16,6 +16,7 @@
     "@k1ss/components": "workspace:*",
     "@tanstack/react-query": "^5.108.5",
     "@tanstack/react-router": "^1.170.46",
+    "@xyflow/react": "^13.0.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "recharts": "^3.11.3",

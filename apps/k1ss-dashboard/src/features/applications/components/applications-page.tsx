@@ -27,6 +27,7 @@ import {
 } from "../api";
 import type { Configuration, Revision } from "../schemas";
 import { ApplicationForm } from "./application-form";
+import { ApplicationGraph } from "./application-graph";
 import { ApplicationSecrets } from "./application-secrets";
 import { ReleaseHistory } from "./release-history";
 
@@ -413,6 +414,12 @@ export function ApplicationsPage() {
                     </ul>
                   </section>
                 )}
+                <ApplicationGraph
+                  key={`graph-${selected.applicationId}`}
+                  sessionId={session.id}
+                  revision={selected}
+                  canManage={canManage}
+                />
                 <ReleaseHistory
                   key={selected.applicationId}
                   sessionId={session.id}

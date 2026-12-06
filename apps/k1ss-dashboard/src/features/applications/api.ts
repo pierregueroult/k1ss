@@ -38,6 +38,22 @@ export const deploymentsQuery = (sessionId: string, id: string) =>
     refetchInterval: 3000,
   });
 
+const layoutSchema = z.object({
+  generation: z.number().int().min(0),
+  positions: z.record(
+    z.string(),
+    z.object({ x: z.number().min(-100000).max(100000), y: z.number().min(-100000).max(100000) }),
+  ),
+});
+
+export type ApplicationLayout = z.output<typeof layoutSchema>;
+
+export const layoutQuery = (sessionId: string, id: string) =>
+  queryOptions({
+    queryKey: [...applicationsQuery(sessionId).queryKey, id, "layout"],
+    queryFn: ({ signal }) => request(`/applications/${id}/layout`, layoutSchema, { signal }),
+  });
+
 export const buildsQuery = (sessionId: string, id: string) =>
   queryOptions({
     queryKey: [...applicationsQuery(sessionId).queryKey, id, "builds"],
@@ -110,6 +126,11 @@ export const secretsApi = {
 };
 
 export const applicationsApi = {
+  saveLayout: (id: string, layout: ApplicationLayout) =>
+    request(`/applications/${id}/layout`, layoutSchema, {
+      method: "PATCH",
+      body: layoutSchema.parse(layout),
+    }),
   restoreRelease: (
     applicationId: string,
     environmentId: string,

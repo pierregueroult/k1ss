@@ -144,6 +144,7 @@ mod tests {
             id: Set(app),
             generation: Set(1),
             created_at: Set(time),
+            ..Default::default()
         }
         .insert(&tx)
         .await?;
