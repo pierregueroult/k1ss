@@ -96,6 +96,8 @@ pub(super) struct Job {
     pub(super) retirement: Option<super::retirement::Job>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) deletion: Option<super::deletion::Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) deployment: Option<crate::applications::deployment::Job>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,6 +116,8 @@ pub(super) struct Report {
     pub(super) retirement: Option<super::retirement::Report>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) deleted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) deployment: Option<crate::applications::deployment::Report>,
     pub(super) ready_addresses: Option<Vec<Ipv4Addr>>,
 }
 
@@ -397,10 +401,12 @@ pub(super) async fn poll(
             export: None,
             retirement: None,
             deletion: Some(mode),
+            deployment: None,
         }));
     }
     let mut phase = row.phase.as_str();
     let mut operation_report = None;
+    let mut deployment_report = None;
     let mut retirement_report = None;
     if let Some(report) = report.filter(|report| {
         report.cluster == row.cluster_id && matches!(phase, "provisioning" | "installed")
@@ -408,6 +414,7 @@ pub(super) async fn poll(
         if report.installed {
             phase = "installed";
             operation_report = report.operation;
+            deployment_report = report.deployment;
             retirement_report = report.retirement;
             transaction
                 .execute_raw(Statement::from_sql_and_values(
@@ -494,6 +501,12 @@ pub(super) async fn poll(
     } else {
         None
     };
+    let deployment = if is_server && phase == "installed" {
+        crate::applications::deployment::poll(&transaction, row.cluster_id, deployment_report)
+            .await?
+    } else {
+        None
+    };
     let retirement = super::retirement::reconcile(
         &transaction,
         row.cluster_id,
@@ -518,6 +531,7 @@ pub(super) async fn poll(
         export: None,
         retirement,
         deletion: None,
+        deployment,
     }))
 }
 
@@ -638,6 +652,7 @@ mod tests {
                 exported: None,
                 retirement: None,
                 deleted: None,
+                deployment: None,
                 ready_addresses: Some(vec![address_for_slot(1)]),
             }),
         )
@@ -663,6 +678,7 @@ mod tests {
                 exported: None,
                 retirement: None,
                 deleted: None,
+                deployment: None,
                 ready_addresses: None,
             }),
         )
@@ -719,6 +735,7 @@ mod tests {
             exported: None,
             retirement: None,
             deleted,
+            deployment: None,
         };
         poll(&database, 2, Some(report(true, None))).await?;
         let transaction = database.begin().await?;

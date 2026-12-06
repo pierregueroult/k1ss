@@ -85,6 +85,7 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     .await?;
     assert_eq!(status, StatusCode::CREATED);
     let (member_cookie, member) = sign_in(&router, "member@example.test", PASSWORD).await?;
+    application_revisions(&router, &owner_cookie, &member_cookie).await?;
 
     let (status, _, _) = send(
         &router,
@@ -335,6 +336,88 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     )
     .await?;
     assert!(response.is_null());
+    Ok(())
+}
+
+async fn application_revisions(router: &Router, owner: &str, member: &str) -> Result<()> {
+    let path = "/api/applications";
+    let component = uuid::Uuid::new_v4();
+    let mut configuration = json!({
+        "name": "Platform",
+        "description": "",
+        "components": [{ "id": component, "name": "Web", "kind": "service", "image": null, "replicas": 1 }],
+        "environments": []
+    });
+    let (status, _, _) = send(
+        router,
+        Method::POST,
+        path,
+        Some(member),
+        None,
+        Some(configuration.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, initial) = send(
+        router,
+        Method::POST,
+        path,
+        Some(owner),
+        None,
+        Some(configuration.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{initial}");
+    assert_eq!(initial["number"], 1);
+
+    let detail = format!(
+        "{path}/{}",
+        initial["applicationId"]
+            .as_str()
+            .context("missing application ID")?
+    );
+    configuration["name"] = json!("Renamed platform");
+    configuration["components"][0]["name"] = json!("Frontend");
+    let (status, _, updated) = send(
+        router,
+        Method::PATCH,
+        &detail,
+        Some(owner),
+        None,
+        Some(json!({ "generation": 1, "configuration": configuration })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["number"], 2);
+    assert_eq!(
+        updated["configuration"]["components"][0]["id"],
+        json!(component)
+    );
+
+    let (status, _, _) = send(
+        router,
+        Method::PATCH,
+        &detail,
+        Some(owner),
+        None,
+        Some(json!({ "generation": 1, "configuration": initial["configuration"] })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _, history) = send(
+        router,
+        Method::GET,
+        &format!("{detail}/revisions"),
+        Some(member),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(history, json!([updated, initial]));
+    let (status, _, current) = send(router, Method::GET, path, Some(member), None, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(current, json!([updated]));
     Ok(())
 }
 

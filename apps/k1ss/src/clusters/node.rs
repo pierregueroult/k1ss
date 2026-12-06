@@ -15,7 +15,7 @@ use super::distribution;
 use crate::network::INTERFACE;
 
 const CONFIG_DIR: &str = "/etc/k1ss/k3s";
-pub(super) const DATA_DIR: &str = "/var/lib/k1ss-k3s";
+pub(crate) const DATA_DIR: &str = "/var/lib/k1ss-k3s";
 pub(super) const KUBECONFIG: &str = "/etc/k1ss/k3s/admin.yaml";
 const UNIT_PATH: &str = "/etc/systemd/system/k1ss-k3s.service";
 const UNIT: &str = "k1ss-k3s.service";
@@ -44,6 +44,8 @@ struct Server<'a> {
     write_kubeconfig_mode: &'a str,
     flannel_backend: &'a str,
     disable: [&'a str; 1],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    secrets_encryption: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     node_taint: Vec<&'a str>,
 }
@@ -200,6 +202,12 @@ pub(crate) fn provision(input: Provision<'_>) -> Result<()> {
             write_kubeconfig_mode: "0600",
             flannel_backend: "vxlan",
             disable: ["servicelb"],
+            secrets_encryption: !Path::new(DATA_DIR).join("server").exists()
+                || fs::read(config.join("config.yaml"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|previous| previous["secrets-encryption"].as_bool())
+                    .unwrap_or(false),
             node_taint: if dedicated {
                 vec!["node-role.kubernetes.io/control-plane=true:NoSchedule"]
             } else {

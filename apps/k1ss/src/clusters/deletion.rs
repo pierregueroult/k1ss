@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::state::CreateError;
-use crate::database::entity::{cluster, cluster_node, worker_removal};
+use crate::database::entity::{application_environment, cluster, cluster_node, worker_removal};
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -74,6 +74,16 @@ pub(crate) async fn enqueue(
         return Ok(());
     }
 
+    if application_environment::Entity::find()
+        .filter(application_environment::Column::ClusterId.eq(id))
+        .one(db)
+        .await?
+        .is_some()
+    {
+        return Err(CreateError::Conflict(
+            "Remove application environments before deleting the cluster",
+        ));
+    }
     if worker_removal::Entity::find()
         .filter(worker_removal::Column::ClusterId.eq(id))
         .filter(worker_removal::Column::Stage.ne("succeeded"))

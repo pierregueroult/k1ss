@@ -18,6 +18,14 @@ mod m20261206_000016_worker_maintenance_action;
 
 mod m20261206_000017_record_cluster_deletion;
 
+mod m20261206_000018_create_applications;
+
+mod m20261206_000019_create_application_deployments;
+
+mod m20261206_000020_create_application_secrets;
+
+mod m20261206_000021_record_environment_suspension;
+
 use sea_orm_migration::prelude::*;
 
 pub(super) struct Migrator;
@@ -43,6 +51,10 @@ impl MigratorTrait for Migrator {
             Box::new(m20261206_000015_allow_ephemeral_worker_eviction::Migration),
             Box::new(m20261206_000016_worker_maintenance_action::Migration),
             Box::new(m20261206_000017_record_cluster_deletion::Migration),
+            Box::new(m20261206_000018_create_applications::Migration),
+            Box::new(m20261206_000019_create_application_deployments::Migration),
+            Box::new(m20261206_000020_create_application_secrets::Migration),
+            Box::new(m20261206_000021_record_environment_suspension::Migration),
         ]
     }
 }

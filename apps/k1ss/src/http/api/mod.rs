@@ -1,3 +1,4 @@
+mod applications;
 mod auth;
 mod clusters;
 mod fleet;
@@ -26,6 +27,7 @@ pub(super) fn routes(
     Router::new()
         .merge(status::routes(database))
         .merge(auth::routes(auth_state.clone()))
+        .nest("/applications", applications::routes(auth_state.clone()))
         .nest("/clusters", clusters::routes(auth_state.clone()))
         .nest("/fleet", fleet::routes(auth_state.clone()))
         .nest("/monitoring", monitoring::routes(auth_state.clone()))

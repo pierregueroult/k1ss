@@ -59,6 +59,18 @@ pub(crate) async fn enqueue(
             "Use a non-system namespace name with up to 63 lowercase letters, digits or hyphens",
         ));
     }
+    use crate::database::entity::application_environment;
+    if application_environment::Entity::find()
+        .filter(application_environment::Column::ClusterId.eq(id))
+        .filter(application_environment::Column::Namespace.eq(&request.name))
+        .one(db)
+        .await?
+        .is_some()
+    {
+        return Err(CreateError::Conflict(
+            "This namespace is reserved for an application environment",
+        ));
+    }
     let cluster = cluster::Entity::find_by_id(id)
         .one(db)
         .await?

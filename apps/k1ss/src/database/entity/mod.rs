@@ -1,4 +1,10 @@
 pub(crate) mod account;
+pub(crate) mod application;
+pub(crate) mod application_deployment_operation;
+pub(crate) mod application_environment;
+pub(crate) mod application_release;
+pub(crate) mod application_revision;
+pub(crate) mod application_secret;
 pub(crate) mod cluster;
 pub(crate) mod cluster_node;
 #[expect(dead_code)]

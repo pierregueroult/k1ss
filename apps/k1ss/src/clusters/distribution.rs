@@ -32,7 +32,7 @@ fn artifact(architecture: &str) -> Result<Artifact> {
     }
 }
 
-pub(super) fn cached_path(directory: &Path) -> PathBuf {
+pub(crate) fn cached_path(directory: &Path) -> PathBuf {
     directory.join("k3s").join(VERSION).join("k3s")
 }
 

@@ -1,0 +1,327 @@
+mod vault;
+
+use std::{collections::HashSet, path::Path};
+
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction,
+    DbBackend, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Statement,
+    entity::prelude::DateTimeUtc,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{Configuration, Error, deployment};
+use crate::database::entity::{
+    application, application_environment as environment, application_secret as secret,
+};
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Binding {
+    pub(super) component_id: Uuid,
+    pub(super) variable: String,
+    pub(super) secret_id: Uuid,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct Resolved {
+    pub(super) component: Uuid,
+    pub(super) variable: String,
+    pub(super) secret: Uuid,
+    pub(super) version: i32,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Material {
+    pub(super) id: Uuid,
+    pub(super) version: i32,
+    pub(super) encoded: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Metadata {
+    id: Uuid,
+    name: String,
+    environment_id: Option<Uuid>,
+    version: i32,
+    updated_at: DateTimeUtc,
+}
+
+impl From<secret::Model> for Metadata {
+    fn from(model: secret::Model) -> Self {
+        Self {
+            id: model.id,
+            name: model.name,
+            environment_id: model.environment_id,
+            version: model.version,
+            updated_at: model.updated_at,
+        }
+    }
+}
+
+pub(super) fn validate_bindings(
+    bindings: &[Binding],
+    components: &HashSet<Uuid>,
+) -> Result<(), Error> {
+    if bindings.len() > 16 {
+        return Err(Error::Invalid(
+            "An environment can define at most 16 secret bindings",
+        ));
+    }
+    let mut existing = HashSet::new();
+    for binding in bindings {
+        if !components.contains(&binding.component_id)
+            || binding.secret_id.is_nil()
+            || !valid_variable(&binding.variable)
+            || !existing.insert((binding.component_id, binding.variable.as_str()))
+        {
+            return Err(Error::Invalid(
+                "Each secret binding needs a component, a secret and a unique environment variable",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn valid_variable(name: &str) -> bool {
+    name.len() <= 128
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+pub(super) async fn validate_scope(
+    db: &DatabaseTransaction,
+    app: Uuid,
+    configuration: &Configuration,
+) -> Result<(), Error> {
+    for environment in &configuration.environments {
+        for binding in &environment.secret_bindings {
+            scoped(db, app, environment.id, binding.secret_id).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn scoped(
+    db: &impl ConnectionTrait,
+    app: Uuid,
+    environment: Uuid,
+    id: Uuid,
+) -> Result<secret::Model, Error> {
+    secret::Entity::find_by_id(id)
+        .filter(secret::Column::ApplicationId.eq(app))
+        .one(db)
+        .await?
+        .filter(|secret| {
+            secret
+                .environment_id
+                .is_none_or(|assigned| assigned == environment)
+        })
+        .ok_or(Error::Invalid(
+            "A referenced secret is unavailable in this environment",
+        ))
+}
+
+pub(super) async fn resolve(
+    db: &DatabaseTransaction,
+    app: Uuid,
+    target: &super::configuration::Environment,
+) -> Result<Vec<Resolved>, Error> {
+    if !target.secret_bindings.is_empty() {
+        let local = db.query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT 1 FROM cluster_nodes JOIN node_network USING (node_id)
+             WHERE cluster_nodes.cluster_id = ? AND cluster_nodes.role = 'server' AND node_network.address_slot = 1",
+            [target.cluster_id.into()],
+        )).await?;
+        if local.is_none() {
+            return Err(Error::Conflict(
+                "Secret injection currently requires a K3s server on the controller",
+            ));
+        }
+    }
+    let mut result = Vec::new();
+    for binding in &target.secret_bindings {
+        let secret = scoped(db, app, target.id, binding.secret_id).await?;
+        result.push(Resolved {
+            component: binding.component_id,
+            variable: binding.variable.clone(),
+            secret: secret.id,
+            version: secret.version,
+        });
+    }
+    Ok(result)
+}
+
+pub(crate) async fn list(db: &impl ConnectionTrait, app: Uuid) -> Result<Vec<Metadata>, Error> {
+    Ok(secret::Entity::find()
+        .filter(secret::Column::ApplicationId.eq(app))
+        .order_by_asc(secret::Column::Name)
+        .all(db)
+        .await?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
+pub(crate) async fn create(
+    db: &DatabaseTransaction,
+    app: Uuid,
+    environment_id: Option<Uuid>,
+    mut name: String,
+    value: String,
+) -> Result<Metadata, Error> {
+    validate_value(&value)?;
+    super::configuration::validate_name(&mut name)?;
+    if application::Entity::find_by_id(app)
+        .one(db)
+        .await?
+        .is_none()
+    {
+        return Err(Error::NotFound);
+    }
+    if let Some(id) = environment_id
+        && environment::Entity::find_by_id(id)
+            .filter(environment::Column::ApplicationId.eq(app))
+            .one(db)
+            .await?
+            .is_none()
+    {
+        return Err(Error::Invalid(
+            "Secret environment does not belong to this application",
+        ));
+    }
+    let id = Uuid::new_v4();
+    let can_initialize = secret::Entity::find().one(db).await?.is_none();
+    let key =
+        vault::key(Path::new(crate::path::DATA_DIR), can_initialize).map_err(|_| Error::Vault)?;
+    let ciphertext = vault::encrypt(&key, &aad(id, app, environment_id, 1), value.into_bytes())
+        .map_err(|_| Error::Vault)?;
+    let model = secret::ActiveModel {
+        id: Set(id),
+        application_id: Set(app),
+        environment_id: Set(environment_id),
+        name: Set(name),
+        version: Set(1),
+        ciphertext: Set(ciphertext),
+        updated_at: Set(now()),
+    }
+    .insert(db)
+    .await
+    .map_err(|error| {
+        if matches!(
+            error.sql_err(),
+            Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+        ) {
+            Error::Conflict("A secret already has this name in the selected scope")
+        } else {
+            error.into()
+        }
+    })?;
+    Ok(model.into())
+}
+
+pub(crate) async fn rotate(
+    db: &DatabaseTransaction,
+    app: Uuid,
+    id: Uuid,
+    expected: i32,
+    value: String,
+) -> Result<Metadata, Error> {
+    validate_value(&value)?;
+    let current = secret::Entity::find_by_id(id)
+        .filter(secret::Column::ApplicationId.eq(app))
+        .one(db)
+        .await?
+        .ok_or(Error::NotFound)?;
+    if current.version != expected {
+        return Err(Error::Conflict(
+            "The secret changed. Reload before rotating.",
+        ));
+    }
+    let next = current
+        .version
+        .checked_add(1)
+        .ok_or(Error::Conflict("Secret version limit reached"))?;
+    let key = vault::key(Path::new(crate::path::DATA_DIR), false).map_err(|_| Error::Vault)?;
+    let ciphertext = vault::encrypt(
+        &key,
+        &aad(id, app, current.environment_id, next),
+        value.into_bytes(),
+    )
+    .map_err(|_| Error::Vault)?;
+    deployment::queue_secret_rotation(db, app, id, next).await?;
+    let mut update = current.into_active_model();
+    update.version = Set(next);
+    update.ciphertext = Set(ciphertext);
+    update.updated_at = Set(now());
+    Ok(update.update(db).await?.into())
+}
+
+pub(super) async fn materialize(
+    db: &impl ConnectionTrait,
+    cluster: Uuid,
+    target: Uuid,
+    bindings: &[Resolved],
+) -> Result<Vec<Material>, Error> {
+    if bindings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let environment = environment::Entity::find_by_id(target)
+        .filter(environment::Column::ClusterId.eq(cluster))
+        .one(db)
+        .await?
+        .ok_or(Error::NotFound)?;
+    let key = vault::key(Path::new(crate::path::DATA_DIR), false).map_err(|_| Error::Vault)?;
+    let mut materials = Vec::new();
+    let mut seen = HashSet::new();
+    for binding in bindings {
+        if !seen.insert(binding.secret) {
+            continue;
+        }
+        let secret = scoped(db, environment.application_id, target, binding.secret).await?;
+        if secret.version != binding.version {
+            return Err(Error::Conflict("A required secret version is unavailable"));
+        }
+        let encoded = vault::decrypt(
+            &key,
+            &aad(
+                secret.id,
+                secret.application_id,
+                secret.environment_id,
+                secret.version,
+            ),
+            &secret.ciphertext,
+        )
+        .map_err(|_| Error::Vault)?;
+        materials.push(Material {
+            id: secret.id,
+            version: secret.version,
+            encoded,
+        });
+    }
+    Ok(materials)
+}
+
+fn validate_value(value: &str) -> Result<(), Error> {
+    if value.is_empty() || value.len() > 2048 || value.contains('\0') {
+        return Err(Error::Invalid(
+            "A secret value must contain 1 to 2048 bytes and no NUL",
+        ));
+    }
+    Ok(())
+}
+
+fn aad(id: Uuid, application: Uuid, environment: Option<Uuid>, version: i32) -> Vec<u8> {
+    format!("k1ss:application-secret:v1:{id}:{application}:{environment:?}:{version}").into_bytes()
+}
+
+fn now() -> DateTimeUtc {
+    DateTimeUtc::from(std::time::SystemTime::now())
+}

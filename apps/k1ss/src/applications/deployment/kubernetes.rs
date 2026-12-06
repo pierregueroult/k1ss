@@ -1,0 +1,403 @@
+use std::{
+    io::{Seek, Write},
+    net::Ipv4Addr,
+    process::Stdio,
+};
+
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+
+use super::{Action, Kind, Plan, Workload};
+use crate::clusters::kubernetes::kubectl;
+
+pub(super) const OWNER: &str = "k1ss.dev/environment";
+pub(super) const MANAGER: &str = "k1ss-applications";
+
+fn labels(plan: &Plan) -> Value {
+    json!({ (OWNER): plan.environment, "app.kubernetes.io/managed-by": MANAGER })
+}
+
+fn name(workload: &Workload) -> String {
+    format!("component-{}", workload.id.simple())
+}
+
+fn kind(workload: &Workload) -> &'static str {
+    match workload.kind {
+        Kind::Service => "Deployment",
+        Kind::Stateful => "StatefulSet",
+    }
+}
+
+pub(super) fn metadata(plan: &Plan, resource: &str) -> Value {
+    json!({"name": resource, "namespace": plan.namespace, "labels": labels(plan)})
+}
+
+pub(super) fn apply(
+    address: Ipv4Addr,
+    plan: &Plan,
+    materials: &[crate::applications::secrets::Material],
+) -> Result<()> {
+    ensure!(
+        plan.workloads.iter().all(|workload| {
+            workload
+                .image
+                .split_once('@')
+                .is_some_and(|(_, digest)| super::registry::valid_digest(digest))
+        }),
+        "Workload image must use a pinned digest"
+    );
+    let mut namespace = json!({
+        "apiVersion": "v1", "kind": "Namespace",
+        "metadata": {"name": plan.namespace, "labels": labels(plan)}
+    });
+    namespace["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] = json!("restricted");
+    owned(address, plan, &[], &namespace)?;
+    for item in bootstrap(plan) {
+        owned(address, plan, &[], &item)?;
+    }
+
+    let user = format!("--as=system:serviceaccount:{}:{MANAGER}", plan.namespace);
+    let args = [user.as_str()];
+    owned(
+        address,
+        plan,
+        &args,
+        &json!({
+            "apiVersion":"networking.k8s.io/v1", "kind":"NetworkPolicy",
+            "metadata":metadata(plan, "default-isolation"),
+            "spec":{
+                "podSelector":{}, "policyTypes":["Ingress","Egress"],
+                "egress":[{
+                    "to":[{
+                        "namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}},
+                        "podSelector":{"matchLabels":{"k8s-app":"kube-dns"}}
+                    }],
+                    "ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]
+                }]
+            }
+        }),
+    )?;
+
+    super::runtime_secrets::provision(address, plan, materials)?;
+    super::networking::apply(address, plan, &args)?;
+    if !plan.volumes.is_empty() {
+        for resource in storage_permissions(plan) {
+            owned(address, plan, &[], &resource)?;
+        }
+        super::storage::provision(address, plan, &args)?;
+    }
+
+    for workload in &plan.workloads {
+        if workload.kind == Kind::Stateful {
+            owned(
+                address,
+                plan,
+                &args,
+                &json!({
+                    "apiVersion":"v1", "kind":"Service", "metadata":metadata(plan, &name(workload)),
+                    "spec":{"clusterIP":"None","selector":{"k1ss.dev/component":workload.id}}
+                }),
+            )?;
+        }
+        owned(address, plan, &args, &workload_resource(plan, workload))?;
+    }
+    Ok(())
+}
+
+fn bootstrap(plan: &Plan) -> [Value; 6] {
+    [
+        json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":metadata(plan, MANAGER),"automountServiceAccountToken":false}),
+        json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":metadata(plan, "k1ss-workload"),"automountServiceAccountToken":false}),
+        json!({
+            "apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":metadata(plan, MANAGER),
+            "rules":[
+                {"apiGroups":["apps"],"resources":["deployments","statefulsets"],"verbs":["get","create","patch"]},
+                {"apiGroups":[""],"resources":["services"],"verbs":["get","create","patch"]},
+                {"apiGroups":["networking.k8s.io"],"resources":["networkpolicies"],"verbs":["get","create","patch"]}
+            ]
+        }),
+        json!({
+            "apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":metadata(plan, MANAGER),
+            "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":MANAGER},
+            "subjects":[{"kind":"ServiceAccount","name":MANAGER,"namespace":plan.namespace}]
+        }),
+        json!({
+            "apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":metadata(plan, "k1ss-endpoint-cleanup"),
+            "rules":[{"apiGroups":[""],"resources":["services"],"verbs":["list","delete"]}]
+        }),
+        json!({
+            "apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":metadata(plan, "k1ss-endpoint-cleanup"),
+            "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"k1ss-endpoint-cleanup"},
+            "subjects":[{"kind":"ServiceAccount","name":MANAGER,"namespace":plan.namespace}]
+        }),
+    ]
+}
+
+fn storage_permissions(plan: &Plan) -> [Value; 2] {
+    [
+        json!({
+            "apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":metadata(plan, "k1ss-persistent-volumes"),
+            "rules":[{"apiGroups":[""],"resources":["persistentvolumeclaims"],"verbs":["get","create"]}]
+        }),
+        json!({
+            "apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":metadata(plan, "k1ss-persistent-volumes"),
+            "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"k1ss-persistent-volumes"},
+            "subjects":[{"kind":"ServiceAccount","name":MANAGER,"namespace":plan.namespace}]
+        }),
+    ]
+}
+
+fn workload_resource(plan: &Plan, workload: &Workload) -> Value {
+    let mut resources = json!({});
+    if let Some(cpu) = workload.cpu_millis {
+        let amount = json!(format!("{cpu}m"));
+        resources["requests"]["cpu"] = amount.clone();
+        resources["limits"]["cpu"] = amount;
+    }
+    if let Some(memory) = workload.memory_mib {
+        let amount = json!(format!("{memory}Mi"));
+        resources["requests"]["memory"] = amount.clone();
+        resources["limits"]["memory"] = amount;
+    }
+    let mut container = json!({
+        "name": "application", "image": workload.image, "resources": resources,
+        "securityContext": {"allowPrivilegeEscalation":false, "capabilities":{"drop":["ALL"]}}
+    });
+    if let Some(probe) = &workload.readiness {
+        container["readinessProbe"] = json!({"httpGet":{"port":probe.port,"path":probe.path}});
+    }
+    let selector = json!({"k1ss.dev/component":workload.id});
+    let mut pod_labels = labels(plan);
+    pod_labels["k1ss.dev/component"] = json!(workload.id);
+    let mut object = json!({
+        "apiVersion":"apps/v1", "kind":kind(workload), "metadata":metadata(plan, &name(workload)),
+        "spec":{
+            "replicas":plan.replicas(workload), "selector":{"matchLabels":selector},
+            "template":{
+                "metadata":{"labels":pod_labels},
+                "spec":{
+                    "serviceAccountName":"k1ss-workload", "automountServiceAccountToken":false,
+                    "securityContext":{"runAsNonRoot":true,"seccompProfile":{"type":"RuntimeDefault"}},
+                    "containers":[container]
+                }
+            }
+        }
+    });
+    if workload.kind == Kind::Stateful {
+        object["spec"]["serviceName"] = json!(name(workload));
+    }
+    super::storage::mount(plan, workload.id, &mut object["spec"]["template"]);
+    super::runtime_secrets::inject(plan, workload.id, &mut object["spec"]["template"]);
+    object
+}
+
+pub(super) fn owned(address: Ipv4Addr, plan: &Plan, auth: &[&str], object: &Value) -> Result<()> {
+    let kind = object["kind"].as_str().context("Missing resource kind")?;
+    let name = object["metadata"]["name"]
+        .as_str()
+        .context("Missing resource name")?;
+    let namespace = object["metadata"]["namespace"].as_str();
+    if let Some(current) = get(address, auth, kind, name, namespace)? {
+        ensure!(
+            current["metadata"]["labels"][OWNER] == json!(plan.environment)
+                && current["metadata"]["labels"]["app.kubernetes.io/managed-by"] == MANAGER,
+            "Kubernetes resource {kind}/{name} belongs to another manager"
+        );
+        if matches!(kind, "StatefulSet" | "Deployment") {
+            let patched = super::runtime_secrets::reconcile(address, auth, &current, object)?;
+            if kind == "StatefulSet" {
+                let current = if patched {
+                    get(address, auth, kind, name, namespace)?
+                        .context("StatefulSet changed during deployment")?
+                } else {
+                    current
+                };
+                super::storage::reconcile_mounts(address, auth, plan, name, &current, object)?;
+            }
+            super::workload_update::apply(address, auth, plan, object)?;
+        }
+        submit(address, auth, object, true)?;
+    } else {
+        submit(address, auth, object, false)?;
+    }
+    Ok(())
+}
+
+pub(super) fn get(
+    address: Ipv4Addr,
+    auth: &[&str],
+    kind: &str,
+    name: &str,
+    namespace: Option<&str>,
+) -> Result<Option<Value>> {
+    let mut command = kubectl(address, auth);
+    command.args(["get", kind, name, "--ignore-not-found", "-o", "json"]);
+    if let Some(namespace) = namespace {
+        command.args(["-n", namespace]);
+    }
+    let output = command.output()?;
+    ensure!(
+        output.status.success(),
+        "Cannot read Kubernetes resource {kind}/{name}"
+    );
+    if output.stdout.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_slice(&output.stdout)?))
+}
+
+pub(super) fn submit(address: Ipv4Addr, auth: &[&str], object: &Value, exists: bool) -> Result<()> {
+    let mut command = kubectl(address, auth);
+    if exists {
+        command.args(["apply", "--server-side"]);
+    } else {
+        command.arg("create");
+    }
+    command.args(["--field-manager", MANAGER, "-f", "-"]);
+    run_with_json(command, object)
+}
+
+pub(super) fn run_with_json(mut command: std::process::Command, object: &Value) -> Result<()> {
+    let mut input = tempfile::tempfile()?;
+    serde_json::to_writer(&mut input, object)?;
+    input.flush()?;
+    input.rewind()?;
+    let output = command.stdin(Stdio::from(input)).output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+pub(super) fn scale(address: Ipv4Addr, plan: &Plan) -> Result<()> {
+    for object in [
+        json!({
+            "apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":metadata(plan, "k1ss-lifecycle-observation"),
+            "rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["list"]}]
+        }),
+        json!({
+            "apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":metadata(plan, "k1ss-lifecycle-observation"),
+            "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"k1ss-lifecycle-observation"},
+            "subjects":[{"kind":"ServiceAccount","name":MANAGER,"namespace":plan.namespace}]
+        }),
+    ] {
+        owned(address, plan, &[], &object)?;
+    }
+
+    let user = format!("--as=system:serviceaccount:{}:{MANAGER}", plan.namespace);
+    for workload in &plan.workloads {
+        let kind = kind(workload);
+        let name = name(workload);
+        let current = get(address, &[&user], kind, &name, Some(&plan.namespace))?
+            .context("A managed workload is missing")?;
+        ensure!(
+            current["metadata"]["labels"][OWNER] == json!(plan.environment)
+                && current["metadata"]["labels"]["app.kubernetes.io/managed-by"] == MANAGER,
+            "Kubernetes resource {kind}/{name} belongs to another manager"
+        );
+        if plan.action == Action::Resume {
+            ensure!(
+                matches_release(&current, plan, workload),
+                "The workload has drifted from its release"
+            );
+        }
+        let replicas = plan.replicas(workload);
+        if current["spec"]["replicas"] == replicas {
+            continue;
+        }
+        let version = current["metadata"]["resourceVersion"]
+            .as_str()
+            .context("Workload resource version is missing")?;
+        let mut command = kubectl(address, &[&user]);
+        command.args([
+            "patch",
+            kind,
+            &name,
+            "-n",
+            &plan.namespace,
+            "--type=merge",
+            "--field-manager",
+            MANAGER,
+            "--patch-file",
+            "/dev/stdin",
+        ]);
+        run_with_json(
+            command,
+            &json!({
+                "metadata":{"resourceVersion":version}, "spec":{"replicas":replicas}
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+fn matches_release(current: &Value, plan: &Plan, workload: &Workload) -> bool {
+    let template = &current["spec"]["template"];
+    let image_matches = template["spec"]["containers"]
+        .as_array()
+        .is_some_and(|containers| {
+            containers.iter().any(|container| {
+                container["name"] == "application" && container["image"] == workload.image
+            })
+        });
+    image_matches
+        && template["metadata"]["annotations"]["k1ss.dev/secret-versions"]
+            == json!(super::runtime_secrets::version(plan, workload.id))
+}
+
+fn pods_terminated(address: Ipv4Addr, plan: &Plan, user: &str) -> bool {
+    let selector = format!(
+        "{OWNER}={},app.kubernetes.io/managed-by={MANAGER}",
+        plan.environment
+    );
+    kubectl(address, &[user])
+        .args([
+            "get",
+            "pods",
+            "-n",
+            &plan.namespace,
+            "-l",
+            &selector,
+            "-o",
+            "json",
+        ])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok())
+        .is_some_and(|list| list["items"].as_array().is_some_and(Vec::is_empty))
+}
+
+pub(super) fn ready(address: Ipv4Addr, plan: &Plan) -> bool {
+    let user = format!("--as=system:serviceaccount:{}:{MANAGER}", plan.namespace);
+    (!plan.suspended || pods_terminated(address, plan, &user))
+        && plan.workloads.iter().all(|workload| {
+            get(
+                address,
+                &[&user],
+                kind(workload),
+                &name(workload),
+                Some(&plan.namespace),
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|current| {
+                let generation = current["metadata"]["generation"].as_u64();
+                let observed = current["status"]["observedGeneration"].as_u64();
+                let replicas = u64::from(plan.replicas(workload));
+                let status = &current["status"];
+                current["metadata"]["labels"][OWNER] == json!(plan.environment)
+                    && (plan.action == Action::Suspend || matches_release(&current, plan, workload))
+                    && current["spec"]["replicas"] == replicas
+                    && generation.is_some()
+                    && generation == observed
+                    && status["replicas"].as_u64().unwrap_or_default() == replicas
+                    && status["readyReplicas"].as_u64().unwrap_or_default() == replicas
+                    && status["updatedReplicas"].as_u64().unwrap_or_default() == replicas
+                    && (workload.kind != Kind::Service
+                        || status["availableReplicas"].as_u64().unwrap_or_default() == replicas)
+            })
+        })
+}

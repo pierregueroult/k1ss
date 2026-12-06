@@ -1561,6 +1561,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hyper",
  "hyper-util",
+ "ring",
  "rpassword",
  "rtnetlink",
  "rust-embed",

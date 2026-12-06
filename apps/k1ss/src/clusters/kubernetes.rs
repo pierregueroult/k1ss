@@ -252,7 +252,7 @@ pub(super) fn observe(address: Ipv4Addr) -> Snapshot {
     }
 }
 
-pub(super) fn kubectl(address: Ipv4Addr, args: &[&str]) -> Command {
+pub(crate) fn kubectl(address: Ipv4Addr, args: &[&str]) -> Command {
     let binary = distribution::cached_path(Path::new(crate::path::CACHE_DIR));
     let mut command = Command::new(binary);
     command

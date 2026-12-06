@@ -121,6 +121,12 @@ async fn serve(
             .as_mut()
             .filter(|job| job.server.is_none() && job.installed && job.deletion.is_none())
         {
+            if slot == 1
+                && let Some(deployment) = job.deployment.as_mut()
+                && deployment.prepare(&database, job.cluster).await.is_err()
+            {
+                eprintln!("Cluster deployment could not open its required application secrets");
+            }
             job.export = broker
                 .pending(
                     job.cluster,
@@ -186,6 +192,7 @@ async fn agent(local: bool, wireguard_unit: Option<String>) {
                     exported: None,
                     retirement: None,
                     deleted: None,
+                    deployment: None,
                 });
             }
             Err(error) => eprintln!("K3s Agent worker failed: {error}"),
@@ -213,6 +220,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             exported: None,
             retirement: None,
             deleted: Some(result.is_ok()),
+            deployment: None,
         }));
     }
     if !job.installed {
@@ -241,6 +249,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             exported: None,
             retirement,
             deleted: None,
+            deployment: None,
         }));
     }
     let token =
@@ -252,6 +261,9 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
     let exported = job
         .export
         .map(|request| super::access::issue(job.address, request));
+    let deployment = job
+        .deployment
+        .map(|job_deploy| crate::applications::deployment::execute(job.address, job_deploy));
     let inventory = super::kubernetes::observe(job.address);
     let ready_addresses = inventory
         .nodes
@@ -269,6 +281,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
         exported,
         retirement,
         deleted: None,
+        deployment,
     }))
 }
 
