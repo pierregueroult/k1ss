@@ -19,9 +19,10 @@ import { clustersApi, clustersQuery } from "../api";
 import type { Summary } from "../schemas";
 import { AddWorker } from "./add-worker";
 import { CreateCluster } from "./create-cluster";
+import { DeleteCluster } from "./delete-cluster";
 import { ExportKubeconfig } from "./export-kubeconfig";
 import { KubernetesInventory } from "./kubernetes-inventory";
-import { RemoveWorker } from "./remove-worker";
+import { NodeOperation } from "./node-operation";
 
 const removalLabels = {
   drain: "Draining",
@@ -105,9 +106,12 @@ function ClusterCard({
       void client.invalidateQueries({ queryKey: clustersQuery(session.id).queryKey }),
   });
   const failed = cluster.nodes.some(({ phase }) => phase === "failed");
+  const deleting = Boolean(cluster.deletionMode);
+  const deletionFailed = cluster.nodes.some(({ deletionState }) => deletionState === "failed");
+  const canEdit = canManage && !deleting;
   const removing = cluster.workerRemovals.length > 0;
-  const ready = !removing && cluster.nodes.every(({ ready }) => ready);
-  const attention = failed || cluster.workerRemovals.some(({ error }) => error);
+  const ready = !deleting && !removing && cluster.nodes.every(({ ready }) => ready);
+  const attention = deletionFailed || failed || cluster.workerRemovals.some(({ error }) => error);
   const server = cluster.nodes.find(({ role }) => role === "server");
   const serverAddress = fleetNodes.find(({ id }) => id === server?.id)?.address;
   const workers = machines.filter(
@@ -122,11 +126,13 @@ function ClusterCard({
           <Badge variant={ready ? "default" : "outline"}>
             {attention
               ? "Needs attention"
-              : removing
-                ? "Removing worker"
-                : ready
-                  ? "Ready"
-                  : "Provisioning"}
+              : deleting
+                ? "Deleting cluster"
+                : removing
+                  ? "Node maintenance"
+                  : ready
+                    ? "Ready"
+                    : "Provisioning"}
           </Badge>
         </div>
         <p className="text-muted-foreground text-sm">Standard · K3s {cluster.version}</p>
@@ -148,25 +154,41 @@ function ClusterCard({
               <TableHead>Machine</TableHead>
               <TableHead>Role</TableHead>
               <TableHead>State</TableHead>
-              {canManage && <TableHead className="text-end">Actions</TableHead>}
+              {canEdit && <TableHead className="text-end">Actions</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
             {cluster.nodes.map((node) => {
               const removal = cluster.workerRemovals.find(({ nodeId }) => nodeId === node.id);
+              const address = fleetNodes.find(({ id }) => id === node.id)?.address;
+              const observed = cluster.inventory?.nodes.find((entry) => entry.address === address);
+              const activeAction = removal?.action;
+              const operations = [
+                observed?.unschedulable ? "uncordon" : "cordon",
+                "drain",
+                ...(node.role === "worker" ? (["remove"] as const) : []),
+              ] as const;
               return (
                 <TableRow key={node.id}>
                   <TableCell className="font-medium">{node.name}</TableCell>
                   <TableCell>{node.role === "server" ? "Server" : "Worker"}</TableCell>
                   <TableCell>
                     <span>
-                      {removal
-                        ? removal.error
-                          ? "Removal paused"
-                          : removalLabels[removal.stage]
-                        : node.ready
-                          ? "Ready"
-                          : labels[node.phase]}
+                      {deleting
+                        ? node.deletionState === "failed"
+                          ? "Deletion paused"
+                          : node.deletionState === "done"
+                            ? "Completed"
+                            : "Awaiting Agent"
+                        : removal
+                          ? removal.error
+                            ? "Operation paused"
+                            : removal.action === "remove"
+                              ? removalLabels[removal.stage]
+                              : `${removal.action} queued`
+                          : node.ready
+                            ? "Ready"
+                            : labels[node.phase]}
                     </span>
                     {(removal?.error || node.error) && (
                       <p className="text-muted-foreground max-w-56 text-xs whitespace-normal">
@@ -174,18 +196,26 @@ function ClusterCard({
                       </p>
                     )}
                   </TableCell>
-                  {canManage && (
+                  {canEdit && (
                     <TableCell className="text-end">
-                      {node.role === "worker" &&
-                        node.phase === "installed" &&
-                        (!removal || removal.error) && (
-                          <RemoveWorker
-                            clusterId={cluster.id}
-                            nodeId={node.id}
-                            name={node.name}
-                            retry={Boolean(removal)}
-                          />
-                        )}
+                      {node.phase === "installed" &&
+                        (!removal || removal.error) &&
+                        operations
+                          .filter((action) => activeAction !== "remove" || action === "remove")
+                          .filter(
+                            (action) =>
+                              (observed && cluster.inventoryFresh) || action === activeAction,
+                          )
+                          .map((action) => (
+                            <NodeOperation
+                              key={action}
+                              clusterId={cluster.id}
+                              nodeId={node.id}
+                              name={node.name}
+                              action={action}
+                              retry={activeAction === action}
+                            />
+                          ))}
                     </TableCell>
                   )}
                 </TableRow>
@@ -193,15 +223,15 @@ function ClusterCard({
             })}
           </TableBody>
         </Table>
-        {canManage && server?.ready && cluster.nodes.length === 1 && workers.length > 0 && (
+        {canEdit && server?.ready && cluster.nodes.length === 1 && workers.length > 0 && (
           <AddWorker clusterId={cluster.id} machines={workers} />
         )}
-        {canManage && cluster.inventoryFresh && cluster.inventory?.apiReady && (
+        {canEdit && cluster.inventoryFresh && cluster.inventory?.apiReady && (
           <ExportKubeconfig clusterId={cluster.id} />
         )}
-        <KubernetesInventory cluster={cluster} canManage={canManage} />
+        <KubernetesInventory cluster={cluster} canManage={canEdit} />
         <RequestError error={retry.error} />
-        {canManage && failed && (
+        {canEdit && failed && (
           <Button
             className="justify-self-start"
             variant="outline"
@@ -211,6 +241,15 @@ function ClusterCard({
             Retry failed steps
           </Button>
         )}
+        {canManage &&
+          (deletionFailed ||
+            (!deleting &&
+              !removing &&
+              cluster.nodes.every(({ phase }) => phase === "installed"))) && (
+            <div className="justify-self-start">
+              <DeleteCluster cluster={cluster} />
+            </div>
+          )}
       </CardContent>
     </Card>
   );

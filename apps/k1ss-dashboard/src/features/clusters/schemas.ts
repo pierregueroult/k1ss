@@ -10,6 +10,20 @@ const resourcesSchema = z.object({
 const inventorySchema = z.object({
   apiReady: z.boolean(),
   metricsAvailable: z.boolean(),
+  events: z
+    .array(
+      z.object({
+        id: z.string(),
+        namespace: z.string(),
+        kind: z.string(),
+        object: z.string(),
+        reason: z.string(),
+        message: z.string(),
+        lastSeen: z.iso.datetime({ offset: true }),
+        count: z.number().int().nonnegative(),
+      }),
+    )
+    .nullish(),
   podMetrics: z
     .array(
       z.object({
@@ -35,12 +49,18 @@ const inventorySchema = z.object({
   namespaces: z.array(z.object({ name: z.string(), uid: z.uuid(), phase: z.string() })).nullable(),
 });
 
+export const maintenanceActionSchema = z.enum(["cordon", "drain", "uncordon"]);
+
+const deletionModeSchema = z.enum(["preserve", "destroy"]);
+export const deleteClusterSchema = z.object({ name: z.string().min(1), mode: deletionModeSchema });
+
 export const summarySchema = z.object({
   id: z.uuid(),
   name: z.string(),
   version: z.string(),
   podCidr: z.string(),
   serviceCidr: z.string(),
+  deletionMode: deletionModeSchema.nullish(),
   inventory: inventorySchema.nullable(),
   observedAt: z.number().int().nullable(),
   inventoryFresh: z.boolean(),
@@ -48,6 +68,7 @@ export const summarySchema = z.object({
     z.object({
       nodeId: z.uuid(),
       stage: z.enum(["drain", "stop", "forget"]),
+      action: z.union([z.literal("remove"), maintenanceActionSchema]).default("remove"),
       error: z.string().nullable(),
     }),
   ),
@@ -66,6 +87,7 @@ export const summarySchema = z.object({
       role: z.enum(["server", "worker"]),
       phase: phaseSchema,
       ready: z.boolean(),
+      deletionState: z.enum(["done", "failed"]).nullish(),
       error: z.string().nullable(),
     }),
   ),

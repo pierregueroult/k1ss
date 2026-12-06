@@ -1,4 +1,5 @@
 pub(crate) mod access;
+pub(crate) mod deletion;
 pub(crate) mod distribution;
 pub(crate) mod kubernetes;
 pub(crate) mod namespaces;

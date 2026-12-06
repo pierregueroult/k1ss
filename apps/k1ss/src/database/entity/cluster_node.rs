@@ -9,6 +9,7 @@ pub struct Model {
     pub role: String,
     pub phase: String,
     pub ready: bool,
+    pub deletion_state: Option<String>,
     pub agent_token: Option<String>,
     pub error: Option<String>,
     pub dedicated: bool,

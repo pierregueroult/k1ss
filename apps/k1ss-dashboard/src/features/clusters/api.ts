@@ -3,7 +3,13 @@ import { z } from "zod";
 
 import { request } from "../auth/api";
 import { successSchema } from "../auth/schemas";
-import { createSchema, namespaceSchema, overviewSchema, workerSchema } from "./schemas";
+import {
+  createSchema,
+  deleteClusterSchema,
+  namespaceSchema,
+  overviewSchema,
+  workerSchema,
+} from "./schemas";
 
 export const clustersQuery = (sessionId: string) =>
   queryOptions({
@@ -41,6 +47,22 @@ export const clustersApi = {
       successSchema,
       { method: "POST", body: { allowEmptyDir } },
     ),
+  maintainNode: (
+    id: string,
+    nodeId: string,
+    action: "cordon" | "uncordon" | "drain",
+    allowEmptyDir: boolean,
+  ) =>
+    request(
+      `/clusters/${encodeURIComponent(id)}/nodes/${encodeURIComponent(nodeId)}/maintenance`,
+      successSchema,
+      { method: "POST", body: { action, allowEmptyDir } },
+    ),
+  deleteCluster: (id: string, body: z.input<typeof deleteClusterSchema>) =>
+    request(`/clusters/${encodeURIComponent(id)}/delete`, successSchema, {
+      method: "POST",
+      body: deleteClusterSchema.parse(body),
+    }),
   retry: (id: string) =>
     request(`/clusters/${encodeURIComponent(id)}/retry`, successSchema, { method: "POST" }),
 };

@@ -60,6 +60,7 @@ pub(crate) struct Summary {
     inventory_fresh: bool,
     inventory: Option<super::kubernetes::Snapshot>,
     namespace_operations: Vec<super::namespaces::Entry>,
+    deletion_mode: Option<String>,
     worker_removals: Vec<super::retirement::Entry>,
 }
 
@@ -72,6 +73,7 @@ struct NodeSummary {
     phase: String,
     ready: bool,
     error: Option<String>,
+    deletion_state: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -92,6 +94,8 @@ pub(super) struct Job {
     pub(super) export: Option<Uuid>,
     #[serde(default)]
     pub(super) retirement: Option<super::retirement::Job>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) deletion: Option<super::deletion::Mode>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,6 +112,8 @@ pub(super) struct Report {
     pub(super) exported: Option<super::access::ResultMessage>,
     #[serde(default)]
     pub(super) retirement: Option<super::retirement::Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) deleted: Option<bool>,
     pub(super) ready_addresses: Option<Vec<Ipv4Addr>>,
 }
 
@@ -120,6 +126,8 @@ struct Assignment {
     phase: String,
     server_slot: u16,
     server_token: Option<String>,
+    deletion_mode: Option<String>,
+    deletion_state: Option<String>,
     dedicated: bool,
 }
 
@@ -172,6 +180,7 @@ pub(crate) async fn create(
         version: Set(VERSION.to_owned()),
         observed_at: Set(None),
         inventory: Set(None),
+        deletion_mode: Set(None),
         created_at: Set(DateTimeUtc::from(std::time::SystemTime::now())),
     })
     .exec(transaction)
@@ -220,6 +229,7 @@ pub(crate) async fn add_worker(
     id: Uuid,
     node: Uuid,
 ) -> Result<(), CreateError> {
+    super::deletion::active(transaction, id).await?;
     let node_slot = available_slot(transaction, node).await?;
     let server = transaction
         .query_one_raw(Statement::from_sql_and_values(
@@ -278,7 +288,7 @@ pub(crate) async fn overview(
     {
         let nodes = NodeSummary::find_by_statement(Statement::from_sql_and_values(
             DbBackend::Sqlite,
-            "SELECT nodes.id, nodes.name, cluster_nodes.role, phase, ready AND revoked_at IS NULL AND COALESCE(clusters.observed_at >= unixepoch() - 30, 0) AS ready, error
+            "SELECT nodes.id, nodes.name, cluster_nodes.role, phase, ready AND revoked_at IS NULL AND COALESCE(clusters.observed_at >= unixepoch() - 30, 0) AS ready, error, cluster_nodes.deletion_state
              FROM cluster_nodes JOIN nodes ON nodes.id = cluster_nodes.node_id
              JOIN clusters ON clusters.id = cluster_nodes.cluster_id WHERE cluster_id = ? ORDER BY role",
             [cluster.id.into()],
@@ -292,6 +302,7 @@ pub(crate) async fn overview(
             service_cidr,
             nodes,
             observed_at: cluster.observed_at,
+            deletion_mode: cluster.deletion_mode,
             inventory_fresh: cluster.observed_at.is_some_and(|time| {
                 time >= DateTimeUtc::from(std::time::SystemTime::now()).timestamp() - 30
             }),
@@ -342,6 +353,7 @@ pub(super) async fn poll(
     let row = Assignment::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "SELECT current.node_id, current.cluster_id, clusters.version, clusters.network_slot, current.phase,
+                clusters.deletion_mode, current.deletion_state,
                 server_network.address_slot AS server_slot, server.agent_token AS server_token, current.dedicated
          FROM node_network
          JOIN nodes ON nodes.id = node_network.node_id
@@ -354,6 +366,39 @@ pub(super) async fn poll(
     )).one(&transaction).await?;
     let Some(row) = row else { return Ok(None) };
     let is_server = slot == row.server_slot;
+    if let Some(mode) = row
+        .deletion_mode
+        .as_deref()
+        .and_then(super::deletion::Mode::from_db)
+    {
+        let eligible = super::deletion::reconcile(
+            &transaction,
+            row.cluster_id,
+            row.node_id,
+            is_server,
+            row.deletion_state.as_deref(),
+            report
+                .filter(|item| item.cluster == row.cluster_id)
+                .and_then(|item| item.deleted),
+        )
+        .await?;
+        transaction.commit().await?;
+        return Ok(eligible.then(|| Job {
+            cluster: row.cluster_id,
+            version: row.version,
+            address: address_for_slot(slot),
+            server: (!is_server).then(|| address_for_slot(row.server_slot)),
+            pod_cidr: String::new(),
+            service_cidr: String::new(),
+            dedicated: false,
+            token: None,
+            installed: true,
+            operation: None,
+            export: None,
+            retirement: None,
+            deletion: Some(mode),
+        }));
+    }
     let mut phase = row.phase.as_str();
     let mut operation_report = None;
     let mut retirement_report = None;
@@ -472,6 +517,7 @@ pub(super) async fn poll(
         operation,
         export: None,
         retirement,
+        deletion: None,
     }))
 }
 
@@ -495,7 +541,7 @@ pub(crate) async fn can_export(
     let result = database
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
-            "SELECT EXISTS(SELECT 1 FROM clusters WHERE id = ? AND observed_at >= unixepoch() - 30
+            "SELECT EXISTS(SELECT 1 FROM clusters WHERE id = ? AND deletion_mode IS NULL AND observed_at >= unixepoch() - 30
             AND json_extract(inventory, '$.apiReady') = 1)",
             [id.into()],
         ))
@@ -509,6 +555,7 @@ pub(crate) async fn can_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clusters::deletion;
     use crate::database::entity::{node, site};
 
     #[tokio::test]
@@ -590,6 +637,7 @@ mod tests {
                 operation: None,
                 exported: None,
                 retirement: None,
+                deleted: None,
                 ready_addresses: Some(vec![address_for_slot(1)]),
             }),
         )
@@ -614,6 +662,7 @@ mod tests {
                 operation: None,
                 exported: None,
                 retirement: None,
+                deleted: None,
                 ready_addresses: None,
             }),
         )
@@ -659,6 +708,80 @@ mod tests {
         );
         assert_eq!(inventory.clusters[0].nodes[0].role, "server");
         assert!(inventory.clusters[0].nodes[0].ready);
+
+        let report = |installed, deleted| Report {
+            cluster: primary,
+            installed,
+            token: None,
+            ready_addresses: None,
+            inventory: None,
+            operation: None,
+            exported: None,
+            retirement: None,
+            deleted,
+        };
+        poll(&database, 2, Some(report(true, None))).await?;
+        let transaction = database.begin().await?;
+        assert!(
+            deletion::enqueue(&transaction, primary, "Wrong", deletion::Mode::Destroy)
+                .await
+                .is_err()
+        );
+        deletion::enqueue(&transaction, primary, "Primary", deletion::Mode::Preserve).await?;
+        assert!(
+            deletion::enqueue(&transaction, primary, "Primary", deletion::Mode::Destroy)
+                .await
+                .is_err()
+        );
+        transaction.commit().await?;
+        assert!(poll(&database, 1, None).await?.is_none());
+        assert!(
+            poll(&database, 2, None)
+                .await?
+                .is_some_and(|job| job.deletion == Some(deletion::Mode::Preserve))
+        );
+        poll(&database, 2, Some(report(true, Some(false)))).await?;
+        assert!(poll(&database, 2, None).await?.is_none());
+        assert!(poll(&database, 1, None).await?.is_none());
+        database.close().await?;
+
+        let database = crate::database::open(&path).await?;
+        let transaction = database.begin().await?;
+        deletion::enqueue(&transaction, primary, "Primary", deletion::Mode::Preserve).await?;
+        transaction.commit().await?;
+        assert!(
+            poll(&database, 2, None)
+                .await?
+                .is_some_and(|job| job.deletion.is_some())
+        );
+        poll(&database, 2, Some(report(true, Some(true)))).await?;
+        assert!(
+            poll(&database, 1, None)
+                .await?
+                .is_some_and(|job| job.deletion.is_some())
+        );
+        poll(&database, 1, Some(report(true, Some(true)))).await?;
+        assert!(
+            cluster::Entity::find_by_id(primary)
+                .one(&database)
+                .await?
+                .is_none()
+        );
+        assert!(
+            cluster::Entity::find_by_id(secondary)
+                .one(&database)
+                .await?
+                .is_some()
+        );
+        for id in [server, worker] {
+            assert!(node::Entity::find_by_id(id).one(&database).await?.is_some());
+            assert!(
+                cluster_node::Entity::find_by_id(id)
+                    .one(&database)
+                    .await?
+                    .is_none()
+            );
+        }
         database.close().await?;
         Ok(())
     }

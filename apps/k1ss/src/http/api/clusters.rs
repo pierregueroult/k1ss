@@ -21,9 +21,11 @@ pub(super) fn routes(state: AuthState) -> Router {
     Router::new()
         .route("/", get(list).post(create))
         .route("/{id}/retry", post(retry))
+        .route("/{id}/delete", post(delete_cluster))
         .route("/{id}/namespaces", post(namespace))
         .route("/{id}/workers", post(add_worker))
         .route("/{id}/workers/{node}/remove", post(remove_worker))
+        .route("/{id}/nodes/{node}/maintenance", post(maintain_node))
         .route("/{id}/kubeconfig", post(export))
         .layer(middleware::from_fn_with_state(state.clone(), protect))
         .with_state(state)
@@ -158,8 +160,65 @@ async fn remove_worker(
     body: Result<Json<RemoveWorker>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Success>), CreateError> {
     let transaction = admin(&app, &headers).await?;
-    crate::clusters::retirement::enqueue(&transaction, id, node, input(body)?.allow_empty_dir)
-        .await?;
+    crate::clusters::retirement::enqueue(
+        &transaction,
+        id,
+        node,
+        crate::clusters::retirement::Action::Remove,
+        input(body)?.allow_empty_dir,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok((StatusCode::ACCEPTED, Json(Success { success: true })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MaintainNode {
+    action: crate::clusters::retirement::Action,
+    #[serde(default)]
+    allow_empty_dir: bool,
+}
+
+async fn maintain_node(
+    State(app): State<AuthState>,
+    Path((id, node)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+    body: Result<Json<MaintainNode>, JsonRejection>,
+) -> Result<(StatusCode, Json<Success>), CreateError> {
+    let transaction = admin(&app, &headers).await?;
+    let request = input(body)?;
+    if request.action == crate::clusters::retirement::Action::Remove {
+        return Err(CreateError::Conflict("Use the worker removal endpoint"));
+    }
+    crate::clusters::retirement::enqueue(
+        &transaction,
+        id,
+        node,
+        request.action,
+        request.allow_empty_dir,
+    )
+    .await?;
+    transaction.commit().await?;
+    Ok((StatusCode::ACCEPTED, Json(Success { success: true })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteCluster {
+    name: String,
+    mode: crate::clusters::deletion::Mode,
+}
+
+async fn delete_cluster(
+    State(app): State<AuthState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Result<Json<DeleteCluster>, JsonRejection>,
+) -> Result<(StatusCode, Json<Success>), CreateError> {
+    let transaction = admin(&app, &headers).await?;
+    let request = input(body)?;
+    crate::clusters::deletion::enqueue(&transaction, id, &request.name, request.mode).await?;
     transaction.commit().await?;
     Ok((StatusCode::ACCEPTED, Json(Success { success: true })))
 }

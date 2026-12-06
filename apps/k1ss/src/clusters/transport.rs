@@ -119,7 +119,7 @@ async fn serve(
             })?;
         if let Some(job) = job
             .as_mut()
-            .filter(|job| job.server.is_none() && job.installed)
+            .filter(|job| job.server.is_none() && job.installed && job.deletion.is_none())
         {
             job.export = broker
                 .pending(
@@ -185,6 +185,7 @@ async fn agent(local: bool, wireguard_unit: Option<String>) {
                     operation: None,
                     exported: None,
                     retirement: None,
+                    deleted: None,
                 });
             }
             Err(error) => eprintln!("K3s Agent worker failed: {error}"),
@@ -197,6 +198,23 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
         job.version == distribution::VERSION,
         "This Agent must run the k1ss release required by the cluster"
     );
+    if let Some(mode) = job.deletion {
+        let result = node::retire_cluster(job.cluster, job.server.is_none(), mode);
+        if let Err(error) = &result {
+            eprintln!("K3s Agent could not remove this cluster: {error:#}");
+        }
+        return Ok(Some(Report {
+            cluster: job.cluster,
+            installed: true,
+            token: None,
+            ready_addresses: None,
+            inventory: None,
+            operation: None,
+            exported: None,
+            retirement: None,
+            deleted: Some(result.is_ok()),
+        }));
+    }
     if !job.installed {
         node::provision(node::Provision {
             cluster: job.cluster,
@@ -222,6 +240,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             operation: None,
             exported: None,
             retirement,
+            deleted: None,
         }));
     }
     let token =
@@ -249,6 +268,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
         operation,
         exported,
         retirement,
+        deleted: None,
     }))
 }
 

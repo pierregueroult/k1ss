@@ -111,6 +111,44 @@ export function KubernetesInventory({
             </div>
           </details>
         )}
+        <details className="grid gap-2">
+          <summary className="cursor-pointer text-sm font-medium">Recent Kubernetes events</summary>
+          {snapshot.events?.length ? (
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Last seen</TableHead>
+                    <TableHead>Event</TableHead>
+                    <TableHead>Resource</TableHead>
+                    <TableHead>Message</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {snapshot.events.map((event) => (
+                    <TableRow key={event.id}>
+                      <TableCell>{new Date(event.lastSeen).toLocaleString()}</TableCell>
+                      <TableCell>
+                        {event.reason || event.kind}
+                        {event.count > 1 ? ` (×${event.count})` : ""}
+                        <p className="text-muted-foreground text-xs">{event.kind}</p>
+                      </TableCell>
+                      <TableCell>
+                        {event.object}
+                        <p className="text-muted-foreground text-xs">{event.namespace}</p>
+                      </TableCell>
+                      <TableCell className="whitespace-normal">{event.message}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          ) : (
+            <p className="text-muted-foreground text-sm">
+              {snapshot.events ? "No recent events." : "Events unavailable."}
+            </p>
+          )}
+        </details>
         <Namespaces cluster={cluster} canManage={canManage && available} />
       </div>
     </details>

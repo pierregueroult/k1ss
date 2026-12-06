@@ -53,6 +53,7 @@ pub(crate) async fn enqueue(
     id: Uuid,
     request: Request,
 ) -> Result<(), CreateError> {
+    super::deletion::active(db, id).await?;
     if !valid_name(&request.name) {
         return Err(CreateError::Invalid(
             "Use a non-system namespace name with up to 63 lowercase letters, digits or hyphens",

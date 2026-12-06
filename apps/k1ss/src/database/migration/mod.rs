@@ -14,6 +14,10 @@ mod m20261206_000013_create_namespace_operations;
 mod m20261206_000014_create_worker_removals;
 mod m20261206_000015_allow_ephemeral_worker_eviction;
 
+mod m20261206_000016_worker_maintenance_action;
+
+mod m20261206_000017_record_cluster_deletion;
+
 use sea_orm_migration::prelude::*;
 
 pub(super) struct Migrator;
@@ -37,6 +41,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261206_000013_create_namespace_operations::Migration),
             Box::new(m20261206_000014_create_worker_removals::Migration),
             Box::new(m20261206_000015_allow_ephemeral_worker_eviction::Migration),
+            Box::new(m20261206_000016_worker_maintenance_action::Migration),
+            Box::new(m20261206_000017_record_cluster_deletion::Migration),
         ]
     }
 }

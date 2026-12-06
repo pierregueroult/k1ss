@@ -27,6 +27,9 @@ use crate::{
 #[serde(rename_all = "lowercase")]
 enum Stage {
     Drain,
+    Cordon,
+    MaintenanceDrain,
+    Uncordon,
     Stop,
     Forget,
 }
@@ -34,9 +37,30 @@ enum Stage {
 impl Stage {
     fn name(self) -> &'static str {
         match self {
-            Self::Drain => "drain",
+            Self::Drain | Self::Cordon | Self::MaintenanceDrain | Self::Uncordon => "drain",
             Self::Stop => "stop",
             Self::Forget => "forget",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Action {
+    #[default]
+    Remove,
+    Cordon,
+    Drain,
+    Uncordon,
+}
+
+impl Action {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Remove => "remove",
+            Self::Cordon => "cordon",
+            Self::Drain => "drain",
+            Self::Uncordon => "uncordon",
         }
     }
 }
@@ -62,6 +86,7 @@ pub(super) struct Report {
 pub(super) struct Entry {
     node_id: Uuid,
     stage: String,
+    action: String,
     error: Option<String>,
 }
 
@@ -69,18 +94,20 @@ pub(crate) async fn enqueue(
     db: &impl ConnectionTrait,
     cluster_id: Uuid,
     node_id: Uuid,
+    action: Action,
     allow_empty_dir: bool,
 ) -> Result<(), CreateError> {
+    super::deletion::active(db, cluster_id).await?;
     let membership = cluster_node::Entity::find_by_id(node_id)
         .one(db)
         .await?
         .filter(|member| {
             member.cluster_id == cluster_id
-                && member.role == "worker"
+                && (action != Action::Remove || member.role == "worker")
                 && member.phase == "installed"
         })
         .ok_or(CreateError::Conflict(
-            "Select an installed worker in this cluster",
+            "Select an eligible installed node in this cluster",
         ))?;
     if let Some(active) = worker_removal::Entity::find()
         .filter(worker_removal::Column::NodeId.eq(node_id))
@@ -88,24 +115,30 @@ pub(crate) async fn enqueue(
         .one(db)
         .await?
     {
-        if active.error.is_none() {
-            return Err(CreateError::Conflict(
-                "This worker removal is already in progress",
-            ));
+        if active.action != action.name() && active.error.is_some() && active.action != "remove" {
+            worker_removal::Entity::delete_by_id(active.id)
+                .exec(db)
+                .await?;
+        } else {
+            if active.action != action.name() || active.error.is_none() {
+                return Err(CreateError::Conflict(
+                    "An operation is already pending for this machine",
+                ));
+            }
+            worker_removal::Entity::update_many()
+                .col_expr(
+                    worker_removal::Column::Error,
+                    sea_orm::sea_query::Expr::value(Option::<String>::None),
+                )
+                .col_expr(
+                    worker_removal::Column::AllowEmptyDir,
+                    sea_orm::sea_query::Expr::value(allow_empty_dir),
+                )
+                .filter(worker_removal::Column::Id.eq(active.id))
+                .exec(db)
+                .await?;
+            return Ok(());
         }
-        worker_removal::Entity::update_many()
-            .col_expr(
-                worker_removal::Column::Error,
-                sea_orm::sea_query::Expr::value(Option::<String>::None),
-            )
-            .col_expr(
-                worker_removal::Column::AllowEmptyDir,
-                sea_orm::sea_query::Expr::value(allow_empty_dir),
-            )
-            .filter(worker_removal::Column::Id.eq(active.id))
-            .exec(db)
-            .await?;
-        return Ok(());
     }
 
     let cluster = cluster::Entity::find_by_id(membership.cluster_id)
@@ -128,7 +161,7 @@ pub(crate) async fn enqueue(
         sea_orm::DbBackend::Sqlite,
         "SELECT address_slot FROM node_network JOIN nodes ON nodes.id = node_id WHERE node_id = ? AND revoked_at IS NULL",
         [node_id.into()],
-    )).await?.ok_or(CreateError::Conflict("The worker has no WireGuard access"))?;
+    )).await?.ok_or(CreateError::Conflict("The machine has no WireGuard access"))?;
     let slot: u16 = row.try_get_by_index(0)?;
     let target = snapshot
         .nodes
@@ -136,7 +169,7 @@ pub(crate) async fn enqueue(
         .find(|node| node.address == Some(address_for_slot(slot)))
         .filter(|node| Uuid::parse_str(&node.uid).is_ok())
         .ok_or(CreateError::Conflict(
-            "The worker was not found in the Kubernetes inventory",
+            "The machine was not found in the Kubernetes inventory",
         ))?;
     worker_removal::Entity::insert(worker_removal::ActiveModel {
         id: Set(Uuid::new_v4()),
@@ -145,6 +178,7 @@ pub(crate) async fn enqueue(
         kubernetes_name: Set(target.name),
         kubernetes_uid: Set(target.uid),
         stage: Set("drain".to_owned()),
+        action: Set(action.name().to_owned()),
         error: Set(None),
         allow_empty_dir: Set(allow_empty_dir),
     })
@@ -167,6 +201,7 @@ pub(super) async fn list(
         .map(|item| Entry {
             node_id: item.node_id,
             stage: item.stage,
+            action: item.action,
             error: item.error,
         })
         .collect())
@@ -189,18 +224,36 @@ pub(super) async fn reconcile(
             .filter(worker_removal::Column::NodeId.eq(node_id))
             .filter(worker_removal::Column::Stage.eq("stop"))
     };
+    if let Some(report) = &report {
+        query = query.filter(worker_removal::Column::Id.eq(report.id));
+    }
     let Some(removal) = query.one(db).await? else {
         return Ok(None);
     };
-    let stage = match removal.stage.as_str() {
-        "drain" => Stage::Drain,
-        "stop" => Stage::Stop,
-        "forget" => Stage::Forget,
+    let stage = match (removal.stage.as_str(), removal.action.as_str()) {
+        ("drain", "remove") => Stage::Drain,
+        ("drain", "cordon") => Stage::Cordon,
+        ("drain", "drain") => Stage::MaintenanceDrain,
+        ("drain", "uncordon") => Stage::Uncordon,
+        ("stop", "remove") => Stage::Stop,
+        ("forget", "remove") => Stage::Forget,
         _ => return Ok(None),
     };
     if let Some(report) = report.filter(|report| report.id == removal.id && report.stage == stage) {
+        if report.success
+            && matches!(
+                stage,
+                Stage::Cordon | Stage::MaintenanceDrain | Stage::Uncordon
+            )
+        {
+            worker_removal::Entity::delete_by_id(removal.id)
+                .exec(db)
+                .await?;
+            return Ok(None);
+        }
         let next = match stage {
             Stage::Drain => "stop",
+            Stage::Cordon | Stage::MaintenanceDrain | Stage::Uncordon => "drain",
             Stage::Stop => "forget",
             Stage::Forget => "succeeded",
         };
@@ -237,7 +290,9 @@ pub(super) async fn reconcile(
 
 pub(super) fn execute(address: Ipv4Addr, cluster: Uuid, server: bool, job: Job) -> Report {
     let result = match (server, job.stage) {
-        (true, Stage::Drain) => drain(address, &job),
+        (true, Stage::Drain | Stage::MaintenanceDrain) => drain(address, &job),
+        (true, Stage::Cordon) => scheduling(address, &job, true),
+        (true, Stage::Uncordon) => scheduling(address, &job, false),
         (true, Stage::Forget) => forget(address, &job),
         (false, Stage::Stop) => node::archive_worker(cluster, job.id),
         _ => Err(anyhow::anyhow!(
@@ -277,6 +332,26 @@ fn kubernetes_node(address: Ipv4Addr, job: &Job) -> Result<Option<Value>> {
         "The Kubernetes node has been replaced"
     );
     Ok(Some(value))
+}
+
+fn scheduling(address: Ipv4Addr, job: &Job, unschedulable: bool) -> Result<()> {
+    kubernetes_node(address, job)?.context("The Kubernetes node disappeared")?;
+    let patch = json!([
+        {"op": "test", "path": "/metadata/uid", "value": job.uid},
+        {"op": "add", "path": "/spec/unschedulable", "value": unschedulable}
+    ])
+    .to_string();
+    let output = kubernetes::kubectl(
+        address,
+        &["patch", "node", &job.name, "--type=json", "--patch", &patch],
+    )
+    .output()?;
+    ensure!(
+        output.status.success(),
+        "Could not change Kubernetes node scheduling: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
 }
 
 fn drain(address: Ipv4Addr, job: &Job) -> Result<()> {

@@ -9,6 +9,7 @@ pub struct Model {
     pub node_id: Uuid,
     pub kubernetes_name: String,
     pub kubernetes_uid: String,
+    pub action: String,
     pub stage: String,
     pub allow_empty_dir: bool,
     pub error: Option<String>,

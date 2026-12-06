@@ -262,6 +262,23 @@ fn node_lock() -> io::Result<File> {
 }
 
 pub(super) fn archive_worker(cluster: uuid::Uuid, operation: uuid::Uuid) -> Result<()> {
+    archive(cluster, operation, "agent", false)
+}
+
+pub(super) fn retire_cluster(
+    cluster: uuid::Uuid,
+    server: bool,
+    mode: super::deletion::Mode,
+) -> Result<()> {
+    archive(
+        cluster,
+        cluster,
+        if server { "server" } else { "agent" },
+        mode == super::deletion::Mode::Destroy,
+    )
+}
+
+fn archive(cluster: uuid::Uuid, operation: uuid::Uuid, role: &str, destroy: bool) -> Result<()> {
     let lock = node_lock()?;
     lock.lock()?;
     let config = Path::new(CONFIG_DIR);
@@ -269,6 +286,15 @@ pub(super) fn archive_worker(cluster: uuid::Uuid, operation: uuid::Uuid) -> Resu
     let root = Path::new("/var/lib/k1ss-k3s-retired").join(operation.to_string());
     let saved_config = Path::new("/etc/k1ss/k3s-retired").join(operation.to_string());
     let saved_data = root.join("data");
+    let destroy_marker = root.join("destroy");
+    let identity = format!("{cluster}\n{role}\n");
+    if destroy && destroy_marker.try_exists()? {
+        ensure!(
+            fs::read_to_string(&destroy_marker)? == identity,
+            "Invalid K3s deletion marker"
+        );
+        return destroy_archive(&root, &saved_config);
+    }
     let membership = if config.try_exists()? {
         fs::read_to_string(config.join("membership"))?
     } else {
@@ -277,8 +303,8 @@ pub(super) fn archive_worker(cluster: uuid::Uuid, operation: uuid::Uuid) -> Resu
     let expected = cluster.to_string();
     let mut fields = membership.lines();
     ensure!(
-        fields.next() == Some(expected.as_str()) && fields.next() == Some("agent"),
-        "This machine does not belong to the requested worker assignment"
+        fields.next() == Some(expected.as_str()) && fields.next() == Some(role),
+        "This machine does not belong to the requested cluster assignment"
     );
 
     fs::DirBuilder::new()
@@ -298,7 +324,7 @@ pub(super) fn archive_worker(cluster: uuid::Uuid, operation: uuid::Uuid) -> Resu
         let unit = fs::read_to_string(unit_path)?;
         ensure!(
             unit.starts_with("[Unit]\nDescription=k1ss managed K3s node\n")
-                && unit.contains(" agent --config "),
+                && unit.contains(&format!(" {role} --config ")),
             "Refusing to stop an unmanaged K3s service"
         );
         fs::create_dir_all(overrides)?;
@@ -326,6 +352,7 @@ pub(super) fn archive_worker(cluster: uuid::Uuid, operation: uuid::Uuid) -> Resu
         systemctl(&["daemon-reload"])?;
     }
     if data.try_exists()? {
+        ensure_unmounted(data)?;
         ensure!(
             !saved_data.try_exists()?,
             "A K3s data archive already exists"
@@ -333,13 +360,50 @@ pub(super) fn archive_worker(cluster: uuid::Uuid, operation: uuid::Uuid) -> Resu
         fs::rename(data, &saved_data)?;
     }
     if config.try_exists()? {
+        ensure_unmounted(config)?;
         ensure!(
             !saved_config.try_exists()?,
             "A K3s configuration archive already exists"
         );
         fs::rename(config, &saved_config)?;
     }
-    println!("Preserved worker K3s data under {}", root.display());
+    if destroy {
+        write_file(&destroy_marker, identity.as_bytes(), 0o600)?;
+        return destroy_archive(&root, &saved_config);
+    }
+    println!("Preserved K3s data under {}", root.display());
+    Ok(())
+}
+
+fn ensure_unmounted(path: &Path) -> Result<()> {
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+    for entry in mountinfo.lines() {
+        let mount = entry
+            .split_whitespace()
+            .nth(4)
+            .context("Invalid Linux mount record")?;
+        ensure!(
+            !Path::new(mount).starts_with(path),
+            "A mount is still present within {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn destroy_archive(root: &Path, config: &Path) -> Result<()> {
+    let data = root.join("data");
+    for directory in [data.as_path(), config] {
+        if directory.try_exists()? {
+            ensure_unmounted(directory)?;
+            fs::remove_dir_all(directory)?;
+        }
+    }
+    for file in [root.join("unit"), root.join("stop-override.conf")] {
+        if file.try_exists()? {
+            fs::remove_file(file)?;
+        }
+    }
     Ok(())
 }
 
@@ -399,6 +463,32 @@ fn systemctl(args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destroys_only_managed_archive_data_and_can_retry() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("archive");
+        let config = directory.path().join("config");
+        let external = directory.path().join("external");
+        fs::create_dir_all(root.join("data"))?;
+        fs::create_dir(&config)?;
+        fs::create_dir(&external)?;
+        fs::write(external.join("volume"), b"keep")?;
+        fs::write(root.join("data/local-volume"), b"destroy")?;
+        fs::write(root.join("unit"), b"destroy")?;
+        fs::write(root.join("destroy"), b"receipt")?;
+        fs::write(config.join("membership"), b"destroy")?;
+        std::os::unix::fs::symlink(&external, root.join("data/external-volume"))?;
+
+        destroy_archive(&root, &config)?;
+        destroy_archive(&root, &config)?;
+        assert!(!root.join("data").exists());
+        assert!(!root.join("unit").exists());
+        assert!(!config.exists());
+        assert_eq!(fs::read(root.join("destroy"))?, b"receipt");
+        assert_eq!(fs::read(external.join("volume"))?, b"keep");
+        Ok(())
+    }
 
     #[test]
     fn rejects_noncanonical_ranges_and_detects_overlap() -> Result<()> {

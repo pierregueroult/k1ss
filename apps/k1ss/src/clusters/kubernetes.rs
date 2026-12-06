@@ -14,6 +14,8 @@ pub(crate) struct Snapshot {
     pub(super) metrics_available: bool,
     #[serde(default)]
     pub(super) pod_metrics: Option<Vec<PodMetric>>,
+    #[serde(default)]
+    events: Option<Vec<Event>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,6 +61,102 @@ pub(super) struct Namespace {
     pub(super) name: String,
     pub(super) uid: String,
     phase: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Event {
+    id: String,
+    namespace: String,
+    kind: String,
+    object: String,
+    reason: String,
+    message: String,
+    last_seen: String,
+    count: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiEvent {
+    metadata: EventMetadata,
+    #[serde(rename = "type", default)]
+    kind: String,
+    regarding: EventObject,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    note: String,
+    event_time: Option<String>,
+    deprecated_last_timestamp: Option<String>,
+    deprecated_count: Option<u32>,
+    series: Option<EventSeries>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EventMetadata {
+    uid: String,
+    namespace: String,
+    creation_timestamp: String,
+}
+
+#[derive(Deserialize)]
+struct EventObject {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EventSeries {
+    last_observed_time: String,
+    count: u32,
+}
+
+impl From<ApiEvent> for Event {
+    fn from(event: ApiEvent) -> Self {
+        let (last_seen, count) = event.series.map_or_else(
+            || {
+                (
+                    event
+                        .deprecated_last_timestamp
+                        .or(event.event_time)
+                        .unwrap_or(event.metadata.creation_timestamp),
+                    event.deprecated_count.unwrap_or(1).max(1),
+                )
+            },
+            |series| (series.last_observed_time, series.count),
+        );
+        Self {
+            id: event.metadata.uid,
+            namespace: event.metadata.namespace,
+            kind: event.kind.chars().take(24).collect(),
+            object: format!("{}/{}", event.regarding.kind, event.regarding.name)
+                .chars()
+                .take(128)
+                .collect(),
+            reason: event.reason.chars().take(128).collect(),
+            message: event.note.chars().take(256).collect(),
+            last_seen,
+            count,
+        }
+    }
+}
+
+fn events(address: Ipv4Addr) -> Option<Vec<Event>> {
+    let list =
+        get::<List<ApiEvent>>(address, &["get", "--raw=/apis/events.k8s.io/v1/events"]).ok()?;
+    let mut events = list.items.into_iter().map(Event::from).collect::<Vec<_>>();
+    events.sort_unstable_by_key(|event| {
+        std::cmp::Reverse(
+            sea_orm::prelude::DateTimeWithTimeZone::parse_from_rfc3339(&event.last_seen).ok(),
+        )
+    });
+    events.truncate(20);
+    Some(events)
 }
 
 pub(super) fn observe(address: Ipv4Addr) -> Snapshot {
@@ -150,6 +248,7 @@ pub(super) fn observe(address: Ipv4Addr) -> Snapshot {
         namespaces,
         metrics_available,
         pod_metrics,
+        events: if api_ready { events(address) } else { None },
     }
 }
 

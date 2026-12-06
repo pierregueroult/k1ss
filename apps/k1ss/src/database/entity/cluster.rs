@@ -8,6 +8,7 @@ pub struct Model {
     pub name: String,
     pub network_slot: i32,
     pub version: String,
+    pub deletion_mode: Option<String>,
     pub inventory: Option<String>,
     pub observed_at: Option<i64>,
     pub created_at: DateTimeUtc,
