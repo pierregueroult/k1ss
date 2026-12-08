@@ -62,6 +62,7 @@ pub(crate) struct Summary {
     namespace_operations: Vec<super::namespaces::Entry>,
     deletion_mode: Option<String>,
     worker_removals: Vec<super::retirement::Entry>,
+    reservation: super::reservation::Status,
 }
 
 #[derive(Serialize, FromQueryResult)]
@@ -100,6 +101,8 @@ pub(super) struct Job {
     pub(super) deletion: Option<super::deletion::Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) deployment: Option<crate::applications::deployment::Job>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) reservations: Vec<(Ipv4Addr, bool)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -317,6 +320,9 @@ pub(crate) async fn overview(
 
             namespace_operations: super::namespaces::list(&transaction, cluster.id).await?,
             worker_removals: super::retirement::list(&transaction, cluster.id).await?,
+            reservation: super::reservation::status(
+                &super::reservation::load(&transaction, cluster.id).await?,
+            ),
             inventory: cluster
                 .inventory
                 .as_deref()
@@ -407,6 +413,7 @@ pub(super) async fn poll(
             retirement: None,
             deletion: Some(mode),
             deployment: None,
+            reservations: Vec::new(),
         }));
     }
     let mut phase = row.phase.as_str();
@@ -512,6 +519,11 @@ pub(super) async fn poll(
     } else {
         None
     };
+    let reservations = if is_server && phase == "installed" {
+        super::reservation::plan(&super::reservation::load(&transaction, row.cluster_id).await?)
+    } else {
+        Vec::new()
+    };
     let retirement = super::retirement::reconcile(
         &transaction,
         row.cluster_id,
@@ -538,6 +550,7 @@ pub(super) async fn poll(
         retirement,
         deletion: None,
         deployment,
+        reservations,
     }))
 }
 
@@ -809,6 +822,92 @@ mod tests {
                     .is_none()
             );
         }
+        database.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_job_carries_reservations_and_workers_do_not() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = crate::database::open(&directory.path().join("k1ss.db")).await?;
+        let controller =
+            crate::clusters::reservation::tests::machine(&database, 1, &["controller"]).await?;
+        let worker = crate::clusters::reservation::tests::machine(&database, 2, &[]).await?;
+        let transaction = database.begin().await?;
+        let cluster = create(
+            &transaction,
+            Create {
+                name: "Primary".to_owned(),
+                server_id: controller,
+                worker_id: Some(worker),
+                dedicated: false,
+            },
+        )
+        .await?;
+        transaction.commit().await?;
+        let report = || Report {
+            cluster,
+            installed: true,
+            token: Some("K10ca::agent:test".to_owned()),
+            inventory: None,
+            operation: None,
+            exported: None,
+            observed: None,
+            retirement: None,
+            deleted: None,
+            deployment: None,
+            ready_addresses: None,
+        };
+
+        let job = poll(&database, 1, None).await?.expect("server job");
+        assert!(job.reservations.is_empty());
+        let job = poll(&database, 1, Some(report()))
+            .await?
+            .expect("server job");
+        assert_eq!(job.reservations, vec![(address_for_slot(1), false)]);
+        let job = poll(&database, 2, None).await?.expect("worker job");
+        assert!(job.reservations.is_empty());
+        let job = poll(&database, 2, Some(report()))
+            .await?
+            .expect("worker job");
+        assert!(job.reservations.is_empty());
+        let job = poll(&database, 1, Some(report()))
+            .await?
+            .expect("server job");
+        assert_eq!(
+            job.reservations,
+            vec![(address_for_slot(1), true), (address_for_slot(2), false)]
+        );
+        let json = serde_json::to_value(&overview(&database, true).await?)?;
+        assert_eq!(
+            json["clusters"][0]["reservation"],
+            serde_json::json!({ "active": true, "reason": null })
+        );
+
+        database
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO node_roles (node_id, role) VALUES (?, 'gateway')",
+                [worker.into()],
+            ))
+            .await?;
+        let job = poll(&database, 1, Some(report()))
+            .await?
+            .expect("server job");
+        assert_eq!(
+            job.reservations,
+            vec![(address_for_slot(1), false), (address_for_slot(2), false)]
+        );
+        let json = serde_json::to_value(&overview(&database, true).await?)?;
+        assert_eq!(
+            json["clusters"][0]["reservation"],
+            serde_json::json!({ "active": false, "reason": "noWorker" })
+        );
+        let job = poll(&database, 2, Some(report()))
+            .await?
+            .expect("worker job");
+        assert!(job.reservations.is_empty());
+        assert!(!serde_json::to_string(&job)?.contains("reservations"));
         database.close().await?;
         Ok(())
     }

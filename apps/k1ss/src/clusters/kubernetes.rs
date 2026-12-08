@@ -28,6 +28,8 @@ pub(super) struct Node {
     pub(super) address: Option<Ipv4Addr>,
     pub(super) ready: bool,
     unschedulable: bool,
+    #[serde(default)]
+    pub(super) reserved: bool,
     capacity: Resources,
     allocatable: Resources,
     usage: Option<Usage>,
@@ -198,6 +200,10 @@ pub(super) fn observe(address: Ipv4Addr) -> Snapshot {
                 .iter()
                 .any(|item| item.kind == "Ready" && item.status == "True"),
             unschedulable: node.spec.unschedulable,
+            reserved: node.spec.taints.iter().any(|taint| {
+                taint.key == super::reservation::TAINT_KEY
+                    && taint.effect == super::reservation::TAINT_EFFECT
+            }),
             capacity: node.status.capacity,
             allocatable: node.status.allocatable,
         })
@@ -297,6 +303,14 @@ struct ApiNode {
 struct NodeSpec {
     #[serde(default)]
     unschedulable: bool,
+    #[serde(default)]
+    taints: Vec<Taint>,
+}
+
+#[derive(Deserialize)]
+struct Taint {
+    key: String,
+    effect: String,
 }
 
 #[derive(Deserialize)]

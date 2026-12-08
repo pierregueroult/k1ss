@@ -18,7 +18,7 @@ use tokio::{
 
 use super::{
     access::Broker,
-    distribution, node,
+    distribution, node, reservation,
     state::{self, Job, Report},
 };
 use crate::{applications::observability, network::CONTROLLER_ADDRESS, path::RUNTIME_DIR};
@@ -285,7 +285,8 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
     let observed = job
         .observation
         .map(|observation| observability::execute(job.address, observation));
-    let inventory = super::kubernetes::observe(job.address);
+    let mut inventory = super::kubernetes::observe(job.address);
+    reserve(job.address, &job.reservations, &mut inventory.nodes);
     let ready_addresses = inventory
         .nodes
         .iter()
@@ -305,6 +306,37 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
         deleted: None,
         deployment,
     }))
+}
+
+fn reserve(
+    address: std::net::Ipv4Addr,
+    wanted: &[(std::net::Ipv4Addr, bool)],
+    nodes: &mut [super::kubernetes::Node],
+) {
+    let observed = nodes
+        .iter()
+        .map(|node| (node.name.clone(), node.address, node.reserved))
+        .collect::<Vec<_>>();
+    for change in reservation::changes(wanted, &observed) {
+        let args = reservation::command_args(&change);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        match super::kubernetes::kubectl(address, &args).output() {
+            Ok(output) if output.status.success() => {
+                if let Some(node) = nodes.iter_mut().find(|node| node.name == change.node) {
+                    node.reserved = change.reserve;
+                }
+            }
+            Ok(output) => eprintln!(
+                "K3s Agent could not update the reservation of node {}: {}",
+                change.node,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(error) => eprintln!(
+                "K3s Agent could not update the reservation of node {}: {error}",
+                change.node
+            ),
+        }
+    }
 }
 
 async fn exchange(
