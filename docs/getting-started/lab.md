@@ -1,0 +1,32 @@
+# Development and Lima lab
+
+Install Rust with Cargo, Bun, and Lima. From the repository root, install the JavaScript workspace dependencies and launch the lab.
+
+```sh
+bun install --frozen-lockfile
+cargo run -p k1ss-lab -- up --demo
+```
+
+Open <http://127.0.0.1:5477/login>. The local test owner is `owner@k1ss.test` with password `k1ss-lab-owner`. These credentials are for the isolated lab. The controller template forwards guest TCP port 5477 to host loopback. Lima stores local VM state under `.state/lima`.
+
+The lab builds the dashboard, compiles k1ss in Linux, and starts the controller and agent VMs. Use plain `up` for the fleet alone. With `--demo`, the lab reuses a suitable K3s cluster or creates **Lab Standard** with a server and worker, then waits for the application deployment.
+
+Open **Delivery → Applications → Lab demo** and choose **Development**. The demo has two Nginx components, **Web** and **Stateful web**. It includes an internal endpoint named **Stateful HTTP**, an explicit connection from Web, a 1 GiB volume mounted at `/data`, and an environment-scoped test secret named **Demo message**. Subsequent runs preserve the existing application and its data, including renames. Deleting the seeded application leaves it deleted on later starts.
+
+| Command after `cargo run -p k1ss-lab --` | Purpose |
+| --- | --- |
+| `status` | Inspect both Lima instances |
+| `reload` | Rebuild and restart k1ss in the lab |
+| `shell` or `shell --agent` | Open the controller or agent VM |
+| `test` or `test --lifecycle` | Test forwarding and tunnel traffic, optionally restart and interface cleanup |
+| `k3s-up` and `k3s-test` | Provision Standard K3s and validate cross-node pod connectivity |
+| `down` | Stop the VM pair while retaining VM disks |
+| `destroy` | Delete the VM pair and its data |
+
+Run `bun run typecheck`, `bun run test`, and `bun run --filter k1ss-dashboard build` for dashboard changes. Run the full Rust checks on Linux, where the controller runtime is enabled.
+
+```sh
+cargo fmt --all -- --check
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
