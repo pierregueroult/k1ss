@@ -6,7 +6,8 @@ use crate::{bootstrap, config::Config, path, server, service};
 pub(super) fn run(action: &str) -> Result<()> {
     let config = bootstrap::run()?;
     crate::auth::owner::prepare_credential()?;
-    let upgraded = service::install(config.wireguard.is_some())?;
+    let privileged_tls = config.server.tls().is_some_and(|tls| tls.port.get() < 1024);
+    let upgraded = service::install(config.wireguard.is_some(), privileged_tls)?;
     service::systemctl(if upgraded { "restart" } else { action })?;
     service::systemctl("enable")?;
     if config.wireguard.is_some() {
@@ -28,6 +29,7 @@ pub(super) fn serve() -> Result<()> {
     server::run(
         config.server.address(),
         config.server.secure_cookies(),
+        config.server.tls(),
         config.wireguard,
     )?;
     Ok(())

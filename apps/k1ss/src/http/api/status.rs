@@ -1,12 +1,15 @@
-use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use axum::{Extension, Json, Router, extract::State, http::StatusCode, routing::get};
 use sea_orm::DatabaseConnection;
 use serde::Serialize;
+
+use crate::tls::{CertificateState, CertificateStatus};
 
 pub(super) fn routes(database: DatabaseConnection) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/version", get(version))
+        .route("/status", get(status))
         .with_state(database)
 }
 
@@ -45,9 +48,36 @@ async fn version() -> Json<Version> {
     })
 }
 
+#[derive(Serialize)]
+struct Status {
+    tls: CertificateState,
+}
+
+async fn status(certificate: Option<Extension<CertificateStatus>>) -> Json<Status> {
+    Json(Status {
+        tls: certificate.map_or(CertificateState::Disabled, |Extension(status)| status.get()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn status_reports_the_certificate_state() {
+        let Json(body) = status(None).await;
+        assert!(matches!(body.tls, CertificateState::Disabled));
+
+        let certificate = CertificateStatus::default();
+        certificate.set(CertificateState::Ready {
+            expires_at: 4_102_444_800,
+        });
+        let Json(body) = status(Some(Extension(certificate))).await;
+        assert_eq!(
+            serde_json::to_value(body).unwrap(),
+            serde_json::json!({"tls": {"state": "ready", "expiresAt": 4_102_444_800_i64}})
+        );
+    }
 
     #[tokio::test]
     async fn readiness_reports_a_closed_database() -> anyhow::Result<()> {

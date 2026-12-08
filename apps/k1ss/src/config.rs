@@ -76,11 +76,16 @@ impl TlsConfig {
         if !hostname::is_valid(&self.domain)
             || !self.domain.contains('.')
             || self.domain != self.domain.to_ascii_lowercase()
+            || self
+                .domain
+                .rsplit('.')
+                .next()
+                .is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
         {
             bail!("domain must be a lowercase fully qualified hostname");
         }
-        if !self.acme_directory.starts_with("https://") {
-            bail!("acme_directory must start with https://");
+        if !has_https_host(&self.acme_directory) {
+            bail!("acme_directory must be an https:// URL with a host");
         }
         if let Some(contact) = &self.acme_contact
             && !contact.starts_with("mailto:")
@@ -90,6 +95,17 @@ impl TlsConfig {
 
         Ok(())
     }
+}
+
+fn has_https_host(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    !host.is_empty() && !host.starts_with(':')
 }
 
 impl Default for ServerConfig {
@@ -179,6 +195,37 @@ mod tests {
             tls("k1ss.example.com", "http://acme.example/directory", None)
                 .validate()
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn tls_validate_rejects_an_ip_literal_domain() {
+        assert!(tls("1.2.3.4", LE, None).validate().is_err());
+        assert!(tls("k1ss.example.123", LE, None).validate().is_err());
+        assert!(tls("1.example.com", LE, None).validate().is_ok());
+    }
+
+    #[test]
+    fn tls_validate_rejects_a_directory_without_host() {
+        assert!(
+            tls("k1ss.example.com", "https://", None)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            tls("k1ss.example.com", "https:///directory", None)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            tls("k1ss.example.com", "https://:14000/dir", None)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            tls("k1ss.example.com", "https://10.0.0.2:14000/dir", None)
+                .validate()
+                .is_ok()
         );
     }
 

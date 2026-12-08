@@ -3,16 +3,60 @@ mod dashboard;
 
 use axum::Router;
 use sea_orm::DatabaseConnection;
+use std::time::Duration;
+use tower_http::timeout::RequestBodyTimeoutLayer;
 
 use crate::repositories::{Store, protocol};
 
+const REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) fn router(database: DatabaseConnection, secure_cookies: bool) -> Router {
     let store = Store::new(std::path::Path::new(crate::path::DATA_DIR).join("repositories"));
-    Router::new()
+    let router = Router::new()
         .nest(
             "/api",
             api::routes(database.clone(), secure_cookies, store.clone()),
         )
         .nest("/git", protocol::routes(database, store))
-        .merge(dashboard::routes())
+        .merge(dashboard::routes());
+    with_body_timeout(router, REQUEST_BODY_IDLE_TIMEOUT)
+}
+
+fn with_body_timeout(router: Router, idle: Duration) -> Router {
+    router.layer(RequestBodyTimeoutLayer::new(idle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, Bytes},
+        http::{Request, StatusCode, header},
+        routing::post,
+    };
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn a_stalled_request_body_is_aborted() {
+        let router = with_body_timeout(
+            Router::new().route(
+                "/upload",
+                post(|body: Bytes| async move { body.len().to_string() }),
+            ),
+            Duration::from_millis(100),
+        );
+        let stalled = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let request = Request::post("/upload")
+            .header(header::CONTENT_LENGTH, "10")
+            .body(Body::from_stream(stalled))
+            .unwrap();
+
+        let response = tokio::time::timeout(Duration::from_secs(5), router.oneshot(request))
+            .await
+            .expect("the stalled body was never aborted")
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
 }

@@ -14,6 +14,7 @@ use tokio::{
 };
 
 const MAX_CONNECTIONS: usize = 128;
+const MAX_SECURE_CONNECTIONS: usize = 64;
 
 #[derive(Debug, Error)]
 pub(crate) enum ServerError {
@@ -49,6 +50,7 @@ pub(crate) enum ServerError {
 pub(crate) async fn run(
     address: SocketAddr,
     secure_cookies: bool,
+    tls: Option<&crate::config::TlsConfig>,
     wireguard: Option<crate::config::WireguardConfig>,
 ) -> Result<(), ServerError> {
     let mut terminate = signal(SignalKind::terminate()).map_err(|source| ServerError::Signal {
@@ -126,47 +128,32 @@ pub(crate) async fn run(
     } else {
         None
     };
+    let certificate = crate::tls::CertificateStatus::default();
+    router = router.layer(axum::Extension(certificate.clone()));
+    let secure = match tls {
+        Some(config) => {
+            let directory = std::path::Path::new(crate::path::ACME_DIR);
+            crate::tls::start(config, directory, certificate)
+                .await
+                .inspect(|_| {
+                    println!(
+                        "k1ss listening on https://{}:{}",
+                        config.domain, config.port
+                    );
+                })
+        }
+        None => None,
+    };
     crate::service::notify_ready().map_err(ServerError::NotifyReady)?;
     println!("k1ss listening on {address}");
 
-    let mut http = http1::Builder::new();
-    http.timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(5))
-        .keep_alive(false);
-    let graceful = GracefulShutdown::new();
-    let mut connections = JoinSet::new();
-    loop {
+    let shutdown = async move {
         tokio::select! {
-            biased;
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
-            Some(result) = connections.join_next(), if !connections.is_empty() => {
-                if let Err(error) = result {
-                    eprintln!("Connection task failed: {error}");
-                }
-            }
-            connection = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let (stream, _) = connection.map_err(ServerError::Accept)?;
-                let service = TowerToHyperService::new(router.clone());
-                let connection = http.serve_connection(TokioIo::new(stream), service);
-                let connection = graceful.watch(connection);
-                connections.spawn(async move {
-                    let _ = connection.await;
-                });
-            }
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
         }
-    }
-
-    drop(listener);
-    if timeout(Duration::from_secs(10), graceful.shutdown())
-        .await
-        .is_err()
-    {
-        eprintln!("Connection shutdown timed out");
-        connections.abort_all();
-    }
-    while connections.join_next().await.is_some() {}
-    drop(router);
+    };
+    serve(listener, secure, router, shutdown).await?;
     if let Some(clusters) = clusters {
         clusters.abort();
         let _ = clusters.await;
@@ -186,4 +173,143 @@ pub(crate) async fn run(
         .map_err(ServerError::DatabaseShutdownTimeout)?
         .map_err(ServerError::CloseDatabase)?;
     Ok(())
+}
+
+async fn serve(
+    listener: TcpListener,
+    secure: Option<crate::tls::TlsListener>,
+    router: axum::Router,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ServerError> {
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5))
+        .keep_alive(false);
+    let graceful = GracefulShutdown::new();
+    let mut connections = JoinSet::new();
+    let mut secure_connections = JoinSet::new();
+    let mut shutdown = std::pin::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => break,
+            Some(result) = connections.join_next(), if !connections.is_empty() => {
+                if let Err(error) = result {
+                    eprintln!("Connection task failed: {error}");
+                }
+            }
+            Some(result) = secure_connections.join_next(), if !secure_connections.is_empty() => {
+                if let Err(error) = result {
+                    eprintln!("HTTPS connection task failed: {error}");
+                }
+            }
+            connection = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+                let (stream, _) = connection.map_err(ServerError::Accept)?;
+                let service = TowerToHyperService::new(router.clone());
+                let connection = http.serve_connection(TokioIo::new(stream), service);
+                let connection = graceful.watch(connection);
+                connections.spawn(async move {
+                    let _ = connection.await;
+                });
+            }
+            (handshake, _) = async {
+                match &secure {
+                    Some(secure) => secure.accept().await,
+                    None => std::future::pending().await,
+                }
+            }, if secure_connections.len() < MAX_SECURE_CONNECTIONS => {
+                let service = TowerToHyperService::new(router.clone());
+                let http = http.clone();
+                let watcher = graceful.watcher();
+                secure_connections.spawn(async move {
+                    if let Some(stream) = handshake.complete().await {
+                        let connection = http.serve_connection(TokioIo::new(stream), service);
+                        let _ = watcher.watch(connection).await;
+                    }
+                });
+            }
+        }
+    }
+
+    drop(listener);
+    drop(secure);
+    if timeout(Duration::from_secs(10), graceful.shutdown())
+        .await
+        .is_err()
+    {
+        eprintln!("Connection shutdown timed out");
+        connections.abort_all();
+        secure_connections.abort_all();
+    }
+    while connections.join_next().await.is_some() {}
+    while secure_connections.join_next().await.is_some() {}
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::{CertificateStatus, start};
+    use std::num::NonZeroU16;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn idle_https_sockets_never_starve_the_plain_listener() {
+        let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_address = plain.local_addr().unwrap();
+        let secure_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let cache = tempfile::tempdir().unwrap();
+        let config = crate::config::TlsConfig {
+            domain: "k1ss.example.com".to_owned(),
+            port: NonZeroU16::new(secure_port).unwrap(),
+            acme_directory: "https://127.0.0.1:9/directory".to_owned(),
+            acme_contact: None,
+            acme_root_certificate: None,
+        };
+        let secure = start(
+            &config,
+            &cache.path().join("acme"),
+            CertificateStatus::default(),
+        )
+        .await
+        .unwrap();
+        let router = axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(plain, Some(secure), router, async {
+            let _ = stopped.await;
+        }));
+
+        let mut idle = Vec::new();
+        for _ in 0..200 {
+            idle.push(
+                tokio::net::TcpStream::connect(("127.0.0.1", secure_port))
+                    .await
+                    .unwrap(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let response = timeout(Duration::from_secs(2), async {
+            let mut client = tokio::net::TcpStream::connect(plain_address).await.unwrap();
+            client
+                .write_all(b"GET /ping HTTP/1.1\r\nHost: k1ss\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            String::from_utf8(response).unwrap()
+        })
+        .await;
+
+        drop(idle);
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+        let response = response.expect("the plain listener was starved by idle HTTPS sockets");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("pong"), "{response}");
+    }
 }

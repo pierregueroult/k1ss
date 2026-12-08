@@ -12,6 +12,7 @@ DynamicUser=yes
 StateDirectory=k1ss
 StateDirectoryMode=0700
 RuntimeDirectory=k1ss
+UMask=0077
 LoadCredential=config.toml:/etc/k1ss/config.toml
 LoadCredential=owner.toml:/etc/k1ss/owner.toml
 Restart=on-failure
