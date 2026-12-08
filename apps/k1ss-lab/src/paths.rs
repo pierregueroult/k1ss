@@ -27,7 +27,8 @@ impl Paths {
 
         let controller_template = root.join("apps/k1ss-lab/templates/controller.yaml");
         let agent_template = root.join("apps/k1ss-lab/templates/agent.yaml");
-        let lima_home = root.join(".state/lima");
+        let lima_home = env::var_os("K1SS_LAB_LIMA_HOME")
+            .map_or_else(|| root.join(".state/lima"), PathBuf::from);
 
         Ok(Self {
             root,
