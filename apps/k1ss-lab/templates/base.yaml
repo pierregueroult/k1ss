@@ -26,8 +26,7 @@ provision:
         pkg-config \
         ca-certificates \
         curl \
-        git \
-        python3
+        git
 
   - mode: user
     script: |

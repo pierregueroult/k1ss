@@ -1,6 +1,6 @@
 # k1ss build runner
 
-Run this Python 3.12 service as an unprivileged user on a dedicated build machine with a rootless BuildKit daemon and `buildctl`. Give the machine CPU, memory and disk limits. The runner needs registry access and an isolated Docker configuration with a token scoped to one published repository. Keep Kubernetes credentials and k1ss state off the build machine.
+Run the `k1ss-build-runner` binary as an unprivileged user on a dedicated build machine with a rootless BuildKit daemon and `buildctl`. Give the machine CPU, memory and disk limits. The runner needs registry access and an isolated Docker configuration with a token scoped to one published repository. Keep Kubernetes credentials and k1ss state off the build machine.
 
 Set `K1SS_BUILD_RUNNER_TOKEN` on both services and `K1SS_BUILD_RUNNER_URL` on the controller to the HTTPS `/build` endpoint. The runner needs `K1SS_BUILD_TLS_CERT`, `K1SS_BUILD_TLS_KEY`, `K1SS_BUILD_IMAGE` (a public Docker Hub repository), `K1SS_BUILD_CACHE` and an explicit `K1SS_BUILD_BIND` address when accessed remotely. The controller must trust the TLS certificate chain. BuildKit uses its local socket or the address configured in `BUILDKIT_HOST`.
 

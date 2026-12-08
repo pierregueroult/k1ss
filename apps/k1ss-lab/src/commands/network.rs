@@ -2,7 +2,12 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, ensure};
 
-use super::up::{LAB_OWNER_EMAIL, LAB_OWNER_PASSWORD};
+use super::{api::Api, port};
+
+#[derive(serde::Deserialize)]
+struct EnrollmentToken {
+    token: String,
+}
 use crate::{
     lima::{AGENT, CONTROLLER, Lima},
     paths::Paths,
@@ -76,20 +81,11 @@ mv "$staged" "$1"
         ])
         .status()?;
     if !enrolled.success() {
-        let mut issuer = lima.shell(CONTROLLER, &paths.root)
-            .args(["bash", "-c", r#"set -euo pipefail
-cookie=$(mktemp)
-trap 'rm -f "$cookie"' EXIT
-python3 -c 'import json,sys; print(json.dumps({"email":sys.argv[1],"password":sys.argv[2]}))' "$1" "$2" |
-    curl -fsS -c "$cookie" -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:5477/api/auth/sign-in/email >/dev/null
-curl -fsS -b "$cookie" -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:5477/api/fleet/enrollment-tokens |
-    python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])'
-"#, "k1ss-lab", LAB_OWNER_EMAIL, LAB_OWNER_PASSWORD])
-            .stdout(Stdio::piped())
-            .spawn().context("Failed to issue the Agent enrollment token")?;
-        let enrollment = lima
-            .shell(AGENT, &paths.root)
-            .args([
+        port::check()?;
+        let token: EnrollmentToken =
+            Api::login()?.post("/fleet/enrollment-tokens", serde_json::json!({}))?;
+        Lima::send(
+            lima.shell(AGENT, &paths.root).args([
                 "sudo",
                 "-n",
                 AGENT_BINARY,
@@ -102,19 +98,10 @@ curl -fsS -b "$cookie" -H 'Content-Type: application/json' -d '{}' http://127.0.
                 "Lab Agent",
                 "--hostname",
                 AGENT,
-            ])
-            .stdin(
-                issuer
-                    .stdout
-                    .take()
-                    .context("Failed to open the enrollment token stream")?,
-            )
-            .status();
-        let issued = issuer.wait()?;
-        ensure!(
-            issued.success() && enrollment?.success(),
-            "Failed to enroll the Agent VM"
-        );
+            ]),
+            format!("{}\n", token.token).as_bytes(),
+            "enroll the Agent VM",
+        )?;
     }
 
     Lima::run(

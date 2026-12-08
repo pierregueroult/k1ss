@@ -1,3 +1,5 @@
+mod api;
+mod demo;
 mod kubernetes;
 mod network;
 mod port;
@@ -14,7 +16,13 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
     let paths = Paths::resolve()?;
     let lima = Lima::new(&paths.lima_home);
     match command {
-        Commands::Up => up::run(&lima, &paths),
+        Commands::Up { demo: seed_demo } => {
+            up::run(&lima, &paths)?;
+            if seed_demo {
+                demo::run(&lima, &paths)?;
+            }
+            Ok(())
+        }
         Commands::Down => lifecycle(&lima, "stop"),
         Commands::Status => lifecycle(&lima, "list"),
         Commands::Shell { agent } => Lima::run(

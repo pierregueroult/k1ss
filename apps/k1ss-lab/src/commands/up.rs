@@ -39,57 +39,115 @@ pub(super) fn run_k1ss(lima: &Lima<'_>, paths: &Paths, action: &str) -> Result<(
     Lima::run(
         lima.shell(CONTROLLER, &paths.root).args([
             "bash",
-            "-c",
-            r#"set -euo pipefail
-export CARGO_TARGET_DIR="$HOME/.cache/k1ss-lab/target"
+            "-ec",
+            r#"export CARGO_TARGET_DIR="$HOME/.cache/k1ss-lab/target"
 "$HOME/.cargo/bin/cargo" build --locked -p k1ss
-binary="$CARGO_TARGET_DIR/debug/k1ss"
 if ! sudo -n test -f /etc/k1ss/config.toml; then
-    sudo -n "$binary" start
-fi
-endpoint=$(getent ahostsv4 lima-k1ss-lab.internal. | awk 'NR == 1 {print $1}')
-test -n "$endpoint"
-sudo -n python3 - "$endpoint" <<'PYCONFIG'
-import pathlib
-import re
-import sys
-import tempfile
-
-path = pathlib.Path("/etc/k1ss/config.toml")
-config = path.read_text()
-for section, values in {
-    "server": {"host": '"0.0.0.0"', "secure_cookies": "false"},
-    "wireguard": {"endpoint": f'"{sys.argv[1]}:51820"'},
-}.items():
-    pattern = rf"(?m)^(\[{section}\][ \t]*\n)(.*?)(?=^\[|\Z)"
-    match = re.search(pattern, config, re.DOTALL)
-    fields = match[2] if match else ""
-    for key, value in values.items():
-        fields = re.sub(rf"(?m)^[ \t]*{key}[ \t]*=[^\n]*\n?", "", fields)
-    fields = fields.rstrip()
-    if fields:
-        fields += "\n"
-    fields += "".join(f"{key} = {value}\n" for key, value in values.items())
-    if match:
-        config = config[:match.start()] + match[1] + fields + "\n" + config[match.end():]
-    else:
-        config += f"\n[{section}]\n{fields}"
-
-with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as staged:
-    staged.write(config)
-pathlib.Path(staged.name).replace(path)
-PYCONFIG
-if [[ "$1" == "init-owner" ]]; then
-    printf '%s\n' "$3" | sudo -n "$binary" init-owner --name "Lab owner" --email "$2" --password-stdin
-else
-    exec sudo -n "$binary" "$1"
+    sudo -n "$CARGO_TARGET_DIR/debug/k1ss" start
 fi"#,
+        ]),
+        "build the Controller",
+    )?;
+    configure(lima, paths)?;
+
+    let mut command = lima.shell(CONTROLLER, &paths.root);
+    if action == "init-owner" {
+        command.args([
+            "bash", "-ec",
+            r#"exec sudo -n "$HOME/.cache/k1ss-lab/target/debug/k1ss" init-owner --name "Lab owner" --email "$1" --password-stdin"#,
+            "k1ss-lab", LAB_OWNER_EMAIL,
+        ]);
+        Lima::send(
+            &mut command,
+            format!("{LAB_OWNER_PASSWORD}\n").as_bytes(),
+            "start the Controller",
+        )?;
+    } else {
+        command.args([
+            "bash",
+            "-ec",
+            r#"exec sudo -n "$HOME/.cache/k1ss-lab/target/debug/k1ss" "$1""#,
             "k1ss-lab",
             action,
-            LAB_OWNER_EMAIL,
-            LAB_OWNER_PASSWORD,
-        ]),
-        "build and run the Controller",
-    )?;
+        ]);
+        Lima::run(&mut command, "restart the Controller")?;
+    }
     network::run_agent(lima, paths)
+}
+
+fn configure(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
+    let endpoint = lima
+        .shell(CONTROLLER, &paths.root)
+        .args(["getent", "ahostsv4", "lima-k1ss-lab.internal."])
+        .output()?;
+    ensure!(
+        endpoint.status.success(),
+        "Failed to resolve the Controller address"
+    );
+    let endpoint: std::net::Ipv4Addr = std::str::from_utf8(&endpoint.stdout)?
+        .split_whitespace()
+        .next()
+        .context("The Controller address is missing")?
+        .parse()?;
+    let current = lima
+        .shell(CONTROLLER, &paths.root)
+        .args(["sudo", "-n", "cat", "/etc/k1ss/config.toml"])
+        .output()?;
+    ensure!(
+        current.status.success(),
+        "Failed to read the Controller configuration"
+    );
+    let source = std::str::from_utf8(&current.stdout)?;
+    let updated = update_config(source, endpoint)?;
+    if updated != source {
+        Lima::send(
+            lima.shell(CONTROLLER, &paths.root).args([
+                "sudo",
+                "-n",
+                "sh",
+                "-ec",
+                r#"umask 077
+staged=$(mktemp /etc/k1ss/.config.XXXXXXXX)
+trap 'rm -f "$staged"' EXIT
+cat > "$staged"
+sync "$staged"
+mv "$staged" /etc/k1ss/config.toml
+sync /etc/k1ss"#,
+            ]),
+            updated.as_bytes(),
+            "configure the Controller",
+        )?;
+    }
+    Ok(())
+}
+
+fn update_config(source: &str, endpoint: std::net::Ipv4Addr) -> Result<String> {
+    let mut config: toml_edit::DocumentMut = source.parse().context("Invalid Controller TOML")?;
+    for section in ["server", "wireguard"] {
+        if config.get(section).is_none() {
+            config[section] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+    }
+    config["server"]["host"] = toml_edit::value("0.0.0.0");
+    config["server"]["secure_cookies"] = toml_edit::value(false);
+    config["wireguard"]["endpoint"] = toml_edit::value(format!("{endpoint}:51820"));
+    Ok(config.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configures_wireguard_and_preserves_unrelated_settings() -> Result<()> {
+        let endpoint = [192, 168, 1, 10].into();
+        let initial = "# keep this comment\n[server]\nport = 5477\n";
+        let result = update_config(initial, endpoint)?;
+        assert!(result.contains("[wireguard]"));
+        assert!(result.contains("192.168.1.10:51820"));
+        assert!(result.contains("# keep this comment"));
+        assert!(result.contains("port = 5477"));
+        assert_eq!(update_config(&result, endpoint)?, result);
+        Ok(())
+    }
 }

@@ -10,7 +10,10 @@ pub(crate) struct Cli {
 #[derive(Debug, Subcommand)]
 pub(crate) enum Commands {
     #[command(about = "Start both VMs and run k1ss")]
-    Up,
+    Up {
+        #[arg(long, help = "Provision K3s and seed a persistent demo application")]
+        demo: bool,
+    },
     #[command(about = "Stop both VMs")]
     Down,
     #[command(about = "Show both VMs")]

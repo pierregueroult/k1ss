@@ -1,0 +1,18 @@
+[package]
+name = "k1ss-build-runner"
+version.workspace = true
+edition.workspace = true
+description = "Isolated BuildKit runner for k1ss"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", default-features = false, features = ["json"] }
+hyper = { version = "1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["http1", "service", "tokio"] }
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde_json = "1.0.154"
+subtle = "2.6.1"
+tar = { version = "0.4.46", default-features = false }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["macros", "net", "process", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }

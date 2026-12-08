@@ -1,5 +1,9 @@
 use anyhow::{Context, Result, ensure};
-use std::{io::ErrorKind, path::Path, process::Command};
+use std::{
+    io::{ErrorKind, Write},
+    path::Path,
+    process::{Command, Stdio},
+};
 
 pub(crate) const CONTROLLER: &str = "k1ss-lab";
 pub(crate) const AGENT: &str = "k1ss-agent";
@@ -91,6 +95,22 @@ impl<'home> Lima<'home> {
         let mut command = self.command();
         command.args(["shell", "--workdir"]).arg(root).arg(name);
         command
+    }
+
+    pub(crate) fn send(command: &mut Command, input: &[u8], action: &str) -> Result<()> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("Failed to launch limactl to {action}"))?;
+        let sent = child
+            .stdin
+            .take()
+            .context("Missing Lima input pipe")?
+            .write_all(input);
+        let status = child.wait()?;
+        sent?;
+        ensure!(status.success(), "Failed to {action} ({status})");
+        Ok(())
     }
 
     pub(crate) fn run(command: &mut Command, action: &str) -> Result<()> {
