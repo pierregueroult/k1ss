@@ -15,6 +15,8 @@ mod config;
 mod database;
 #[cfg(target_os = "linux")]
 mod enrollment;
+#[cfg(any(target_os = "linux", test))]
+mod hostname;
 #[cfg(target_os = "linux")]
 mod http;
 #[cfg(target_os = "linux")]

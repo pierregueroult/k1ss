@@ -117,20 +117,10 @@ pub(crate) async fn enroll(
     let name =
         crate::auth::normalize_name(&input.name).map_err(|_| EnrollmentError::InvalidNode)?;
     let hostname = input.hostname.trim().to_ascii_lowercase();
-    let valid_hostname = hostname.len() <= 253
-        && hostname.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        });
     let public_key = general_purpose::STANDARD
         .decode(&input.public_key)
         .map_err(|_| EnrollmentError::InvalidNode)?;
-    if !valid_hostname
+    if !crate::hostname::is_valid(&hostname)
         || public_key.len() != 32
         || public_key.iter().all(|byte| *byte == 0)
         || input.public_key == controller.public_key
