@@ -26,7 +26,11 @@ class ApiError extends Error {
 export async function request<Schema extends z.ZodType>(
   path: string,
   schema: Schema,
-  options: { method?: "POST" | "PUT" | "PATCH" | "DELETE"; body?: unknown; signal?: AbortSignal } = {},
+  options: {
+    method?: "POST" | "PUT" | "PATCH" | "DELETE";
+    body?: unknown;
+    signal?: AbortSignal;
+  } = {},
 ): Promise<z.output<Schema>> {
   const { method, body, signal } = options;
   const headers = new Headers({ Accept: "application/json" });

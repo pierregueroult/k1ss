@@ -71,7 +71,11 @@ pub(crate) async fn run(
         .await
         .map_err(ServerError::InitOwner)?;
     let builds = tokio::spawn(crate::applications::git::run(database.clone()));
-    let mut router = crate::http::router(database.clone(), secure_cookies);
+    let store = crate::http::repository_store();
+    let mut routers = Routers {
+        plain: crate::http::router(database.clone(), store.clone(), secure_cookies),
+        secure: crate::http::router(database.clone(), store, true),
+    };
     let mut metrics = None;
     let mut clusters = None;
     let network = if let Some(config) = wireguard {
@@ -84,7 +88,7 @@ pub(crate) async fn run(
             .refresh(&database)
             .await
             .map_err(ServerError::Network)?;
-        router = router.layer(axum::Extension(peer));
+        routers = routers.extension(peer);
         let listener = crate::metrics::transport::listener()
             .map_err(|error| ServerError::Network(error.into()))?;
         metrics = Some(tokio::spawn(crate::metrics::transport::controller(
@@ -95,12 +99,10 @@ pub(crate) async fn run(
         match crate::clusters::transport::listeners() {
             Ok((tcp, unix)) => {
                 let broker = crate::clusters::access::Broker::default();
-                router = router.layer(axum::Extension(broker.clone()));
+                routers = routers.extension(broker.clone());
                 let observations = crate::applications::observability::Broker::default();
-                router = router.layer(axum::Extension(observations.clone()));
-                router = router.layer(axum::Extension(
-                    crate::clusters::transport::ProvisioningAvailable,
-                ));
+                routers = routers.extension(observations.clone());
+                routers = routers.extension(crate::clusters::transport::ProvisioningAvailable);
                 clusters = Some(tokio::spawn(crate::clusters::transport::controller(
                     tcp,
                     unix,
@@ -129,7 +131,7 @@ pub(crate) async fn run(
         None
     };
     let certificate = crate::tls::CertificateStatus::default();
-    router = router.layer(axum::Extension(certificate.clone()));
+    routers = routers.extension(certificate.clone());
     let secure = match tls {
         Some(config) => {
             let directory = std::path::Path::new(crate::path::ACME_DIR);
@@ -153,7 +155,7 @@ pub(crate) async fn run(
             _ = interrupt.recv() => {}
         }
     };
-    serve(listener, secure, router, shutdown).await?;
+    serve(listener, secure, routers, shutdown).await?;
     if let Some(clusters) = clusters {
         clusters.abort();
         let _ = clusters.await;
@@ -175,10 +177,26 @@ pub(crate) async fn run(
     Ok(())
 }
 
+/// One router per listener: the HTTPS router always issues secure cookies and
+/// only accepts https origins, the plain router keeps the configured rule.
+struct Routers {
+    plain: axum::Router,
+    secure: axum::Router,
+}
+
+impl Routers {
+    fn extension<T: Clone + Send + Sync + 'static>(self, value: T) -> Self {
+        Self {
+            plain: self.plain.layer(axum::Extension(value.clone())),
+            secure: self.secure.layer(axum::Extension(value)),
+        }
+    }
+}
+
 async fn serve(
     listener: TcpListener,
     secure: Option<crate::tls::TlsListener>,
-    router: axum::Router,
+    routers: Routers,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), ServerError> {
     let mut http = http1::Builder::new();
@@ -205,7 +223,7 @@ async fn serve(
             }
             connection = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                 let (stream, _) = connection.map_err(ServerError::Accept)?;
-                let service = TowerToHyperService::new(router.clone());
+                let service = TowerToHyperService::new(routers.plain.clone());
                 let connection = http.serve_connection(TokioIo::new(stream), service);
                 let connection = graceful.watch(connection);
                 connections.spawn(async move {
@@ -218,7 +236,7 @@ async fn serve(
                     None => std::future::pending().await,
                 }
             }, if secure_connections.len() < MAX_SECURE_CONNECTIONS => {
-                let service = TowerToHyperService::new(router.clone());
+                let service = TowerToHyperService::new(routers.secure.clone());
                 let http = http.clone();
                 let watcher = graceful.watcher();
                 secure_connections.spawn(async move {
@@ -279,7 +297,11 @@ mod tests {
         .unwrap();
         let router = axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(serve(plain, Some(secure), router, async {
+        let routers = Routers {
+            plain: router.clone(),
+            secure: router,
+        };
+        let server = tokio::spawn(serve(plain, Some(secure), routers, async {
             let _ = stopped.await;
         }));
 

@@ -120,9 +120,11 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// Cookie and origin rule of the plain HTTP listener. The HTTPS listener
+    /// always uses secure cookies, whatever this returns.
     #[cfg(target_os = "linux")]
     pub(crate) fn secure_cookies(&self) -> bool {
-        self.tls.is_some() || self.secure_cookies.unwrap_or(!self.host.is_loopback())
+        self.secure_cookies.unwrap_or(!self.host.is_loopback())
     }
 
     pub(crate) fn tls(&self) -> Option<&TlsConfig> {
@@ -250,11 +252,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn secure_cookies_forced_when_tls_is_configured() {
-        let config =
-            load("[server]\nsecure_cookies = false\n[server.tls]\ndomain = \"k1ss.example.com\"\n")
-                .unwrap();
-        assert!(config.server.secure_cookies());
+    fn plain_listener_keeps_its_cookie_rule_when_tls_is_configured() {
+        let tls = "[server.tls]\ndomain = \"k1ss.example.com\"\n";
+        assert!(!load(tls).unwrap().server.secure_cookies());
+        assert!(
+            load(&format!("[server]\nsecure_cookies = true\n{tls}"))
+                .unwrap()
+                .server
+                .secure_cookies()
+        );
+        assert!(
+            load(&format!("[server]\nhost = \"0.0.0.0\"\n{tls}"))
+                .unwrap()
+                .server
+                .secure_cookies()
+        );
         assert!(!load("").unwrap().server.secure_cookies());
     }
 }

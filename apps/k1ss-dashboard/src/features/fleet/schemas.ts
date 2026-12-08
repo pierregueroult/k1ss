@@ -55,7 +55,6 @@ export const publicAddressesInputSchema = z.object({
 });
 
 export type PublicAddressesInput = z.output<typeof publicAddressesInputSchema>;
-export type Placement = z.infer<typeof placementSchema>;
 export type FleetNode = z.infer<typeof nodesSchema>[number];
 export type FleetSite = z.infer<typeof siteSchema>;
 

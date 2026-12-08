@@ -10,8 +10,14 @@ use crate::repositories::{Store, protocol};
 
 const REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) fn router(database: DatabaseConnection, secure_cookies: bool) -> Router {
-    let store = Store::new(std::path::Path::new(crate::path::DATA_DIR).join("repositories"));
+pub(crate) fn repository_store() -> Store {
+    Store::new(std::path::Path::new(crate::path::DATA_DIR).join("repositories"))
+}
+
+/// Builds the controller router. Each listener gets its own router so its
+/// cookie and origin rules match its scheme, but all of them must share one
+/// repository store so pushes stay serialized.
+pub(crate) fn router(database: DatabaseConnection, store: Store, secure_cookies: bool) -> Router {
     let router = Router::new()
         .nest(
             "/api",

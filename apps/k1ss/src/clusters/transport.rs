@@ -185,7 +185,17 @@ async fn agent(local: bool, wireguard_unit: Option<String>) {
             }
         })
         .await;
-        let Ok(Ok(job)) = result else { continue };
+        let job = match result {
+            Ok(Ok(job)) => job,
+            Ok(Err(error)) => {
+                eprintln!("K3s Agent failed to fetch its cluster job: {error:#}");
+                continue;
+            }
+            Err(_) => {
+                eprintln!("K3s Agent timed out waiting for its cluster job");
+                continue;
+            }
+        };
         let Some(job) = job else {
             report = None;
             continue;

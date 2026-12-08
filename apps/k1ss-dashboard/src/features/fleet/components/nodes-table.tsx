@@ -74,7 +74,7 @@ export function NodesTable({
                   <PublicAddress address={node.publicIpv4} />
                   <PublicAddress address={node.publicIpv6} />
                   {!node.publicIpv4 && !node.publicIpv6 && (
-                    <span className="text-muted-foreground text-xs">—</span>
+                    <span className="text-muted-foreground text-xs">-</span>
                   )}
                 </div>
               </TableCell>

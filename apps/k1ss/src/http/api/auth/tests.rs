@@ -408,6 +408,12 @@ async fn application_revisions(router: &Router, owner: &str, member: &str) -> Re
 }
 
 async fn owner_router(directory: &tempfile::TempDir) -> Result<(DatabaseConnection, Router)> {
+    let database = owner_database(directory).await?;
+    let router = http::router(database.clone(), http::repository_store(), true);
+    Ok((database, router))
+}
+
+async fn owner_database(directory: &tempfile::TempDir) -> Result<DatabaseConnection> {
     let database = database::open(&directory.path().join("k1ss.db")).await?;
     use argon2::{
         Argon2,
@@ -423,8 +429,123 @@ async fn owner_router(directory: &tempfile::TempDir) -> Result<(DatabaseConnecti
         format!("name = 'Owner'\nemail = 'owner@example.test'\nhash = '{owner_hash}'");
     auth::owner::provision_from_credential(&database, &owner_credential).await?;
     auth::owner::provision_from_credential(&database, &owner_credential).await?;
-    let router = http::router(database.clone(), true);
-    Ok((database, router))
+    Ok(database)
+}
+
+/// Signs the owner in, or reads the session of `cookie` when one is given.
+async fn auth_request(
+    router: &Router,
+    host: &str,
+    origin: &str,
+    cookie: Option<&str>,
+) -> Result<(StatusCode, Option<String>, Value)> {
+    let path = if cookie.is_some() {
+        "/api/auth/get-session"
+    } else {
+        "/api/auth/sign-in/email"
+    };
+    let mut request = Request::builder()
+        .uri(path)
+        .header(header::HOST, host)
+        .header(header::ORIGIN, origin);
+    let body = match cookie {
+        Some(cookie) => {
+            request = request.method(Method::GET).header(header::COOKIE, cookie);
+            Body::empty()
+        }
+        None => {
+            request = request
+                .method(Method::POST)
+                .header(header::CONTENT_TYPE, "application/json");
+            Body::from(
+                json!({"email": "owner@example.test", "password": PASSWORD, "rememberMe": false})
+                    .to_string(),
+            )
+        }
+    };
+    let response = router.clone().oneshot(request.body(body)?).await?;
+    let status = response.status();
+    let cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .map(|cookie| cookie.to_str().map(str::to_owned))
+        .transpose()?;
+    let body = to_bytes(response.into_body(), 16 * 1024).await?;
+    Ok((status, cookie, serde_json::from_slice(&body)?))
+}
+
+#[tokio::test]
+async fn plain_loopback_listener_accepts_http_sign_in_when_tls_is_configured() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = owner_database(&directory).await?;
+    let config: crate::config::Config =
+        toml::from_str("[server.tls]\ndomain = \"k1ss.example.test\"\n")?;
+    assert!(config.server.tls().is_some());
+    let store = http::repository_store();
+    let plain = http::router(
+        database.clone(),
+        store.clone(),
+        config.server.secure_cookies(),
+    );
+    let secure = http::router(database, store, true);
+
+    let (status, cookie, response) =
+        auth_request(&plain, "127.0.0.1:5477", "http://127.0.0.1:5477", None).await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let cookie = cookie.context("missing plain login cookie")?;
+    assert!(cookie.starts_with("k1ss_session="), "{cookie}");
+    assert!(!cookie.contains("Secure"), "{cookie}");
+    let (plain_cookie, _) = cookie.split_once(';').context("missing attributes")?;
+    let (status, _, session) = auth_request(
+        &plain,
+        "127.0.0.1:5477",
+        "http://127.0.0.1:5477",
+        Some(plain_cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(session["user"]["role"], "owner");
+
+    let (status, _, _) = auth_request(
+        &secure,
+        "k1ss.example.test",
+        "http://k1ss.example.test",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, cookie, response) = auth_request(
+        &secure,
+        "k1ss.example.test",
+        "https://k1ss.example.test",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let cookie = cookie.context("missing HTTPS login cookie")?;
+    assert!(cookie.starts_with("__Host-k1ss_session="), "{cookie}");
+    assert!(cookie.contains("; Secure"), "{cookie}");
+    let (secure_cookie, _) = cookie.split_once(';').context("missing attributes")?;
+    let (_, _, session) = auth_request(
+        &secure,
+        "k1ss.example.test",
+        "https://k1ss.example.test",
+        Some(secure_cookie),
+    )
+    .await?;
+    assert_eq!(session["user"]["role"], "owner");
+    let (_, _, session) = auth_request(
+        &plain,
+        "127.0.0.1:5477",
+        "http://127.0.0.1:5477",
+        Some(secure_cookie),
+    )
+    .await?;
+    assert!(
+        session.is_null(),
+        "an HTTPS session cookie is not read by the plain listener"
+    );
+    Ok(())
 }
 
 async fn sign_in(router: &Router, email: &str, password: &str) -> Result<(String, Value)> {
@@ -662,6 +783,7 @@ async fn member_cannot_change_roles_or_placement() -> Result<()> {
 
     let roles = format!("/api/fleet/nodes/{node_id}/roles/gateway");
     let placement = format!("/api/fleet/nodes/{node_id}/placement");
+    let public_addresses = format!("/api/fleet/nodes/{node_id}/public-addresses");
     for (method, path, body) in [
         (Method::PUT, &roles, None),
         (Method::DELETE, &roles, None),
@@ -670,6 +792,11 @@ async fn member_cannot_change_roles_or_placement() -> Result<()> {
             &placement,
             Some(json!({"placement": "allow"})),
         ),
+        (
+            Method::PATCH,
+            &public_addresses,
+            Some(json!({"ipv4": "203.0.114.7", "ipv6": null})),
+        ),
     ] {
         let (status, _, _) = send(&router, method, path, Some(&member_cookie), None, body).await?;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -677,6 +804,7 @@ async fn member_cannot_change_roles_or_placement() -> Result<()> {
     let node = node_body(&router, &owner_cookie, "Edge").await?;
     assert_eq!(node["roles"], json!([]));
     assert_eq!(node["applicationPlacement"], "auto");
+    assert!(node["publicIpv4"].is_null());
     Ok(())
 }
 
