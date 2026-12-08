@@ -23,6 +23,10 @@ pub struct Model {
     pub created_at: DateTimeUtc,
     pub updated_at: DateTimeUtc,
     pub revoked_at: Option<DateTimeUtc>,
+    pub observed_ipv4: Option<String>,
+    pub observed_ipv6: Option<String>,
+    pub ipv4_override: Option<String>,
+    pub ipv6_override: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

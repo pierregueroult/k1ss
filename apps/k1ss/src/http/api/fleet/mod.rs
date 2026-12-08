@@ -25,6 +25,10 @@ pub(super) fn routes(state: AuthState) -> Router {
         .route("/sites/{id}", patch(sites::rename).delete(sites::delete))
         .route("/nodes/{id}", patch(nodes::update))
         .route("/nodes/{id}/revoke", post(nodes::revoke))
+        .route(
+            "/nodes/{id}/public-addresses",
+            patch(nodes::set_public_addresses),
+        )
         .route("/enrollment-tokens", post(enrollment::issue))
         .route("/enroll", post(enrollment::enroll))
         .route("/nodes", get(nodes::list))

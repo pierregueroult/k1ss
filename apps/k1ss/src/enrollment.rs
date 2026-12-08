@@ -151,6 +151,7 @@ pub(crate) async fn enroll(
         created_at: Set(now),
         updated_at: Set(now),
         revoked_at: Set(None),
+        ..Default::default()
     })
     .exec(&transaction)
     .await?;

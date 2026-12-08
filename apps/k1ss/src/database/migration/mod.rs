@@ -29,6 +29,7 @@ mod m20261206_000021_record_environment_suspension;
 mod m20261206_000022_create_application_builds;
 
 mod m20261206_000023_record_application_layout;
+mod m20261209_000024_record_node_public_addresses;
 
 use sea_orm_migration::prelude::*;
 
@@ -61,6 +62,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261206_000021_record_environment_suspension::Migration),
             Box::new(m20261206_000022_create_application_builds::Migration),
             Box::new(m20261206_000023_record_application_layout::Migration),
+            Box::new(m20261209_000024_record_node_public_addresses::Migration),
         ]
     }
 }

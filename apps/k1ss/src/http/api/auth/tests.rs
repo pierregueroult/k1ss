@@ -4,6 +4,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
 };
+use sea_orm::DatabaseConnection;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -15,22 +16,7 @@ const NEW_PASSWORD: &str = "test password 456";
 #[tokio::test]
 async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let database = database::open(&directory.path().join("k1ss.db")).await?;
-    use argon2::{
-        Argon2,
-        password_hash::{PasswordHasher, SaltString},
-    };
-
-    let salt =
-        SaltString::encode_b64(b"test-static-salt").map_err(|error| anyhow::anyhow!("{error}"))?;
-    let owner_hash = Argon2::default()
-        .hash_password(PASSWORD.as_bytes(), &salt)
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let owner_credential =
-        format!("name = 'Owner'\nemail = 'owner@example.test'\nhash = '{owner_hash}'");
-    auth::owner::provision_from_credential(&database, &owner_credential).await?;
-    auth::owner::provision_from_credential(&database, &owner_credential).await?;
-    let router = http::router(database.clone(), true);
+    let (database, router) = owner_router(&directory).await?;
 
     let (owner_cookie, owner) = sign_in(&router, "owner@example.test", PASSWORD).await?;
     assert_eq!(owner["user"]["role"], "owner");
@@ -421,6 +407,26 @@ async fn application_revisions(router: &Router, owner: &str, member: &str) -> Re
     Ok(())
 }
 
+async fn owner_router(directory: &tempfile::TempDir) -> Result<(DatabaseConnection, Router)> {
+    let database = database::open(&directory.path().join("k1ss.db")).await?;
+    use argon2::{
+        Argon2,
+        password_hash::{PasswordHasher, SaltString},
+    };
+
+    let salt =
+        SaltString::encode_b64(b"test-static-salt").map_err(|error| anyhow::anyhow!("{error}"))?;
+    let owner_hash = Argon2::default()
+        .hash_password(PASSWORD.as_bytes(), &salt)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let owner_credential =
+        format!("name = 'Owner'\nemail = 'owner@example.test'\nhash = '{owner_hash}'");
+    auth::owner::provision_from_credential(&database, &owner_credential).await?;
+    auth::owner::provision_from_credential(&database, &owner_credential).await?;
+    let router = http::router(database.clone(), true);
+    Ok((database, router))
+}
+
 async fn sign_in(router: &Router, email: &str, password: &str) -> Result<(String, Value)> {
     let (status, cookie, response) = send(
         router,
@@ -479,4 +485,70 @@ async fn send(
         serde_json::from_slice(&body)?
     };
     Ok((status, cookie, json))
+}
+
+#[tokio::test]
+async fn public_address_patch_rejects_private_address() -> Result<()> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+    use uuid::Uuid;
+
+    let directory = tempfile::tempdir()?;
+    let (database, router) = owner_router(&directory).await?;
+    let (cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let node_id = Uuid::new_v4();
+    database
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO nodes (id, site_id, name, hostname, status, created_at, updated_at)
+             SELECT ?, id, 'Edge', 'edge', 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+             FROM sites",
+            [node_id.into()],
+        ))
+        .await?;
+    let path = format!("/api/fleet/nodes/{node_id}/public-addresses");
+    let patch = |body| {
+        send(
+            &router,
+            Method::PATCH,
+            &path,
+            Some(&cookie),
+            None,
+            Some(body),
+        )
+    };
+
+    let (status, _, response) = patch(json!({"ipv4": "10.0.0.5", "ipv6": null})).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response["message"], "Enter a public IP address");
+    let (status, _, _) = patch(json!({"ipv4": null, "ipv6": "fd00::1"})).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, _) = patch(json!({"ipv4": "203.0.114.7", "ipv6": null})).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, nodes) = send(
+        &router,
+        Method::GET,
+        "/api/fleet/nodes",
+        Some(&cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(
+        nodes[0]["publicIpv4"],
+        json!({"address": "203.0.114.7", "source": "override"})
+    );
+    let (status, _, _) = patch(json!({"ipv4": null, "ipv6": null})).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, nodes) = send(
+        &router,
+        Method::GET,
+        "/api/fleet/nodes",
+        Some(&cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert!(nodes[0]["publicIpv4"].is_null());
+    Ok(())
 }

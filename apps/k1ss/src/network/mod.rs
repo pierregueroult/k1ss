@@ -1,5 +1,6 @@
 pub(crate) mod agent;
 pub(crate) mod controller;
+pub(crate) mod public;
 
 use std::{
     fs::{self, File},

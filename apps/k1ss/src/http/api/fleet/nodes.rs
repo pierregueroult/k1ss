@@ -1,4 +1,4 @@
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use axum::{
     Json,
@@ -21,7 +21,7 @@ use crate::{
         node_role::{self, NodeRole},
         site,
     },
-    network::address_for_slot,
+    network::{address_for_slot, public::is_public},
 };
 
 #[derive(FromQueryResult)]
@@ -34,6 +34,42 @@ struct NodeRow {
     address_slot: Option<u16>,
     role: Option<NodeRole>,
     revoked: bool,
+    observed_ipv4: Option<String>,
+    observed_ipv6: Option<String>,
+    ipv4_override: Option<String>,
+    ipv6_override: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum AddressSource {
+    Observed,
+    Override,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct PublicAddress<T> {
+    address: T,
+    source: AddressSource,
+}
+
+/// The override wins over the observed address; unparsable stored values are ignored.
+fn public_address<T: std::str::FromStr>(
+    observed: Option<String>,
+    overridden: Option<String>,
+) -> Option<PublicAddress<T>> {
+    let parse = |value: Option<String>| value.and_then(|value| value.parse().ok());
+    parse(overridden)
+        .map(|address| PublicAddress {
+            address,
+            source: AddressSource::Override,
+        })
+        .or_else(|| {
+            parse(observed).map(|address| PublicAddress {
+                address,
+                source: AddressSource::Observed,
+            })
+        })
 }
 
 #[derive(Serialize)]
@@ -47,6 +83,8 @@ pub(super) struct NodeBody {
     address: Option<Ipv4Addr>,
     roles: Vec<NodeRole>,
     revoked: bool,
+    public_ipv4: Option<PublicAddress<Ipv4Addr>>,
+    public_ipv6: Option<PublicAddress<Ipv6Addr>>,
 }
 
 pub(super) async fn list(
@@ -62,7 +100,8 @@ pub(super) async fn read(database: &impl ConnectionTrait) -> Result<Vec<NodeBody
         .query_all_raw(Statement::from_string(
             DbBackend::Sqlite,
             "SELECT nodes.id, nodes.name, nodes.hostname, sites.id AS site_id, sites.name AS site,
-                node_network.address_slot, node_roles.role, nodes.revoked_at IS NOT NULL AS revoked
+                node_network.address_slot, node_roles.role, nodes.revoked_at IS NOT NULL AS revoked,
+                nodes.observed_ipv4, nodes.observed_ipv6, nodes.ipv4_override, nodes.ipv6_override
          FROM nodes
          JOIN sites ON sites.id = nodes.site_id
          LEFT JOIN node_network ON node_network.node_id = nodes.id
@@ -88,6 +127,8 @@ pub(super) async fn read(database: &impl ConnectionTrait) -> Result<Vec<NodeBody
                 address: row.address_slot.map(address_for_slot),
                 roles: row.role.into_iter().collect(),
                 revoked: row.revoked,
+                public_ipv4: public_address(row.observed_ipv4, row.ipv4_override),
+                public_ipv6: public_address(row.observed_ipv6, row.ipv6_override),
             });
         }
     }
@@ -157,4 +198,108 @@ pub(super) async fn revoke(
     }
     transaction.commit().await?;
     Ok(Json(Success { success: true }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PublicAddresses {
+    ipv4: Option<Ipv4Addr>,
+    ipv6: Option<Ipv6Addr>,
+}
+
+pub(super) async fn set_public_addresses(
+    State(state): State<AuthState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Result<Json<PublicAddresses>, JsonRejection>,
+) -> Result<Json<Success>, FleetError> {
+    let input = input(body)?;
+    if input.ipv4.is_some_and(|ip| !is_public(IpAddr::V4(ip)))
+        || input.ipv6.is_some_and(|ip| !is_public(IpAddr::V6(ip)))
+    {
+        return Err(AuthError::Invalid("Enter a public IP address").into());
+    }
+    let transaction = admin_transaction(&state, &headers).await?;
+    if node::Entity::find_by_id(id)
+        .one(&transaction)
+        .await?
+        .is_none()
+    {
+        return Err(FleetError::NotFound("Machine not found"));
+    }
+    write_overrides(&transaction, id, input.ipv4, input.ipv6).await?;
+    transaction.commit().await?;
+    Ok(Json(Success { success: true }))
+}
+
+async fn write_overrides(
+    database: &impl ConnectionTrait,
+    id: Uuid,
+    ipv4: Option<Ipv4Addr>,
+    ipv6: Option<Ipv6Addr>,
+) -> Result<(), DbErr> {
+    database
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "UPDATE nodes SET ipv4_override = ?, ipv6_override = ?, updated_at = ? WHERE id = ?",
+            [
+                ipv4.map(|ip| ip.to_string()).into(),
+                ipv6.map(|ip| ip.to_string()).into(),
+                now().into(),
+                id.into(),
+            ],
+        ))
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{database, network::public::record_observed};
+    use anyhow::Result;
+
+    #[tokio::test]
+    async fn override_wins_over_observed_and_null_clears_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = database::open(&directory.path().join("k1ss.db")).await?;
+        let id = Uuid::new_v4();
+        database
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO nodes (id, site_id, name, hostname, status, created_at, updated_at)
+                 SELECT ?, id, 'Edge', 'edge', 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                 FROM sites",
+                [id.into()],
+            ))
+            .await?;
+        database
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO node_network (node_id, public_key, address_slot)
+                 VALUES (?, zeroblob(32), 2)",
+                [id.into()],
+            ))
+            .await?;
+        record_observed(&database, &[(2, "1.2.3.4".parse()?)]).await?;
+
+        let nodes = read(&database).await?;
+        let observed = nodes[0].public_ipv4.as_ref().unwrap();
+        assert_eq!(observed.address, Ipv4Addr::new(1, 2, 3, 4));
+        assert!(matches!(observed.source, AddressSource::Observed));
+        assert!(nodes[0].public_ipv6.is_none());
+
+        write_overrides(&database, id, Some("203.0.114.7".parse()?), None).await?;
+        let nodes = read(&database).await?;
+        let overridden = nodes[0].public_ipv4.as_ref().unwrap();
+        assert_eq!(overridden.address, Ipv4Addr::new(203, 0, 114, 7));
+        assert!(matches!(overridden.source, AddressSource::Override));
+
+        write_overrides(&database, id, None, None).await?;
+        let nodes = read(&database).await?;
+        let cleared = nodes[0].public_ipv4.as_ref().unwrap();
+        assert_eq!(cleared.address, Ipv4Addr::new(1, 2, 3, 4));
+        assert!(matches!(cleared.source, AddressSource::Observed));
+        Ok(())
+    }
 }

@@ -1,4 +1,8 @@
-use std::{fs, net::SocketAddr, path::Path};
+use std::{
+    fs,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+};
 
 use anyhow::{Context, Result, ensure};
 use sea_orm::{
@@ -7,9 +11,9 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use wireguard_control::{DeviceUpdate, Key, PeerConfigBuilder};
+use wireguard_control::{Backend, Device, DeviceUpdate, Key, PeerConfigBuilder};
 
-use super::{CONTROLLER_ADDRESS, Interface, address_for_slot, private_key};
+use super::{CONTROLLER_ADDRESS, Interface, address_for_slot, private_key, public};
 use crate::database::entity::{node, node_role, site};
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -49,6 +53,7 @@ impl Controller {
         )
         .await?;
         register_controller(database, &public_key).await?;
+        public::record_observed(database, &[(1, endpoint.ip())]).await?;
         Ok((
             Self {
                 interface,
@@ -59,6 +64,34 @@ impl Controller {
     }
 
     pub(crate) async fn refresh(&mut self, database: &DatabaseConnection) -> Result<()> {
+        self.sync_peers(database).await?;
+        if let Err(error) = self.record_endpoints(database).await {
+            eprintln!("Failed to record machine public addresses: {error:#}");
+        }
+        Ok(())
+    }
+
+    /// Reads the endpoints the kernel learned from each peer's handshakes.
+    /// See https://docs.rs/wireguard-control/2.0.0/wireguard_control/struct.Device.html
+    async fn record_endpoints(&self, database: &DatabaseConnection) -> Result<()> {
+        let device = Device::get(&self.interface.name, Backend::Kernel)?;
+        let observations: Vec<(u16, IpAddr)> = device
+            .peers
+            .iter()
+            .filter_map(|peer| {
+                let endpoint = peer.config.endpoint?;
+                let (slot, _) = self
+                    .peers
+                    .iter()
+                    .find(|(_, key)| key == &peer.config.public_key)?;
+                Some((*slot, endpoint.ip()))
+            })
+            .collect();
+        public::record_observed(database, &observations).await?;
+        Ok(())
+    }
+
+    async fn sync_peers(&mut self, database: &DatabaseConnection) -> Result<()> {
         let rows = database
             .query_all_raw(sea_orm::Statement::from_string(
                 sea_orm::DbBackend::Sqlite,
@@ -148,6 +181,7 @@ async fn register_controller(database: &DatabaseConnection, key: &Key) -> Result
         created_at: Set(now),
         updated_at: Set(now),
         revoked_at: Set(None),
+        ..Default::default()
     })
     .exec(&transaction)
     .await?;
