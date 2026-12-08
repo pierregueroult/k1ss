@@ -8,10 +8,12 @@ import {
   inventorySchema,
   nameInputSchema,
   nodeInputSchema,
+  placementSchema,
   siteInputSchema,
   siteSchema,
   tokenSchema,
 } from "./schemas";
+import type { PublicAddressesInput } from "./schemas";
 
 type NameInput = z.input<typeof nameInputSchema>;
 type NodeInput = z.input<typeof nodeInputSchema>;
@@ -44,6 +46,20 @@ export const fleetApi = {
     }),
   revokeNode: (id: string) =>
     request(`/fleet/nodes/${encodeURIComponent(id)}/revoke`, successSchema, { method: "POST" }),
+  setGatewayRole: (id: string, enabled: boolean) =>
+    request(`/fleet/nodes/${encodeURIComponent(id)}/roles/gateway`, successSchema, {
+      method: enabled ? "PUT" : "DELETE",
+    }),
+  setPlacement: (id: string, placement: z.infer<typeof placementSchema>) =>
+    request(`/fleet/nodes/${encodeURIComponent(id)}/placement`, successSchema, {
+      method: "PATCH",
+      body: { placement: placementSchema.parse(placement) },
+    }),
+  setPublicAddresses: (id: string, body: PublicAddressesInput) =>
+    request(`/fleet/nodes/${encodeURIComponent(id)}/public-addresses`, successSchema, {
+      method: "PATCH",
+      body,
+    }),
   issueToken: (body: SiteInput) =>
     request("/fleet/enrollment-tokens", tokenSchema, {
       method: "POST",

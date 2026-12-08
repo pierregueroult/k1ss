@@ -13,6 +13,17 @@ import { nodeRoleLabels } from "../schemas";
 import type { FleetNode, FleetSite } from "../schemas";
 import { ConfirmAction } from "./confirm-action";
 import { EditNode } from "./edit-node";
+import { NodeNetworkMenu } from "./node-network-menu";
+
+function PublicAddress({ address }: { address: FleetNode["publicIpv4"] }) {
+  if (!address) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-1">
+      <span className="font-mono text-xs">{address.address}</span>
+      <Badge variant="outline">{address.source}</Badge>
+    </div>
+  );
+}
 
 export function NodesTable({
   nodes,
@@ -31,6 +42,7 @@ export function NodesTable({
             <TableHead>Machine</TableHead>
             <TableHead>Site</TableHead>
             <TableHead>Private IP</TableHead>
+            <TableHead>Public IP</TableHead>
             <TableHead>Roles</TableHead>
             {canManage && <TableHead className="text-end">Actions</TableHead>}
           </TableRow>
@@ -39,7 +51,7 @@ export function NodesTable({
           {nodes.length === 0 && (
             <TableRow>
               <TableCell
-                colSpan={canManage ? 5 : 4}
+                colSpan={canManage ? 6 : 5}
                 className="text-muted-foreground py-8 text-center"
               >
                 No machines enrolled yet.
@@ -58,6 +70,15 @@ export function NodesTable({
               <TableCell>{node.site}</TableCell>
               <TableCell className="font-mono text-xs">{node.address ?? "—"}</TableCell>
               <TableCell>
+                <div className="grid gap-1">
+                  <PublicAddress address={node.publicIpv4} />
+                  <PublicAddress address={node.publicIpv6} />
+                  {!node.publicIpv4 && !node.publicIpv6 && (
+                    <span className="text-muted-foreground text-xs">—</span>
+                  )}
+                </div>
+              </TableCell>
+              <TableCell>
                 <div className="flex flex-wrap gap-1">
                   {node.roles.length === 0 ? (
                     <Badge variant="outline">Agent</Badge>
@@ -68,11 +89,15 @@ export function NodesTable({
                       </Badge>
                     ))
                   )}
+                  {node.applicationPlacement === "allow" && (
+                    <Badge variant="secondary">Runs applications</Badge>
+                  )}
                 </div>
               </TableCell>
               {canManage && (
                 <TableCell>
                   <div className="flex justify-end gap-1">
+                    {!node.revoked && <NodeNetworkMenu node={node} />}
                     <EditNode node={node} sites={sites} />
                     {!node.revoked && !node.roles.includes("controller") && (
                       <ConfirmAction

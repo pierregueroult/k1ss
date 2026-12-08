@@ -1,6 +1,10 @@
 import { z } from "zod";
 
 export const nodeRoleSchema = z.enum(["controller", "relay", "gateway"]);
+export const publicAddressSchema = z
+  .object({ address: z.string(), source: z.enum(["observed", "override"]) })
+  .nullable();
+export const placementSchema = z.enum(["auto", "allow"]);
 export const fleetSchema = z.object({ name: z.string() });
 export const siteSchema = z.object({ id: z.uuid(), name: z.string() });
 
@@ -12,6 +16,9 @@ export const nodesSchema = z.array(
     site: z.string(),
     siteId: z.uuid(),
     address: z.ipv4().nullable(),
+    publicIpv4: publicAddressSchema,
+    publicIpv6: publicAddressSchema,
+    applicationPlacement: placementSchema,
     roles: z.array(nodeRoleSchema),
     revoked: z.boolean(),
   }),
@@ -35,11 +42,25 @@ export const tokenSchema = z.object({
   expiresAt: z.number().int().positive(),
 });
 
+const optionalAddress = (schema: z.ZodString | z.ZodIPv4 | z.ZodIPv6) =>
+  z
+    .string()
+    .trim()
+    .transform((value) => (value === "" ? null : value))
+    .pipe(schema.nullable());
+
+export const publicAddressesInputSchema = z.object({
+  ipv4: optionalAddress(z.ipv4({ error: "Enter a valid IPv4 address." })),
+  ipv6: optionalAddress(z.ipv6({ error: "Enter a valid IPv6 address." })),
+});
+
+export type PublicAddressesInput = z.output<typeof publicAddressesInputSchema>;
+export type Placement = z.infer<typeof placementSchema>;
 export type FleetNode = z.infer<typeof nodesSchema>[number];
 export type FleetSite = z.infer<typeof siteSchema>;
 
 export const nodeRoleLabels: Record<z.infer<typeof nodeRoleSchema>, string> = {
   controller: "Controller",
   relay: "Relay",
-  gateway: "Gateway",
+  gateway: "Public entry",
 };

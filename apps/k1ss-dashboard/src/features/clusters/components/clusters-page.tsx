@@ -1,3 +1,4 @@
+import { Alert, AlertDescription } from "@k1ss/components/alert";
 import { Badge } from "@k1ss/components/badge";
 import { Button } from "@k1ss/components/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@k1ss/components/card";
@@ -138,6 +139,14 @@ function ClusterCard({
         <p className="text-muted-foreground text-sm">Standard · K3s {cluster.version}</p>
       </CardHeader>
       <CardContent className="grid gap-3">
+        {!cluster.reservation.active && cluster.reservation.reason === "noWorker" && (
+          <Alert>
+            <AlertDescription>
+              Controller and gateway machines run applications because this cluster has no other
+              machine.
+            </AlertDescription>
+          </Alert>
+        )}
         <dl className="flex flex-wrap gap-4 text-xs">
           <div className="grid gap-1">
             <dt className="text-muted-foreground">Pods</dt>
