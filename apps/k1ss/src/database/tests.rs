@@ -130,7 +130,7 @@ async fn auth_migration_upgrades_and_rolls_back_an_existing_database() -> Result
         assert!(error.to_string().contains("constraint failed"), "{error}");
     }
 
-    Migrator::down(&database, Some(22)).await?;
+    Migrator::down(&database, Some(23)).await?;
     let settings: i64 = sqlx::query_scalar("SELECT count(*) FROM settings")
         .fetch_one(pool)
         .await?;
@@ -289,7 +289,7 @@ async fn role_migration_keeps_legacy_assignments_and_upgrades_controllers() -> R
             .await?;
     assert_eq!(legacy, ["control_plane", "worker"]);
 
-    Migrator::down(&database, Some(18)).await?;
+    Migrator::down(&database, Some(19)).await?;
     let restored: Vec<String> = sqlx::query_scalar("SELECT role FROM node_roles ORDER BY role")
         .fetch_all(pool)
         .await?;

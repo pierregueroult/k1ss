@@ -9,7 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, patch, post, put},
 };
 
 use sea_orm::{DatabaseTransaction, DbErr, TransactionTrait, prelude::DateTimeUtc};
@@ -29,6 +29,11 @@ pub(super) fn routes(state: AuthState) -> Router {
             "/nodes/{id}/public-addresses",
             patch(nodes::set_public_addresses),
         )
+        .route(
+            "/nodes/{id}/roles/{role}",
+            put(nodes::assign_role).delete(nodes::remove_role),
+        )
+        .route("/nodes/{id}/placement", patch(nodes::set_placement))
         .route("/enrollment-tokens", post(enrollment::issue))
         .route("/enroll", post(enrollment::enroll))
         .route("/nodes", get(nodes::list))

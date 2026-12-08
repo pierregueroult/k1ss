@@ -1,4 +1,5 @@
 use sea_orm::entity::prelude::*;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum)]
 #[sea_orm(rs_type = "String", db_type = "Text")]
@@ -9,6 +10,16 @@ pub enum NodeStatus {
     Online,
     #[sea_orm(string_value = "offline")]
     Offline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[sea_orm(rs_type = "String", db_type = "Text")]
+pub enum ApplicationPlacement {
+    #[sea_orm(string_value = "auto")]
+    Auto,
+    #[sea_orm(string_value = "allow")]
+    Allow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
@@ -27,6 +38,7 @@ pub struct Model {
     pub observed_ipv6: Option<String>,
     pub ipv4_override: Option<String>,
     pub ipv6_override: Option<String>,
+    pub application_placement: ApplicationPlacement,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

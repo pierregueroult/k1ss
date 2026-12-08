@@ -17,7 +17,7 @@ use super::{FleetError, Success, admin_transaction, now};
 use crate::{
     auth::{AuthError, normalize_name},
     database::entity::{
-        node,
+        node::{self, ApplicationPlacement},
         node_role::{self, NodeRole},
         site,
     },
@@ -38,6 +38,7 @@ struct NodeRow {
     observed_ipv6: Option<String>,
     ipv4_override: Option<String>,
     ipv6_override: Option<String>,
+    application_placement: ApplicationPlacement,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -85,6 +86,7 @@ pub(super) struct NodeBody {
     revoked: bool,
     public_ipv4: Option<PublicAddress<Ipv4Addr>>,
     public_ipv6: Option<PublicAddress<Ipv6Addr>>,
+    application_placement: ApplicationPlacement,
 }
 
 pub(super) async fn list(
@@ -101,7 +103,8 @@ pub(super) async fn read(database: &impl ConnectionTrait) -> Result<Vec<NodeBody
             DbBackend::Sqlite,
             "SELECT nodes.id, nodes.name, nodes.hostname, sites.id AS site_id, sites.name AS site,
                 node_network.address_slot, node_roles.role, nodes.revoked_at IS NOT NULL AS revoked,
-                nodes.observed_ipv4, nodes.observed_ipv6, nodes.ipv4_override, nodes.ipv6_override
+                nodes.observed_ipv4, nodes.observed_ipv6, nodes.ipv4_override, nodes.ipv6_override,
+                nodes.application_placement
          FROM nodes
          JOIN sites ON sites.id = nodes.site_id
          LEFT JOIN node_network ON node_network.node_id = nodes.id
@@ -129,6 +132,7 @@ pub(super) async fn read(database: &impl ConnectionTrait) -> Result<Vec<NodeBody
                 revoked: row.revoked,
                 public_ipv4: public_address(row.observed_ipv4, row.ipv4_override),
                 public_ipv6: public_address(row.observed_ipv6, row.ipv6_override),
+                application_placement: row.application_placement,
             });
         }
     }
@@ -228,6 +232,83 @@ pub(super) async fn set_public_addresses(
         return Err(FleetError::NotFound("Machine not found"));
     }
     write_overrides(&transaction, id, input.ipv4, input.ipv6).await?;
+    transaction.commit().await?;
+    Ok(Json(Success { success: true }))
+}
+
+pub(super) async fn assign_role(
+    State(state): State<AuthState>,
+    Path((id, role)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+) -> Result<Json<Success>, FleetError> {
+    change_gateway_role(&state, &headers, id, &role, true).await
+}
+
+pub(super) async fn remove_role(
+    State(state): State<AuthState>,
+    Path((id, role)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+) -> Result<Json<Success>, FleetError> {
+    change_gateway_role(&state, &headers, id, &role, false).await
+}
+
+/// Only the gateway role is assignable; the others are managed by the controller itself.
+async fn change_gateway_role(
+    state: &AuthState,
+    headers: &HeaderMap,
+    id: Uuid,
+    role: &str,
+    assigned: bool,
+) -> Result<Json<Success>, FleetError> {
+    if role != "gateway" {
+        return Err(FleetError::NotFound("Role not found"));
+    }
+    let transaction = admin_transaction(state, headers).await?;
+    let node = node::Entity::find_by_id(id)
+        .one(&transaction)
+        .await?
+        .ok_or(FleetError::NotFound("Machine not found"))?;
+    if node.revoked_at.is_some() {
+        return Err(FleetError::Conflict("Revoked machines cannot change roles"));
+    }
+    let sql = if assigned {
+        "INSERT INTO node_roles (node_id, role) VALUES (?, 'gateway') ON CONFLICT DO NOTHING"
+    } else {
+        "DELETE FROM node_roles WHERE node_id = ? AND role = 'gateway'"
+    };
+    transaction
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            sql,
+            [id.into()],
+        ))
+        .await?;
+    transaction.commit().await?;
+    Ok(Json(Success { success: true }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Placement {
+    placement: ApplicationPlacement,
+}
+
+pub(super) async fn set_placement(
+    State(state): State<AuthState>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Result<Json<Placement>, JsonRejection>,
+) -> Result<Json<Success>, FleetError> {
+    let input = input(body)?;
+    let transaction = admin_transaction(&state, &headers).await?;
+    let node = node::Entity::find_by_id(id)
+        .one(&transaction)
+        .await?
+        .ok_or(FleetError::NotFound("Machine not found"))?;
+    let mut node: node::ActiveModel = node.into();
+    node.application_placement = Set(input.placement);
+    node.updated_at = Set(now());
+    node.update(&transaction).await?;
     transaction.commit().await?;
     Ok(Json(Success { success: true }))
 }

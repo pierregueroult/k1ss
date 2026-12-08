@@ -552,3 +552,201 @@ async fn public_address_patch_rejects_private_address() -> Result<()> {
     assert!(nodes[0]["publicIpv4"].is_null());
     Ok(())
 }
+
+async fn insert_node(database: &DatabaseConnection, name: &str) -> Result<uuid::Uuid> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let node_id = uuid::Uuid::new_v4();
+    database
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO nodes (id, site_id, name, hostname, status, created_at, updated_at)
+             SELECT ?, id, ?, 'edge', 'pending', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+             FROM sites",
+            [node_id.into(), name.into()],
+        ))
+        .await?;
+    Ok(node_id)
+}
+
+async fn node_body(router: &Router, cookie: &str, name: &str) -> Result<Value> {
+    let (_, _, nodes) = send(
+        router,
+        Method::GET,
+        "/api/fleet/nodes",
+        Some(cookie),
+        None,
+        None,
+    )
+    .await?;
+    nodes
+        .as_array()
+        .and_then(|nodes| nodes.iter().find(|node| node["name"] == name))
+        .cloned()
+        .context("node missing from the list")
+}
+
+#[tokio::test]
+async fn gateway_role_toggle_is_idempotent() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (database, router) = owner_router(&directory).await?;
+    let (cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let node_id = insert_node(&database, "Edge").await?;
+    let path = format!("/api/fleet/nodes/{node_id}/roles/gateway");
+
+    for _ in 0..2 {
+        let (status, _, response) =
+            send(&router, Method::PUT, &path, Some(&cookie), None, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response, json!({"success": true}));
+    }
+    assert_eq!(
+        node_body(&router, &cookie, "Edge").await?["roles"],
+        json!(["gateway"])
+    );
+
+    for _ in 0..2 {
+        let (status, _, response) =
+            send(&router, Method::DELETE, &path, Some(&cookie), None, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response, json!({"success": true}));
+    }
+    assert_eq!(
+        node_body(&router, &cookie, "Edge").await?["roles"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn controller_role_is_not_assignable() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (database, router) = owner_router(&directory).await?;
+    let (cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let node_id = insert_node(&database, "Edge").await?;
+
+    for role in ["controller", "relay", "unknown"] {
+        let path = format!("/api/fleet/nodes/{node_id}/roles/{role}");
+        for method in [Method::PUT, Method::DELETE] {
+            let (status, _, _) = send(&router, method, &path, Some(&cookie), None, None).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{role}");
+        }
+    }
+    assert_eq!(
+        node_body(&router, &cookie, "Edge").await?["roles"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn member_cannot_change_roles_or_placement() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (database, router) = owner_router(&directory).await?;
+    let (owner_cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let node_id = insert_node(&database, "Edge").await?;
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        "/api/users",
+        Some(&owner_cookie),
+        None,
+        Some(json!({
+            "name": "Test", "email": "member@example.test",
+            "password": PASSWORD, "role": "member",
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let (member_cookie, _) = sign_in(&router, "member@example.test", PASSWORD).await?;
+
+    let roles = format!("/api/fleet/nodes/{node_id}/roles/gateway");
+    let placement = format!("/api/fleet/nodes/{node_id}/placement");
+    for (method, path, body) in [
+        (Method::PUT, &roles, None),
+        (Method::DELETE, &roles, None),
+        (
+            Method::PATCH,
+            &placement,
+            Some(json!({"placement": "allow"})),
+        ),
+    ] {
+        let (status, _, _) = send(&router, method, path, Some(&member_cookie), None, body).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let node = node_body(&router, &owner_cookie, "Edge").await?;
+    assert_eq!(node["roles"], json!([]));
+    assert_eq!(node["applicationPlacement"], "auto");
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoked_machine_rejects_role_change() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (database, router) = owner_router(&directory).await?;
+    let (cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let node_id = insert_node(&database, "Edge").await?;
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        &format!("/api/fleet/nodes/{node_id}/revoke"),
+        Some(&cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let path = format!("/api/fleet/nodes/{node_id}/roles/gateway");
+    for method in [Method::PUT, Method::DELETE] {
+        let (status, _, response) = send(&router, method, &path, Some(&cookie), None, None).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(response["message"], "Revoked machines cannot change roles");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn placement_patch_updates_the_machine_and_rejects_unknown_values() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (database, router) = owner_router(&directory).await?;
+    let (cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let node_id = insert_node(&database, "Edge").await?;
+    let path = format!("/api/fleet/nodes/{node_id}/placement");
+    let patch = |body| {
+        send(
+            &router,
+            Method::PATCH,
+            &path,
+            Some(&cookie),
+            None,
+            Some(body),
+        )
+    };
+
+    assert_eq!(
+        node_body(&router, &cookie, "Edge").await?["applicationPlacement"],
+        "auto"
+    );
+    let (status, _, _) = patch(json!({"placement": "allow"})).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        node_body(&router, &cookie, "Edge").await?["applicationPlacement"],
+        "allow"
+    );
+    let (status, _, _) = patch(json!({"placement": "deny"})).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = patch(json!({"placement": "auto", "extra": 1})).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = send(
+        &router,
+        Method::PATCH,
+        &format!("/api/fleet/nodes/{}/placement", uuid::Uuid::new_v4()),
+        Some(&cookie),
+        None,
+        Some(json!({"placement": "auto"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}

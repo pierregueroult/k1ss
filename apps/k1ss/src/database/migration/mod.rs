@@ -30,6 +30,7 @@ mod m20261206_000022_create_application_builds;
 
 mod m20261206_000023_record_application_layout;
 mod m20261209_000024_record_node_public_addresses;
+mod m20261209_000025_add_node_application_placement;
 
 use sea_orm_migration::prelude::*;
 
@@ -63,6 +64,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261206_000022_create_application_builds::Migration),
             Box::new(m20261206_000023_record_application_layout::Migration),
             Box::new(m20261209_000024_record_node_public_addresses::Migration),
+            Box::new(m20261209_000025_add_node_application_placement::Migration),
         ]
     }
 }
