@@ -13,15 +13,18 @@ The lab builds the dashboard, compiles k1ss in Linux, and starts the controller 
 
 Open **Delivery → Applications → Lab demo** and choose **Development**. The demo has two Nginx components, **Web** and **Stateful web**. It includes an internal endpoint named **Stateful HTTP**, an explicit connection from Web, a 1 GiB volume mounted at `/data`, and an environment-scoped test secret named **Demo message**. Subsequent runs preserve the existing application and its data, including renames. Deleting the seeded application leaves it deleted on later starts.
 
-| Command after `cargo run -p k1ss-lab --` | Purpose |
-| --- | --- |
-| `status` | Inspect both Lima instances |
-| `reload` | Rebuild and restart k1ss in the lab |
-| `shell` or `shell --agent` | Open the controller or agent VM |
-| `test` or `test --lifecycle` | Test forwarding and tunnel traffic, optionally restart and interface cleanup |
-| `k3s-up` and `k3s-test` | Provision Standard K3s and validate cross-node pod connectivity |
-| `down` | Stop the VM pair while retaining VM disks |
-| `destroy` | Delete the VM pair and its data |
+| Command after `cargo run -p k1ss-lab --` | Purpose                                                                                                                                                   |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `status`                                 | Inspect both Lima instances                                                                                                                               |
+| `reload`                                 | Rebuild and restart k1ss in the lab                                                                                                                       |
+| `shell` or `shell --agent`               | Open the controller or agent VM                                                                                                                           |
+| `test` or `test --lifecycle`             | Test forwarding and tunnel traffic, optionally restart and interface cleanup                                                                              |
+| `k3s-up` and `k3s-test`                  | Provision Standard K3s and validate cross-node pod connectivity                                                                                           |
+| `tls-test` or `tls-test --acme-down`     | Start a Pebble ACME server and check that the controller serves HTTPS with its certificate, or that a failure is reported when the ACME server is stopped |
+| `down`                                   | Stop the VM pair while retaining VM disks                                                                                                                 |
+| `destroy`                                | Delete the VM pair and its data                                                                                                                           |
+
+If the repository path makes the VM socket path too long, set `K1SS_LAB_LIMA_HOME` to a shorter directory such as `$HOME/.k1ss-lab` for every lab command.
 
 Run `bun run typecheck`, `bun run test`, and `bun run --filter k1ss-dashboard build` for dashboard changes. Run the full Rust checks on Linux, where the controller runtime is enabled.
 
