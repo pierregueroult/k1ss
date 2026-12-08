@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use std::{fs, process::Command};
+use std::{fs, net::Ipv4Addr, process::Command};
 
 use crate::lima::{AGENT, CONTROLLER, Lima};
 
@@ -76,19 +76,40 @@ fi"#,
 }
 
 fn configure(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
+    let endpoint = controller_address(lima, paths)?;
+    let source = read_config(lima, paths)?;
+    let updated = update_config(&source, endpoint)?;
+    if updated != source {
+        write_config(lima, paths, &updated)?;
+    }
+    Ok(())
+}
+
+pub(super) fn controller_address(lima: &Lima<'_>, paths: &Paths) -> Result<Ipv4Addr> {
+    resolve(lima, paths, "lima-k1ss-lab.internal.", "Controller")
+}
+
+pub(super) fn agent_address(lima: &Lima<'_>, paths: &Paths) -> Result<Ipv4Addr> {
+    resolve(lima, paths, "lima-k1ss-agent.internal.", "Agent")
+}
+
+fn resolve(lima: &Lima<'_>, paths: &Paths, host: &str, role: &str) -> Result<Ipv4Addr> {
     let endpoint = lima
         .shell(CONTROLLER, &paths.root)
-        .args(["getent", "ahostsv4", "lima-k1ss-lab.internal."])
+        .args(["getent", "ahostsv4", host])
         .output()?;
     ensure!(
         endpoint.status.success(),
-        "Failed to resolve the Controller address"
+        "Failed to resolve the {role} address"
     );
-    let endpoint: std::net::Ipv4Addr = std::str::from_utf8(&endpoint.stdout)?
+    Ok(std::str::from_utf8(&endpoint.stdout)?
         .split_whitespace()
         .next()
-        .context("The Controller address is missing")?
-        .parse()?;
+        .with_context(|| format!("The {role} address is missing"))?
+        .parse()?)
+}
+
+pub(super) fn read_config(lima: &Lima<'_>, paths: &Paths) -> Result<String> {
     let current = lima
         .shell(CONTROLLER, &paths.root)
         .args(["sudo", "-n", "cat", "/etc/k1ss/config.toml"])
@@ -97,31 +118,30 @@ fn configure(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
         current.status.success(),
         "Failed to read the Controller configuration"
     );
-    let source = std::str::from_utf8(&current.stdout)?;
-    let updated = update_config(source, endpoint)?;
-    if updated != source {
-        Lima::send(
-            lima.shell(CONTROLLER, &paths.root).args([
-                "sudo",
-                "-n",
-                "sh",
-                "-ec",
-                r#"umask 077
+    Ok(String::from_utf8(current.stdout)?)
+}
+
+pub(super) fn write_config(lima: &Lima<'_>, paths: &Paths, config: &str) -> Result<()> {
+    Lima::send(
+        lima.shell(CONTROLLER, &paths.root).args([
+            "sudo",
+            "-n",
+            "sh",
+            "-ec",
+            r#"umask 077
 staged=$(mktemp /etc/k1ss/.config.XXXXXXXX)
 trap 'rm -f "$staged"' EXIT
 cat > "$staged"
 sync "$staged"
 mv "$staged" /etc/k1ss/config.toml
 sync /etc/k1ss"#,
-            ]),
-            updated.as_bytes(),
-            "configure the Controller",
-        )?;
-    }
-    Ok(())
+        ]),
+        config.as_bytes(),
+        "configure the Controller",
+    )
 }
 
-fn update_config(source: &str, endpoint: std::net::Ipv4Addr) -> Result<String> {
+fn update_config(source: &str, endpoint: Ipv4Addr) -> Result<String> {
     let mut config: toml_edit::DocumentMut = source.parse().context("Invalid Controller TOML")?;
     for section in ["server", "wireguard"] {
         if config.get(section).is_none() {

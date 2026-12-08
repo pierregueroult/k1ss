@@ -37,6 +37,16 @@ pub(crate) enum Commands {
     K3sUp,
     #[command(about = "Check lab Kubernetes readiness and cross-node pod traffic")]
     K3sTest,
+    #[command(
+        about = "Check that the Controller obtains an HTTPS certificate from a lab ACME server"
+    )]
+    TlsTest {
+        #[arg(
+            long,
+            help = "Stop the ACME server first and check that the failure is reported"
+        )]
+        acme_down: bool,
+    },
     #[command(about = "Delete both VMs and their data")]
     Destroy,
 }
