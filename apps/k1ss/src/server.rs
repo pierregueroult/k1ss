@@ -78,6 +78,7 @@ pub(crate) async fn run(
     };
     let mut metrics = None;
     let mut clusters = None;
+    let mut build_material = None;
     let network = if let Some(config) = wireguard {
         let directory = std::path::Path::new(crate::path::DATA_DIR);
         let (mut controller, peer) =
@@ -89,6 +90,12 @@ pub(crate) async fn run(
             .await
             .map_err(ServerError::Network)?;
         routers = routers.extension(peer);
+        // The root provisioner on this host installs the registry from this
+        // material once it exists, see `builds::registry_service::ensure`.
+        build_material = Some(tokio::spawn(crate::builds::registry_service::keep_trying(
+            "create the build material",
+            crate::builds::registry_service::prepare,
+        )));
         let listener = crate::metrics::transport::listener()
             .map_err(|error| ServerError::Network(error.into()))?;
         metrics = Some(tokio::spawn(crate::metrics::transport::controller(
@@ -159,6 +166,10 @@ pub(crate) async fn run(
     if let Some(clusters) = clusters {
         clusters.abort();
         let _ = clusters.await;
+    }
+    if let Some(build_material) = build_material {
+        build_material.abort();
+        let _ = build_material.await;
     }
     if let Some(metrics) = metrics {
         metrics.abort();

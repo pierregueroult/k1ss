@@ -158,6 +158,12 @@ async fn serve(
 
 #[tokio::main(flavor = "current_thread")]
 pub(crate) async fn local_agent() -> Result<()> {
+    // This root service runs on the controller host after k1ss.service, so
+    // after the WireGuard interface the registry listens on.
+    tokio::spawn(crate::builds::registry_service::keep_trying(
+        "install the private registry",
+        crate::builds::registry_service::ensure,
+    ));
     agent(true, Some("k1ss.service".to_owned())).await;
     Ok(())
 }

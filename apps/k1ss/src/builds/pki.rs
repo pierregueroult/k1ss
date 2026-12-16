@@ -39,6 +39,10 @@ pub(crate) struct Authority {
 
 pub(crate) enum San {
     Ip(IpAddr),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the BuildKit certificates use DNS names")
+    )]
     Dns(String),
 }
 

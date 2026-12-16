@@ -6,7 +6,6 @@ mod auth;
 #[cfg(any(target_os = "linux", test))]
 mod bootstrap;
 #[cfg(target_os = "linux")]
-#[expect(dead_code)]
 mod builds;
 mod cli;
 #[cfg(target_os = "linux")]
