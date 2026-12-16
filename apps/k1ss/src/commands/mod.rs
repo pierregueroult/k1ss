@@ -47,6 +47,8 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
             dedicated,
             wireguard_unit: wireguard_unit.as_deref(),
             token: None,
+            registry: None,
+            restart: false,
         }),
         Commands::WaitK3sInterface { address } => {
             crate::clusters::node::wait_for_interface(address)

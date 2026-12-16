@@ -139,7 +139,12 @@ impl Credentials {
             let json = serde_json::to_vec(&credentials)?;
             write_atomically(directory, &path, &json, true)?;
         }
-        let bytes = read_private(&path, "registry credentials")?;
+        Self::load(directory)
+    }
+
+    /// Reads the accounts created by [`Self::load_or_create`] without creating them.
+    pub(crate) fn load(directory: &Path) -> Result<Self> {
+        let bytes = read_private(&directory.join(CREDENTIALS), "registry credentials")?;
         serde_json::from_slice(&bytes).context("Invalid registry credentials file")
     }
 
@@ -152,6 +157,18 @@ impl Credentials {
             self.push_user, self.pull_user
         ))
     }
+}
+
+/// Reads the CA certificate created by [`Authority::load_or_create`] without
+/// creating it or touching its key.
+pub(crate) fn read_ca_pem(directory: &Path) -> Result<String> {
+    let pem = fs::read_to_string(directory.join(CA_CERT))
+        .context("The build CA certificate is unavailable")?;
+    let (_, parsed) = parse_x509_pem(pem.as_bytes()).context("Invalid build CA certificate")?;
+    parsed
+        .parse_x509()
+        .context("Invalid build CA certificate")?;
+    Ok(pem)
 }
 
 fn ca_params() -> Result<CertificateParams> {
@@ -350,6 +367,19 @@ mod tests {
             let metadata = std::fs::metadata(directory.path().join(name))?;
             assert_eq!(metadata.mode() & 0o777, 0o600, "{name}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_loaders_never_create_the_material() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        assert!(read_ca_pem(directory.path()).is_err());
+        assert!(Credentials::load(directory.path()).is_err());
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
+        let authority = Authority::load_or_create(directory.path())?;
+        let created = Credentials::load_or_create(directory.path())?;
+        assert_eq!(read_ca_pem(directory.path())?, authority.ca_pem());
+        assert!(Credentials::load(directory.path())? == created);
         Ok(())
     }
 

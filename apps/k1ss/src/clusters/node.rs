@@ -12,13 +12,28 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
 
 use super::distribution;
-use crate::network::INTERFACE;
+use crate::{
+    builds::registry_service::{self, RegistryAccess, write_if_changed},
+    network::{CONTROLLER_ADDRESS, INTERFACE},
+};
 
 const CONFIG_DIR: &str = "/etc/k1ss/k3s";
 pub(crate) const DATA_DIR: &str = "/var/lib/k1ss-k3s";
 pub(super) const KUBECONFIG: &str = "/etc/k1ss/k3s/admin.yaml";
 const UNIT_PATH: &str = "/etc/systemd/system/k1ss-k3s.service";
 const UNIT: &str = "k1ss-k3s.service";
+// K3s refuses to provision over /etc/rancher/k3s, so the registry files live
+// beside the k1ss K3s configuration.
+const REGISTRIES: &str = "/etc/k1ss/k3s/registries.yaml";
+const REGISTRY_CA: &str = "/etc/k1ss/k3s/registry-ca.pem";
+const BUILDKIT_SYSCTL_PATH: &str = "/etc/sysctl.d/90-k1ss-buildkit.conf";
+// Rootless BuildKit needs unprivileged user namespaces (moby/buildkit
+// docs/rootless.md). The AppArmor line is written only when the kernel has the
+// key: procps `sysctl -p` exits 1 on a missing key even with the `-` prefix.
+const APPARMOR_USERNS: &str = "-kernel.apparmor_restrict_unprivileged_userns = 0\n";
+const APPARMOR_USERNS_PROC: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+const MAX_USER_NAMESPACES: u64 = 63359;
+const MAX_USER_NAMESPACES_PROC: &str = "/proc/sys/user/max_user_namespaces";
 
 #[derive(Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -27,6 +42,8 @@ struct Common<'a> {
     data_dir: &'a str,
     flannel_iface: &'a str,
     kube_proxy_arg: [&'a str; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    private_registry: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -68,6 +85,10 @@ pub(crate) struct Provision<'a> {
     pub(crate) dedicated: bool,
     pub(crate) wireguard_unit: Option<&'a str>,
     pub(crate) token: Option<&'a str>,
+    pub(crate) registry: Option<&'a RegistryAccess>,
+    /// Restarts K3s even when this run changed nothing, so that files written
+    /// by an earlier run that failed before the restart take effect.
+    pub(crate) restart: bool,
 }
 
 pub(crate) fn provision(input: Provision<'_>) -> Result<()> {
@@ -80,6 +101,8 @@ pub(crate) fn provision(input: Provision<'_>) -> Result<()> {
         dedicated,
         wireguard_unit,
         token: supplied_token,
+        registry,
+        restart,
     } = input;
     if let Some(unit) = wireguard_unit {
         ensure!(
@@ -150,11 +173,25 @@ pub(crate) fn provision(input: Provision<'_>) -> Result<()> {
     }
 
     let binary = distribution::stage(Path::new(crate::path::CACHE_DIR))?;
+    let registry_changed = match registry {
+        Some(access) => {
+            let registries = registries_yaml(access)?;
+            let ca_changed =
+                write_if_changed(Path::new(REGISTRY_CA), access.ca_pem.as_bytes(), 0o644)?;
+            ca_changed | write_if_changed(Path::new(REGISTRIES), &registries, 0o600)?
+        }
+        None => false,
+    };
+    // The controller host never runs the builder.
+    if address != CONTROLLER_ADDRESS {
+        allow_rootless_buildkit();
+    }
     let common = Common {
         node_ip: address,
         data_dir: DATA_DIR,
         flannel_iface: INTERFACE,
         kube_proxy_arg: ["nodeport-addresses=10.77.0.0/16"],
+        private_registry: registry.map(|_| REGISTRIES),
     };
     let token_file = config.join("agent-token");
     let token_path = token_file.to_str().context("Invalid token file path")?;
@@ -216,14 +253,7 @@ pub(crate) fn provision(input: Provision<'_>) -> Result<()> {
         })?
     };
     let settings_path = config.join("config.yaml");
-    let config_changed = match fs::read(&settings_path) {
-        Ok(previous) => previous != settings,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-        Err(error) => return Err(error.into()),
-    };
-    if config_changed {
-        write_file(&settings_path, &settings, 0o600)?;
-    }
+    let config_changed = write_if_changed(&settings_path, &settings, 0o600)? | registry_changed;
 
     let dependency = wireguard_unit.map_or_else(String::new, |unit| {
         format!("Requires={unit}\nAfter={unit}\nPartOf={unit}\n")
@@ -252,13 +282,152 @@ pub(crate) fn provision(input: Provision<'_>) -> Result<()> {
     }
     systemctl(&["enable", UNIT])?;
     systemctl(&[
-        if unit_changed || config_changed {
+        if unit_changed || config_changed || restart {
             "restart"
         } else {
             "start"
         },
         UNIT,
     ])
+}
+
+/// Tells whether this machine holds a K3s membership for `cluster`.
+pub(crate) fn member_of(cluster: uuid::Uuid) -> bool {
+    member_of_in(Path::new(CONFIG_DIR), cluster)
+}
+
+fn member_of_in(config: &Path, cluster: uuid::Uuid) -> bool {
+    fs::read_to_string(config.join("membership"))
+        .is_ok_and(|membership| membership.lines().next() == Some(cluster.to_string().as_str()))
+}
+
+/// Tells whether a provisioned node still lacks the current registry files,
+/// for instance because it was provisioned before the registry existed.
+/// A machine without a K3s membership is never outdated.
+pub(crate) fn registry_outdated(access: &RegistryAccess) -> bool {
+    registry_outdated_in(Path::new(CONFIG_DIR), access)
+}
+
+fn registry_outdated_in(config: &Path, access: &RegistryAccess) -> bool {
+    if !config.join("membership").is_file() {
+        return false;
+    }
+    let file = |path: &str| config.join(Path::new(path).file_name().unwrap_or_default());
+    let holds =
+        |path: &str, expected: &[u8]| fs::read(file(path)).is_ok_and(|bytes| bytes == expected);
+    let configured = fs::read(config.join("config.yaml"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|settings| settings["private-registry"] == REGISTRIES);
+    !(configured
+        && holds(REGISTRY_CA, access.ca_pem.as_bytes())
+        && registries_yaml(access).is_ok_and(|rendered| holds(REGISTRIES, &rendered)))
+}
+
+#[derive(Serialize)]
+struct Registries<'a> {
+    configs: std::collections::BTreeMap<&'a str, RegistryConfig<'a>>,
+}
+
+#[derive(Serialize)]
+struct RegistryConfig<'a> {
+    auth: RegistryAuth<'a>,
+    tls: RegistryTls<'a>,
+}
+
+#[derive(Serialize)]
+struct RegistryAuth<'a> {
+    username: &'a str,
+    password: &'a str,
+}
+
+#[derive(Serialize)]
+struct RegistryTls<'a> {
+    ca_file: &'a str,
+}
+
+/// Renders the K3s registries file as JSON, which YAML parsers accept, so that
+/// no value can change its structure. It has no `mirrors`: only references to
+/// the k1ss registry use these credentials, other registries keep their defaults.
+fn registries_yaml(access: &RegistryAccess) -> Result<Vec<u8>> {
+    ensure!(
+        access.address == registry_service::ADDRESS,
+        "Unexpected private registry address"
+    );
+    ensure!(
+        access.ca_pem.starts_with("-----BEGIN CERTIFICATE-----"),
+        "Invalid private registry CA"
+    );
+    let entry = RegistryConfig {
+        auth: RegistryAuth {
+            username: &access.username,
+            password: &access.password,
+        },
+        tls: RegistryTls {
+            ca_file: REGISTRY_CA,
+        },
+    };
+    Ok(serde_json::to_vec_pretty(&Registries {
+        configs: [(registry_service::ADDRESS, entry)].into(),
+    })?)
+}
+
+/// Renders the BuildKit sysctl file. It never lowers a higher namespace limit.
+fn buildkit_sysctl(apparmor: bool, current_max: Option<u64>) -> String {
+    let mut contents = if apparmor {
+        APPARMOR_USERNS.to_owned()
+    } else {
+        String::new()
+    };
+    if current_max.is_none_or(|current| current < MAX_USER_NAMESPACES) {
+        contents.push_str(&format!(
+            "user.max_user_namespaces = {MAX_USER_NAMESPACES}\n"
+        ));
+    }
+    contents
+}
+
+fn read_proc(path: &str) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// Tells whether the kernel already allows rootless BuildKit. A kernel without
+/// the AppArmor key has no such restriction.
+pub(crate) fn buildkit_sysctl_applied() -> bool {
+    read_proc(APPARMOR_USERNS_PROC).is_none_or(|value| value == 0)
+        && read_proc(MAX_USER_NAMESPACES_PROC).is_some_and(|value| value >= MAX_USER_NAMESPACES)
+}
+
+/// Writes and applies the BuildKit sysctl file. A failure is only logged: it
+/// must neither block K3s nor make an installed node provision again.
+pub(crate) fn allow_rootless_buildkit() {
+    allow_rootless_buildkit_with(
+        Path::new(BUILDKIT_SYSCTL_PATH),
+        Path::new(APPARMOR_USERNS_PROC).exists(),
+        read_proc(MAX_USER_NAMESPACES_PROC),
+        |path| {
+            let status = Command::new("sysctl").arg("-p").arg(path).status()?;
+            ensure!(status.success(), "sysctl -p failed ({status})");
+            Ok(())
+        },
+    );
+}
+
+fn allow_rootless_buildkit_with(
+    path: &Path,
+    apparmor: bool,
+    current_max: Option<u64>,
+    apply: impl FnOnce(&Path) -> Result<()>,
+) {
+    let result = write_if_changed(
+        path,
+        buildkit_sysctl(apparmor, current_max).as_bytes(),
+        0o644,
+    )
+    .and_then(|_| apply(path));
+    if let Err(error) = result {
+        eprintln!("Could not allow rootless BuildKit user namespaces: {error:#}");
+    }
 }
 
 fn node_lock() -> io::Result<File> {
@@ -495,6 +664,147 @@ mod tests {
         assert!(!config.exists());
         assert_eq!(fs::read(root.join("destroy"))?, b"receipt");
         assert_eq!(fs::read(external.join("volume"))?, b"keep");
+        Ok(())
+    }
+
+    fn access() -> RegistryAccess {
+        RegistryAccess {
+            address: "10.77.0.1:5000".into(),
+            ca_pem: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".into(),
+            username: "k1ss-pull".into(),
+            password: "secret\"value".into(),
+        }
+    }
+
+    #[test]
+    fn registries_yaml_trusts_only_the_k1ss_registry() -> Result<()> {
+        let rendered: serde_json::Value = serde_json::from_slice(&registries_yaml(&access())?)?;
+        let root = rendered.as_object().expect("registries object");
+        assert_eq!(root.keys().collect::<Vec<_>>(), ["configs"]);
+        let configs = rendered["configs"].as_object().expect("configs");
+        assert_eq!(configs.keys().collect::<Vec<_>>(), ["10.77.0.1:5000"]);
+        let entry = &configs["10.77.0.1:5000"];
+        assert_eq!(entry["auth"]["username"], "k1ss-pull");
+        assert_eq!(entry["auth"]["password"], "secret\"value");
+        assert_eq!(entry["tls"]["ca_file"], "/etc/k1ss/k3s/registry-ca.pem");
+        assert!(rendered.get("mirrors").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn registry_access_is_validated() {
+        let mut wrong_address = access();
+        wrong_address.address = "10.77.0.2:5000".into();
+        assert!(registries_yaml(&wrong_address).is_err());
+        let mut not_a_certificate = access();
+        not_a_certificate.ca_pem = "nope".into();
+        assert!(registries_yaml(&not_a_certificate).is_err());
+    }
+
+    #[test]
+    fn k3s_config_points_at_the_private_registry_file() -> Result<()> {
+        let agent = Agent {
+            common: Common {
+                node_ip: Ipv4Addr::new(10, 77, 0, 2),
+                data_dir: DATA_DIR,
+                flannel_iface: INTERFACE,
+                kube_proxy_arg: ["nodeport-addresses=10.77.0.0/16"],
+                private_registry: Some(REGISTRIES),
+            },
+            server: "https://10.77.0.1:6443".into(),
+            token_file: "/etc/k1ss/k3s/agent-token",
+        };
+        let rendered: serde_json::Value = serde_json::to_value(&agent)?;
+        assert_eq!(
+            rendered["private-registry"],
+            "/etc/k1ss/k3s/registries.yaml"
+        );
+        let without = Common {
+            private_registry: None,
+            ..agent.common
+        };
+        assert!(
+            serde_json::to_value(&without)?
+                .get("private-registry")
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn buildkit_sysctl_allows_rootless_user_namespaces() {
+        let full =
+            "-kernel.apparmor_restrict_unprivileged_userns = 0\nuser.max_user_namespaces = 63359\n";
+        assert_eq!(buildkit_sysctl(true, Some(15333)), full);
+        assert_eq!(buildkit_sysctl(true, None), full);
+        assert_eq!(
+            buildkit_sysctl(true, Some(63359)),
+            "-kernel.apparmor_restrict_unprivileged_userns = 0\n"
+        );
+        assert_eq!(
+            buildkit_sysctl(true, Some(1_000_000)),
+            "-kernel.apparmor_restrict_unprivileged_userns = 0\n"
+        );
+        assert_eq!(
+            buildkit_sysctl(false, Some(15333)),
+            "user.max_user_namespaces = 63359\n"
+        );
+        assert_eq!(buildkit_sysctl(false, Some(63359)), "");
+    }
+
+    #[test]
+    fn failing_sysctl_apply_is_not_fatal() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("90-k1ss-buildkit.conf");
+        let mut applied = None;
+        allow_rootless_buildkit_with(&path, true, Some(100), |file| {
+            applied = Some(file.to_owned());
+            anyhow::bail!("unrelated sysctl failure")
+        });
+        assert_eq!(applied.as_deref(), Some(path.as_path()));
+        assert_eq!(fs::read_to_string(&path)?, buildkit_sysctl(true, Some(100)));
+        Ok(())
+    }
+
+    #[test]
+    fn registry_outdated_never_claims_an_unprovisioned_machine() -> Result<()> {
+        let config = tempfile::tempdir()?;
+        assert!(!registry_outdated_in(config.path(), &access()));
+        assert!(!member_of_in(config.path(), uuid::Uuid::nil()));
+        Ok(())
+    }
+
+    #[test]
+    fn registry_outdated_until_files_and_config_match() -> Result<()> {
+        let config = tempfile::tempdir()?;
+        let cluster = uuid::Uuid::new_v4();
+        fs::write(
+            config.path().join("membership"),
+            format!("{cluster}\nagent\n"),
+        )?;
+        assert!(member_of_in(config.path(), cluster));
+        assert!(!member_of_in(config.path(), uuid::Uuid::new_v4()));
+        let access = access();
+        assert!(registry_outdated_in(config.path(), &access));
+        fs::write(config.path().join("registry-ca.pem"), &access.ca_pem)?;
+        fs::write(
+            config.path().join("registries.yaml"),
+            registries_yaml(&access)?,
+        )?;
+        // A string mention is not the key.
+        fs::write(
+            config.path().join("config.yaml"),
+            br#"{"node-ip": "private-registry"}"#,
+        )?;
+        assert!(registry_outdated_in(config.path(), &access));
+        fs::write(
+            config.path().join("config.yaml"),
+            br#"{"private-registry": "/etc/k1ss/k3s/registries.yaml"}"#,
+        )?;
+        assert!(!registry_outdated_in(config.path(), &access));
+        let mut rotated = access;
+        rotated.password = "rotated".into();
+        assert!(registry_outdated_in(config.path(), &rotated));
         Ok(())
     }
 

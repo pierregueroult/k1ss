@@ -122,6 +122,25 @@ async fn serve(
                 eprintln!("Cluster state reconciliation failed: {error:#}");
                 error
             })?;
+        if let Some(job) = job.as_mut().filter(|job| job.deletion.is_none()) {
+            let access = tokio::task::spawn_blocking(|| {
+                crate::builds::registry_service::pull_access(std::path::Path::new(
+                    crate::path::DATA_DIR,
+                ))
+            })
+            .await?;
+            match access {
+                Ok(access) => job.registry = Some(access),
+                // A new node without the registry credentials would start K3s
+                // unable to pull built images, so it gets no job until they exist.
+                Err(error) if !job.installed => {
+                    eprintln!("Cluster provisioning waits for the private registry: {error:#}");
+                    return Err(error);
+                }
+                // An installed node keeps running and converges at a later poll.
+                Err(_) => {}
+            }
+        }
         if let Some(job) = job
             .as_mut()
             .filter(|job| job.server.is_none() && job.installed && job.deletion.is_none())
@@ -232,6 +251,13 @@ async fn agent(local: bool, wireguard_unit: Option<String>) {
     }
 }
 
+/// Tells whether an installed node may be brought up to date in place. Never
+/// while it is retired or deleted, nor on a machine that is not a member of
+/// the cluster, so that convergence cannot provision a node again.
+fn converges(job: &Job, member: bool) -> bool {
+    job.installed && member && job.retirement.is_none() && job.deletion.is_none()
+}
+
 fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
     ensure!(
         job.version == distribution::VERSION,
@@ -256,8 +282,10 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             deployment: None,
         }));
     }
-    if !job.installed {
-        node::provision(node::Provision {
+    let converging = converges(&job, node::member_of(job.cluster));
+    let outdated = converging && job.registry.as_ref().is_some_and(node::registry_outdated);
+    if !job.installed || outdated {
+        let provisioned = node::provision(node::Provision {
             cluster: job.cluster,
             address: job.address,
             server: job.server,
@@ -266,7 +294,20 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             dedicated: job.dedicated,
             wireguard_unit,
             token: job.token.as_deref(),
-        })?;
+            registry: job.registry.as_ref(),
+            restart: outdated,
+        });
+        match provisioned {
+            Ok(()) => {}
+            Err(error) if !job.installed => return Err(error),
+            // A running node keeps serving its other operations meanwhile.
+            Err(error) => {
+                eprintln!("K3s Agent could not update the private registry access: {error:#}")
+            }
+        }
+    }
+    if converging && job.address != CONTROLLER_ADDRESS && !node::buildkit_sysctl_applied() {
+        node::allow_rootless_buildkit();
     }
     let retirement = job.retirement.map(|action| {
         super::retirement::execute(job.address, job.cluster, job.server.is_none(), action)
@@ -383,4 +424,43 @@ async fn write(socket: &mut (impl AsyncWrite + Unpin), value: &impl Serialize) -
     socket.write_u32(payload.len() as u32).await?;
     socket.write_all(&payload).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn installed_job() -> Result<Job> {
+        Ok(serde_json::from_str(
+            r#"{"cluster":"7f1d3c2a-4b5e-4c6d-8e9f-0a1b2c3d4e5f","version":"v1.35.11+k3s1",
+                "address":"10.77.0.2","server":"10.77.0.1","pod_cidr":"10.42.0.0/16",
+                "service_cidr":"10.43.0.0/16","dedicated":false,"token":null,"installed":true}"#,
+        )?)
+    }
+
+    #[test]
+    fn only_installed_members_outside_retirement_and_deletion_converge() -> Result<()> {
+        let job = installed_job()?;
+        assert!(converges(&job, true));
+        assert!(!converges(&job, false));
+
+        let mut new = installed_job()?;
+        new.installed = false;
+        assert!(!converges(&new, true));
+
+        let mut deleted = installed_job()?;
+        deleted.deletion = Some(super::super::deletion::Mode::Destroy);
+        assert!(!converges(&deleted, true));
+
+        let mut retiring = installed_job()?;
+        retiring.retirement = Some(serde_json::from_value(serde_json::json!({
+            "id": "0b6f2f0e-8c1a-4d2b-9e3f-1a2b3c4d5e6f",
+            "stage": "drain",
+            "name": "worker",
+            "uid": "uid",
+            "allow_empty_dir": false
+        }))?);
+        assert!(!converges(&retiring, true));
+        Ok(())
+    }
 }

@@ -103,6 +103,10 @@ pub(super) struct Job {
     pub(super) deployment: Option<crate::applications::deployment::Job>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) reservations: Vec<(Ipv4Addr, bool)>,
+    /// Filled in by the transport, so that nodes installed before the
+    /// registry existed converge too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) registry: Option<crate::builds::registry_service::RegistryAccess>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -414,6 +418,7 @@ pub(super) async fn poll(
             deletion: Some(mode),
             deployment: None,
             reservations: Vec::new(),
+            registry: None,
         }));
     }
     let mut phase = row.phase.as_str();
@@ -551,6 +556,7 @@ pub(super) async fn poll(
         deletion: None,
         deployment,
         reservations,
+        registry: None,
     }))
 }
 
@@ -590,6 +596,18 @@ mod tests {
     use super::*;
     use crate::clusters::deletion;
     use crate::database::entity::{node, site};
+
+    #[test]
+    fn job_without_registry_still_parses() -> Result<()> {
+        let job: Job = serde_json::from_str(
+            r#"{"cluster":"7f1d3c2a-4b5e-4c6d-8e9f-0a1b2c3d4e5f","version":"v1.35.11+k3s1",
+                "address":"10.77.0.2","server":"10.77.0.1","pod_cidr":"10.42.0.0/16",
+                "service_cidr":"10.43.0.0/16","dedicated":false,"token":null,"installed":false}"#,
+        )?;
+        assert!(job.registry.is_none());
+        assert!(!serde_json::to_string(&job)?.contains("registry"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn reservations_and_agent_progress_survive_reopening_the_database() -> Result<()> {

@@ -16,11 +16,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use x509_parser::{extensions::GeneralName, pem::parse_x509_pem};
 
 use super::{
-    pki::{Authority, Credentials, San},
+    pki::{self, Authority, Credentials, San},
     tools::{self, Tool},
 };
 use crate::network::CONTROLLER_ADDRESS;
@@ -47,6 +48,31 @@ pub(crate) fn prepare(data: &Path) -> Result<()> {
     Authority::load_or_create(&directory)?;
     Credentials::load_or_create(&directory)?;
     Ok(())
+}
+
+/// What a K3s node needs to trust and authenticate to the registry.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RegistryAccess {
+    pub(crate) address: String,
+    pub(crate) ca_pem: String,
+    pub(crate) username: String,
+    pub(crate) password: String,
+}
+
+/// Reads the CA and the pull account for K3s nodes. Never creates the build
+/// material: until [`prepare`] has run, the caller gets an error and retries.
+pub(crate) fn pull_access(data: &Path) -> Result<RegistryAccess> {
+    let build = build_dir(data);
+    let not_ready = "The controller has not created the build material yet";
+    let ca_pem = pki::read_ca_pem(&build).context(not_ready)?;
+    let credentials = Credentials::load(&build).context(not_ready)?;
+    Ok(RegistryAccess {
+        address: ADDRESS.to_owned(),
+        ca_pem,
+        username: credentials.pull_user,
+        password: credentials.pull_password,
+    })
 }
 
 /// Writes the registry configuration, certificate, htpasswd file and systemd
@@ -254,7 +280,9 @@ fn htpasswd_matches(existing: &str, credentials: &Credentials) -> bool {
 
 /// Atomically replaces `path` when its content differs and enforces `mode`.
 /// Returns whether the content changed.
-fn write_if_changed(path: &Path, contents: &[u8], mode: u32) -> Result<bool> {
+/// Writes `contents` unless the file already holds them, enforces `mode` either
+/// way, and tells whether the contents changed.
+pub(crate) fn write_if_changed(path: &Path, contents: &[u8], mode: u32) -> Result<bool> {
     match fs::read(path) {
         Ok(previous) if previous == contents => {
             fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
@@ -292,6 +320,21 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
+
+    #[test]
+    fn pull_access_waits_for_the_build_material() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        assert!(pull_access(data.path()).is_err());
+        assert!(!build_dir(data.path()).exists());
+        prepare(data.path())?;
+        let access = pull_access(data.path())?;
+        let credentials = Credentials::load(&build_dir(data.path()))?;
+        assert_eq!(access.address, ADDRESS);
+        assert_eq!(access.username, "k1ss-pull");
+        assert_eq!(access.password, credentials.pull_password);
+        assert!(access.ca_pem.starts_with("-----BEGIN CERTIFICATE-----"));
+        Ok(())
+    }
 
     #[test]
     fn config_listens_only_on_the_wireguard_address() {
