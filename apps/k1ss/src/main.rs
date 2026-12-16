@@ -5,6 +5,9 @@ mod auth;
 
 #[cfg(any(target_os = "linux", test))]
 mod bootstrap;
+#[cfg(target_os = "linux")]
+#[expect(dead_code)]
+mod builds;
 mod cli;
 #[cfg(target_os = "linux")]
 mod clusters;
@@ -13,6 +16,8 @@ mod commands;
 mod config;
 #[cfg(target_os = "linux")]
 mod database;
+#[cfg(target_os = "linux")]
+mod download;
 #[cfg(target_os = "linux")]
 mod enrollment;
 #[cfg(any(target_os = "linux", test))]
