@@ -109,6 +109,8 @@ pub(crate) async fn run(
                 routers = routers.extension(broker.clone());
                 let observations = crate::applications::observability::Broker::default();
                 routers = routers.extension(observations.clone());
+                let builders = crate::builds::builder::Builders::default();
+                routers = routers.extension(builders.clone());
                 routers = routers.extension(crate::clusters::transport::ProvisioningAvailable);
                 clusters = Some(tokio::spawn(crate::clusters::transport::controller(
                     tcp,
@@ -116,6 +118,7 @@ pub(crate) async fn run(
                     database.clone(),
                     broker,
                     observations,
+                    builders,
                 )));
             }
             Err(error) => eprintln!("Cluster provisioning is unavailable: {error:#}"),

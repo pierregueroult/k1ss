@@ -21,7 +21,10 @@ use super::{
     distribution, node, reservation,
     state::{self, Job, Report},
 };
-use crate::{applications::observability, network::CONTROLLER_ADDRESS, path::RUNTIME_DIR};
+use crate::{
+    applications::observability, builds::builder::Builders, network::CONTROLLER_ADDRESS,
+    path::RUNTIME_DIR,
+};
 
 const ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(CONTROLLER_ADDRESS), 5479);
 const DEADLINE: Duration = Duration::from_secs(8);
@@ -63,6 +66,7 @@ pub(crate) async fn controller(
     database: DatabaseConnection,
     broker: Broker,
     observations: observability::Broker,
+    builders: Builders,
 ) {
     let mut connections = JoinSet::new();
     loop {
@@ -74,7 +78,7 @@ pub(crate) async fn controller(
                         let IpAddr::V4(address) = source.ip() else { continue };
                         let Some(slot) = state::address_slot(address).filter(|slot| *slot > 1) else { continue };
                         let database = database.clone();
-                        connections.spawn(serve(socket, database, slot, broker.clone(), observations.clone()));
+                        connections.spawn(serve(socket, database, slot, broker.clone(), observations.clone(), builders.clone()));
                     }
                     Err(error) => {
                         eprintln!("Cluster listener failed: {error}");
@@ -85,7 +89,7 @@ pub(crate) async fn controller(
             accepted = unix.accept(), if connections.len() < MAX_CONNECTIONS => {
                 match accepted {
                     Ok((socket, _)) if socket.peer_cred().is_ok_and(|credentials| credentials.uid() == 0) => {
-                        connections.spawn(serve(socket, database.clone(), 1, broker.clone(), observations.clone()));
+                        connections.spawn(serve(socket, database.clone(), 1, broker.clone(), observations.clone(), builders.clone()));
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -104,6 +108,7 @@ async fn serve(
     slot: u16,
     broker: Broker,
     observations: observability::Broker,
+    builders: Builders,
 ) {
     let _ = timeout(DEADLINE, async {
         let mut report = read::<Option<Report>>(&mut socket).await?;
@@ -116,6 +121,9 @@ async fn serve(
                 .take()
                 .map(|export| (report.cluster, export))
         });
+        let builder = report
+            .as_mut()
+            .and_then(|report| report.builder.take().map(|value| (report.cluster, value)));
         let mut job = state::poll(&database, slot, report)
             .await
             .map_err(|error| {
@@ -161,6 +169,17 @@ async fn serve(
                     )
                     .await;
             }
+            // Every poll of the server Agent reconciles the builder, so that
+            // the cluster view reports it and a build finds it installed.
+            job.builder = crate::builds::builder::plan(
+                &database,
+                &builders,
+                job.cluster,
+                builder
+                    .filter(|(cluster, _)| *cluster == job.cluster)
+                    .map(|(_, value)| value),
+            )
+            .await;
             job.export = broker
                 .pending(
                     job.cluster,
@@ -244,6 +263,7 @@ async fn agent(local: bool, wireguard_unit: Option<String>) {
                     retirement: None,
                     deleted: None,
                     deployment: None,
+                    builder: None,
                 });
             }
             Err(error) => eprintln!("K3s Agent worker failed: {error}"),
@@ -280,6 +300,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             retirement: None,
             deleted: Some(result.is_ok()),
             deployment: None,
+            builder: None,
         }));
     }
     let converging = converges(&job, node::member_of(job.cluster));
@@ -325,6 +346,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             retirement,
             deleted: None,
             deployment: None,
+            builder: None,
         }));
     }
     let token =
@@ -342,6 +364,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
     let observed = job
         .observation
         .map(|observation| observability::execute(job.address, observation));
+    let builder = crate::builds::builder::reconcile(job.address, job.builder);
     let mut inventory = super::kubernetes::observe(job.address);
     reserve(job.address, &job.reservations, &mut inventory.nodes);
     let ready_addresses = inventory
@@ -362,6 +385,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
         retirement,
         deleted: None,
         deployment,
+        builder,
     }))
 }
 

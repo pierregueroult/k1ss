@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::auth::{AuthState, input, protect};
 use crate::{
     auth::{AuthError, Role, sessions::require_current_admin},
+    builds::builder::Builders,
     clusters::state::{self, Create, CreateError, Overview},
     clusters::transport::ProvisioningAvailable,
 };
@@ -34,10 +35,12 @@ pub(super) fn routes(state: AuthState) -> Router {
 async fn list(
     State(state): State<AuthState>,
     network: Option<Extension<ProvisioningAvailable>>,
+    builders: Option<Extension<Builders>>,
     headers: HeaderMap,
 ) -> Result<Json<Overview>, AuthError> {
     state.require_identity(&headers).await?;
-    state::overview(&state.database, network.is_some())
+    let builders = builders.as_ref().map(|Extension(builders)| builders);
+    state::overview(&state.database, network.is_some(), builders)
         .await
         .map(Json)
         .map_err(|error| AuthError::Internal(format!("Failed to read clusters: {error:#}")))

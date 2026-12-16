@@ -8,8 +8,8 @@ use super::{distribution, node::KUBECONFIG};
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
-    pub(super) api_ready: bool,
-    pub(super) nodes: Vec<Node>,
+    pub(crate) api_ready: bool,
+    pub(crate) nodes: Vec<Node>,
     pub(super) namespaces: Option<Vec<Namespace>>,
     pub(super) metrics_available: bool,
     #[serde(default)]
@@ -20,16 +20,16 @@ pub(crate) struct Snapshot {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Node {
-    pub(super) name: String,
+pub(crate) struct Node {
+    pub(crate) name: String,
     #[serde(default)]
     pub(super) uid: String,
     version: String,
-    pub(super) address: Option<Ipv4Addr>,
-    pub(super) ready: bool,
-    unschedulable: bool,
+    pub(crate) address: Option<Ipv4Addr>,
+    pub(crate) ready: bool,
+    pub(crate) unschedulable: bool,
     #[serde(default)]
-    pub(super) reserved: bool,
+    pub(crate) reserved: bool,
     capacity: Resources,
     allocatable: Resources,
     usage: Option<Usage>,

@@ -39,10 +39,6 @@ pub(crate) struct Authority {
 
 pub(crate) enum San {
     Ip(IpAddr),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the BuildKit certificates use DNS names")
-    )]
     Dns(String),
 }
 
@@ -169,6 +165,46 @@ pub(crate) fn read_ca_pem(directory: &Path) -> Result<String> {
         .parse_x509()
         .context("Invalid build CA certificate")?;
     Ok(pem)
+}
+
+/// Tells whether `cert_pem` was signed by the CA in `ca_pem` for the DNS name
+/// `dns`, matches `key_pem` and stays valid for longer than `renew_before`.
+pub(crate) fn dns_leaf_is_current(
+    cert_pem: &str,
+    key_pem: &str,
+    ca_pem: &str,
+    dns: &str,
+    renew_before: Duration,
+) -> bool {
+    let check = || -> Result<bool> {
+        let (_, ca) = parse_x509_pem(ca_pem.as_bytes())?;
+        let ca = ca.parse_x509()?;
+        let (_, leaf) = parse_x509_pem(cert_pem.as_bytes())?;
+        let leaf = leaf.parse_x509()?;
+        let ca_key = ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_ASN1,
+            &ca.public_key().subject_public_key.data,
+        );
+        if ca_key
+            .verify(leaf.tbs_certificate.as_ref(), &leaf.signature_value.data)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let names_dns = leaf.subject_alternative_name()?.is_some_and(|names| {
+            names
+                .value
+                .general_names
+                .contains(&x509_parser::extensions::GeneralName::DNSName(dns))
+        });
+        let fresh = leaf
+            .validity()
+            .time_to_expiration()
+            .is_some_and(|left| left.unsigned_abs() > renew_before);
+        let key = KeyPair::from_pem(key_pem)?;
+        Ok(names_dns && fresh && leaf.public_key().raw == key.public_key_der().as_slice())
+    };
+    check().unwrap_or(false)
 }
 
 fn ca_params() -> Result<CertificateParams> {
@@ -355,6 +391,74 @@ mod tests {
             .expect("extended key usage")
             .value;
         assert!(usage.client_auth && !usage.server_auth);
+        Ok(())
+    }
+
+    #[test]
+    fn dns_leaf_is_current_checks_issuer_name_key_and_expiry() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let authority = Authority::load_or_create(directory.path())?;
+        let ca = authority.ca_pem();
+        let issued = authority.issue(
+            "buildkitd",
+            &[San::Dns("buildkitd.k1ss.internal".into())],
+            false,
+        )?;
+        let renew = Duration::from_secs(30 * 24 * 60 * 60);
+        let current = |cert: &str, key: &str, ca: &str, name: &str, renew| {
+            dns_leaf_is_current(cert, key, ca, name, renew)
+        };
+        assert!(current(
+            &issued.cert_pem,
+            &issued.key_pem,
+            ca,
+            "buildkitd.k1ss.internal",
+            renew
+        ));
+        assert!(!current(
+            &issued.cert_pem,
+            &issued.key_pem,
+            ca,
+            "other.k1ss.internal",
+            renew
+        ));
+        let other = authority.issue(
+            "buildkitd",
+            &[San::Dns("buildkitd.k1ss.internal".into())],
+            false,
+        )?;
+        assert!(!current(
+            &issued.cert_pem,
+            &other.key_pem,
+            ca,
+            "buildkitd.k1ss.internal",
+            renew
+        ));
+        // Leaf certificates last two years: a three-year margin means renewal.
+        let near_expiry = Duration::from_secs(3 * 365 * 24 * 60 * 60);
+        assert!(!current(
+            &issued.cert_pem,
+            &issued.key_pem,
+            ca,
+            "buildkitd.k1ss.internal",
+            near_expiry
+        ));
+        let foreign = tempfile::tempdir()?;
+        let foreign = Authority::load_or_create(foreign.path())?;
+        assert!(!current(
+            &issued.cert_pem,
+            &issued.key_pem,
+            foreign.ca_pem(),
+            "buildkitd.k1ss.internal",
+            renew
+        ));
+        assert!(!current(
+            "garbage",
+            &issued.key_pem,
+            ca,
+            "buildkitd.k1ss.internal",
+            renew
+        ));
         Ok(())
     }
 

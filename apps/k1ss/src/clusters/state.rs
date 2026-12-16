@@ -63,6 +63,7 @@ pub(crate) struct Summary {
     deletion_mode: Option<String>,
     worker_removals: Vec<super::retirement::Entry>,
     reservation: super::reservation::Status,
+    builder: crate::builds::builder::View,
 }
 
 #[derive(Serialize, FromQueryResult)]
@@ -107,6 +108,9 @@ pub(super) struct Job {
     /// registry existed converge too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) registry: Option<crate::builds::registry_service::RegistryAccess>,
+    /// Filled in by the transport for the server Agent of an installed cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) builder: Option<crate::builds::builder::Job>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -130,6 +134,8 @@ pub(super) struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) deployment: Option<crate::applications::deployment::Report>,
     pub(super) ready_addresses: Option<Vec<Ipv4Addr>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) builder: Option<crate::builds::builder::Observed>,
 }
 
 #[derive(FromQueryResult)]
@@ -293,6 +299,7 @@ pub(crate) async fn add_worker(
 pub(crate) async fn overview(
     database: &DatabaseConnection,
     provisioning_available: bool,
+    builders: Option<&crate::builds::builder::Builders>,
 ) -> Result<Overview> {
     let transaction = database.begin().await?;
     let mut clusters = Vec::new();
@@ -327,6 +334,9 @@ pub(crate) async fn overview(
             reservation: super::reservation::status(
                 &super::reservation::load(&transaction, cluster.id).await?,
             ),
+            builder: builders.map_or_else(crate::builds::builder::View::pending, |builders| {
+                builders.view(cluster.id)
+            }),
             inventory: cluster
                 .inventory
                 .as_deref()
@@ -419,6 +429,7 @@ pub(super) async fn poll(
             deployment: None,
             reservations: Vec::new(),
             registry: None,
+            builder: None,
         }));
     }
     let mut phase = row.phase.as_str();
@@ -557,6 +568,7 @@ pub(super) async fn poll(
         deployment,
         reservations,
         registry: None,
+        builder: None,
     }))
 }
 
@@ -692,6 +704,7 @@ mod tests {
                 retirement: None,
                 deleted: None,
                 deployment: None,
+                builder: None,
                 ready_addresses: Some(vec![address_for_slot(1)]),
             }),
         )
@@ -719,6 +732,7 @@ mod tests {
                 retirement: None,
                 deleted: None,
                 deployment: None,
+                builder: None,
                 ready_addresses: None,
             }),
         )
@@ -756,7 +770,7 @@ mod tests {
                 .cluster,
             secondary
         );
-        let inventory = overview(&database, true).await?;
+        let inventory = overview(&database, true, None).await?;
         assert_eq!(inventory.clusters.len(), 2);
         assert_ne!(
             inventory.clusters[0].pod_cidr,
@@ -777,6 +791,7 @@ mod tests {
             retirement: None,
             deleted,
             deployment: None,
+            builder: None,
         };
         poll(&database, 2, Some(report(true, None))).await?;
         let transaction = database.begin().await?;
@@ -874,6 +889,7 @@ mod tests {
             retirement: None,
             deleted: None,
             deployment: None,
+            builder: None,
             ready_addresses: None,
         };
 
@@ -896,10 +912,14 @@ mod tests {
             job.reservations,
             vec![(address_for_slot(1), true), (address_for_slot(2), false)]
         );
-        let json = serde_json::to_value(&overview(&database, true).await?)?;
+        let json = serde_json::to_value(&overview(&database, true, None).await?)?;
         assert_eq!(
             json["clusters"][0]["reservation"],
             serde_json::json!({ "active": true, "reason": null })
+        );
+        assert_eq!(
+            json["clusters"][0]["builder"],
+            serde_json::json!({ "phase": "pending", "node": null })
         );
 
         database
@@ -916,7 +936,7 @@ mod tests {
             job.reservations,
             vec![(address_for_slot(1), false), (address_for_slot(2), false)]
         );
-        let json = serde_json::to_value(&overview(&database, true).await?)?;
+        let json = serde_json::to_value(&overview(&database, true, None).await?)?;
         assert_eq!(
             json["clusters"][0]["reservation"],
             serde_json::json!({ "active": false, "reason": "noWorker" })
