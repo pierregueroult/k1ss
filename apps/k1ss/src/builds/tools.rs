@@ -13,10 +13,6 @@ const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Tool {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the controller drives builds with buildctl")
-    )]
     Buildctl,
     Registry,
 }

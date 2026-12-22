@@ -377,7 +377,7 @@ pub(super) async fn poll(
     slot: u16,
     report: Option<Report>,
 ) -> Result<Option<Job>> {
-    let transaction = database.begin().await?;
+    let transaction = crate::database::begin_write(database).await?;
     let row = Assignment::find_by_statement(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "SELECT current.node_id, current.cluster_id, clusters.version, clusters.network_slot, current.phase,

@@ -4,11 +4,6 @@
 //! [`MIN_SECRET_BYTES`] is replaced by `****` wherever it appears whole in a
 //! line, overlapping values included. A value printed across two lines is not
 //! recognized; a multi-line value is masked through each of its lines.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the build queue writes the build logs")
-)]
-
 use std::{
     cmp::Reverse,
     collections::VecDeque,

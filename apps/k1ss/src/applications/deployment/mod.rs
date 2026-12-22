@@ -298,12 +298,14 @@ pub(super) async fn enqueue_with_artifacts(
             } else {
                 None
             };
-            let image = artifact
-                .map(|artifact| artifact.image.clone())
-                .or(override_image)
-                .or(component.image)
-                .filter(|image| registry::reference(image).is_some())
-                .ok_or(Error::Invalid("Every component needs a supported image"))?;
+            let image = match artifact {
+                Some(artifact) => Some(artifact.image.clone())
+                    .filter(|image| registry::built_reference(image).is_some()),
+                None => override_image
+                    .or(component.image)
+                    .filter(|image| registry::reference(image).is_some()),
+            }
+            .ok_or(Error::Invalid("Every component needs a supported image"))?;
             let replicas = overrides
                 .and_then(|override_| override_.replicas)
                 .unwrap_or(component.replicas);
@@ -472,7 +474,6 @@ pub(super) async fn queue_secret_rotation(
         .filter(environment::Column::ApplicationId.eq(app))
         .all(db)
         .await?;
-    let builds = build_bound(db, app, secret).await?;
     for target in targets {
         let latest = operation::Entity::find()
             .filter(operation::Column::EnvironmentId.eq(target.id))
@@ -500,9 +501,10 @@ pub(super) async fn queue_secret_rotation(
             healthy
         };
         let mut plan: Plan = serde_json::from_str(&healthy.plan)?;
-        if !plan.bindings.iter().any(|binding| binding.secret == secret)
-            || builds.contains(&target.id)
-        {
+        // Fail closed: the new value is deployed at once wherever it is used
+        // at run time. A build binding also changes the build identity, so the
+        // Git loop rebuilds with the new version and deploys that image after.
+        if !plan.bindings.iter().any(|binding| binding.secret == secret) {
             continue;
         }
         if latest.phase != "succeeded" {
@@ -539,37 +541,6 @@ pub(super) async fn queue_secret_rotation(
         .await?;
     }
     Ok(())
-}
-
-/// Environments of the current configuration that use `secret` at build time.
-/// The build loop rebuilds them with the new version and deploys the result,
-/// runtime copy included, so a rotation must not redeploy the previous image.
-async fn build_bound(
-    db: &DatabaseTransaction,
-    app: Uuid,
-    secret: Uuid,
-) -> Result<std::collections::HashSet<Uuid>, Error> {
-    let Some(application) = application::Entity::find_by_id(app).one(db).await? else {
-        return Ok(Default::default());
-    };
-    let Some(snapshot) = revision::Entity::find_by_id((app, application.generation))
-        .one(db)
-        .await?
-    else {
-        return Ok(Default::default());
-    };
-    let configuration: Configuration = serde_json::from_str(&snapshot.snapshot)?;
-    Ok(configuration
-        .environments
-        .iter()
-        .filter(|environment| {
-            environment
-                .secret_bindings
-                .iter()
-                .any(|binding| binding.build && binding.secret_id == secret)
-        })
-        .map(|environment| environment.id)
-        .collect())
 }
 
 pub(crate) async fn history(
@@ -674,8 +645,8 @@ async fn progress(
             }
             for (workload, image) in plan.workloads.iter_mut().zip(images) {
                 let repository =
-                    registry::reference(&workload.image).map(|(repository, _)| repository);
-                if registry::reference(&image).is_none_or(|(target, digest)| {
+                    registry::built_reference(&workload.image).map(|(repository, _)| repository);
+                if registry::built_reference(&image).is_none_or(|(target, digest)| {
                     Some(target) != repository || !registry::valid_digest(digest)
                 }) {
                     return Err(Error::Invalid("Invalid resolved artifact"));
@@ -790,7 +761,8 @@ mod tests {
     use crate::database::{self, entity::cluster};
 
     #[tokio::test]
-    async fn rotation_of_a_build_secret_does_not_queue_a_reuse_redeploy() -> anyhow::Result<()> {
+    async fn rotation_redeploys_a_runtime_secret_even_when_it_is_also_built() -> anyhow::Result<()>
+    {
         let directory = tempfile::tempdir()?;
         let db = database::open(&directory.path().join("k1ss.db")).await?;
         let tx = db.begin().await?;
@@ -879,7 +851,9 @@ mod tests {
                 .filter(operation::Column::EnvironmentId.eq(target))
                 .count(&tx)
         };
-        assert_eq!(count(built).await?, 1);
+        // Fail closed: the runtime copy of a build and runtime binding is
+        // redeployed with the new version at once.
+        assert_eq!(count(built).await?, 2);
         assert_eq!(count(runtime_only).await?, 2);
         Ok(())
     }

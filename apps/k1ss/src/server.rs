@@ -70,12 +70,34 @@ pub(crate) async fn run(
     crate::auth::owner::provision(&database)
         .await
         .map_err(ServerError::InitOwner)?;
-    let builds = tokio::spawn(crate::applications::git::run(database.clone()));
+    // Nothing runs any more of what was building before this start; queued
+    // builds start again.
+    if let Err(error) =
+        crate::builds::queue::recover(&database, std::path::Path::new(crate::path::DATA_DIR)).await
+    {
+        eprintln!("Failed to fail the interrupted builds: {error}");
+    }
+    let builders = crate::builds::builder::Builders::default();
+    let wake = crate::builds::queue::Wake::default();
     let store = crate::http::repository_store();
+    let git = tokio::spawn(crate::applications::git::run(
+        database.clone(),
+        wake.clone(),
+    ));
+    let builds = tokio::spawn(crate::builds::queue::run(
+        crate::builds::queue::Queue {
+            db: database.clone(),
+            builders: builders.clone(),
+            repositories: store.clone(),
+            data: std::path::PathBuf::from(crate::path::DATA_DIR),
+        },
+        wake.clone(),
+    ));
     let mut routers = Routers {
         plain: crate::http::router(database.clone(), store.clone(), secure_cookies),
         secure: crate::http::router(database.clone(), store, true),
-    };
+    }
+    .extension(wake);
     let mut metrics = None;
     let mut clusters = None;
     let mut build_material = None;
@@ -109,7 +131,6 @@ pub(crate) async fn run(
                 routers = routers.extension(broker.clone());
                 let observations = crate::applications::observability::Broker::default();
                 routers = routers.extension(observations.clone());
-                let builders = crate::builds::builder::Builders::default();
                 routers = routers.extension(builders.clone());
                 routers = routers.extension(crate::clusters::transport::ProvisioningAvailable);
                 clusters = Some(tokio::spawn(crate::clusters::transport::controller(
@@ -182,8 +203,12 @@ pub(crate) async fn run(
         network.abort();
         let _ = network.await;
     }
+    // Aborting the queue drops the running builds, whose guards kill
+    // their buildctl process groups.
     builds.abort();
     let _ = builds.await;
+    git.abort();
+    let _ = git.await;
     timeout(Duration::from_secs(3), database.close())
         .await
         .map_err(ServerError::DatabaseShutdownTimeout)?

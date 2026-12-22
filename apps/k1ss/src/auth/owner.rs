@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, TransactionTrait};
+use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
@@ -98,7 +98,7 @@ pub(crate) async fn provision_from_credential(
 ) -> Result<()> {
     let owner: Owner =
         toml::from_str(contents).map_err(|_| anyhow::anyhow!("Invalid owner credential"))?;
-    let transaction = database.begin().await?;
+    let transaction = crate::database::begin_write(database).await?;
     let exists = user::Entity::find()
         .filter(user::Column::Role.eq(Role::Owner.as_str()))
         .one(&transaction)

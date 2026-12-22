@@ -58,6 +58,16 @@ pub(super) fn reference(input: &str) -> Option<(String, &str)> {
     Some((repository, version))
 }
 
+/// The repository and version of an image deployed from a build: a pinned
+/// private reference, or a Docker Hub one for builds made before the private
+/// registry. User-typed images only go through [`reference`].
+pub(super) fn built_reference(input: &str) -> Option<(String, &str)> {
+    match private_reference(input) {
+        Some((path, digest)) => Some((format!("{}/{path}", registry_service::ADDRESS), digest)),
+        None => reference(input),
+    }
+}
+
 /// Parses `10.77.0.1:5000/k1ss/<application>/<component>@sha256:<hex>`, the
 /// only form accepted for the private registry: pinned and under `k1ss/`.
 fn private_reference(input: &str) -> Option<(&str, &str)> {

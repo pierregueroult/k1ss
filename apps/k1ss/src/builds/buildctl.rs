@@ -12,11 +12,6 @@
 //! <https://github.com/moby/buildkit/blob/v0.35.2/cmd/buildctl/build/secret.go>.
 //! A secret in `argument` mode is a build argument by the owner's choice: it is
 //! visible in the process arguments and in the image history.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the build queue runs the builds")
-)]
-
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -321,12 +316,13 @@ async fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         // Its own process group, so that a timeout stops every process of the
-        // build; `kill_on_drop` covers a cancelled build.
+        // build; the guard below covers a cancelled build.
         .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| BuildFailure::Setup(format!("Failed to start buildctl: {error}")))?;
     let group = child.id();
+    let mut guard = GroupGuard(group);
     let (sender, mut lines) = mpsc::channel(64);
     let readers: [JoinHandle<()>; 2] = [
         tokio::spawn(forward(child.stdout.take(), sender.clone())),
@@ -354,10 +350,12 @@ async fn execute(
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
             stop(&mut child, &readers).await;
+            guard.disarm();
             return Err(error);
         }
         Err(_) => {
             stop(&mut child, &readers).await;
+            guard.disarm();
             return Err(BuildFailure::Timeout(timeout));
         }
     };
@@ -365,8 +363,11 @@ async fn execute(
         // buildctl is reaped, but a process it left in its group keeps the
         // group ID reserved: none of them may outlive a failed build.
         kill_group(group).await;
+        guard.disarm();
         return Err(BuildFailure::Failed(failure_message(sink, status)));
     }
+    // Both pipes closed and buildctl exited: the group is empty.
+    guard.disarm();
     let metadata = tokio::fs::read(metadata).await.map_err(|error| {
         BuildFailure::Setup(format!("buildctl wrote no build metadata: {error}"))
     })?;
@@ -400,7 +401,7 @@ async fn kill_group(group: Option<u32>) {
     let Some(group) = group else {
         return;
     };
-    let Some(kill) = KILL.iter().map(Path::new).find(|path| path.is_file()) else {
+    let Some(kill) = kill_binary() else {
         return;
     };
     let _ = Command::new(kill)
@@ -411,6 +412,37 @@ async fn kill_group(group: Option<u32>) {
         .stderr(Stdio::null())
         .status()
         .await;
+}
+
+fn kill_binary() -> Option<&'static Path> {
+    KILL.iter().map(Path::new).find(|path| path.is_file())
+}
+
+/// Kills the process group of buildctl when the build future is dropped
+/// before it finished, at shutdown or when its task is aborted: `kill_on_drop`
+/// only reaches buildctl itself. Disarmed once the group is known to be gone.
+struct GroupGuard(Option<u32>);
+
+impl GroupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        let (Some(group), Some(kill)) = (self.0.take(), kill_binary()) else {
+            return;
+        };
+        // A drop cannot wait asynchronously; `kill` returns at once.
+        let _ = std::process::Command::new(kill)
+            .args(["-KILL", "--", &format!("-{group}")])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 fn digest(metadata: &[u8]) -> Option<String> {
@@ -796,6 +828,45 @@ mod tests {
         assert!(
             gone(&child_pid).await?,
             "the process group survived the timeout"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_the_build_kills_its_process_group() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let child_pid = directory.path().join("child.pid");
+        let binary = fake_buildctl(
+            directory.path(),
+            &format!(
+                "sleep 30 >/dev/null 2>&1 &\necho $! > {}\nwait",
+                child_pid.display()
+            ),
+        )?;
+        let metadata = directory.path().join("metadata.json");
+        let mut sink = sink(directory.path())?;
+        let build = tokio::spawn(async move {
+            execute(
+                &binary,
+                Vec::new(),
+                Vec::new(),
+                &metadata,
+                Duration::from_secs(60),
+                &mut sink,
+            )
+            .await
+        });
+        for _ in 0..100 {
+            if fs::read_to_string(&child_pid).is_ok_and(|pid| !pid.trim().is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        build.abort();
+        assert!(build.await.is_err_and(|error| error.is_cancelled()));
+        assert!(
+            gone(&child_pid).await?,
+            "a process of the cancelled build survived"
         );
         Ok(())
     }

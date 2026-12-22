@@ -11,6 +11,13 @@ pub struct Model {
     pub phase: String,
     pub image: Option<String>,
     pub updated_at: DateTimeUtc,
+    /// The component that first asked for this build.
+    pub component_id: Option<Uuid>,
+    /// The environment that first asked for this build; its cluster runs it.
+    pub environment_id: Option<Uuid>,
+    pub error: Option<String>,
+    pub started_at: Option<DateTimeUtc>,
+    pub finished_at: Option<DateTimeUtc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

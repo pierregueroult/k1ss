@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use sea_orm::{
     ActiveValue::Set, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QueryOrder,
-    Statement, TransactionTrait, prelude::DateTimeUtc,
+    Statement, prelude::DateTimeUtc,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -145,7 +145,7 @@ impl Controller {
 }
 
 async fn register_controller(database: &DatabaseConnection, key: &Key) -> Result<()> {
-    let transaction = database.begin().await?;
+    let transaction = crate::database::begin_write(database).await?;
     if let Some(row) = transaction
         .query_one_raw(Statement::from_string(
             DbBackend::Sqlite,

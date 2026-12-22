@@ -6,6 +6,7 @@ pub(crate) mod application_environment;
 pub(crate) mod application_release;
 pub(crate) mod application_revision;
 pub(crate) mod application_secret;
+pub(crate) mod build_settings;
 pub(crate) mod cluster;
 pub(crate) mod cluster_node;
 #[expect(dead_code)]

@@ -2,6 +2,7 @@ mod vault;
 
 use std::{collections::HashSet, path::Path};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction,
     DbBackend, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Statement,
@@ -368,6 +369,62 @@ pub(super) async fn materialize(
         });
     }
     Ok(materials)
+}
+
+/// The value of every secret build input, at the version the build was queued
+/// with, for buildctl only: it stays in memory. Errors name the variable,
+/// never the value.
+pub(crate) async fn build_values(
+    db: &impl ConnectionTrait,
+    app: Uuid,
+    environment: Uuid,
+    inputs: Vec<super::BuildInput>,
+) -> Result<Vec<(super::BuildInput, Option<String>)>, String> {
+    let mut key = None;
+    let mut values = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let super::InputKind::Secret { id, version, .. } = input.kind else {
+            values.push((input, None));
+            continue;
+        };
+        let name = &input.name;
+        if version == 0 {
+            return Err(format!("The secret bound to {name} has no current version"));
+        }
+        let secret = scoped(db, app, environment, id)
+            .await
+            .map_err(|_| format!("The secret bound to {name} is unavailable"))?;
+        if secret.version != version {
+            return Err(format!(
+                "The secret bound to {name} changed since this build was queued"
+            ));
+        }
+        if key.is_none() {
+            key = Some(
+                vault::key(Path::new(crate::path::DATA_DIR), false)
+                    .map_err(|_| "Application secret storage is unavailable".to_owned())?,
+            );
+        }
+        let Some(key) = key.as_ref() else {
+            continue;
+        };
+        let value = vault::decrypt(
+            key,
+            &aad(
+                secret.id,
+                secret.application_id,
+                secret.environment_id,
+                secret.version,
+            ),
+            &secret.ciphertext,
+        )
+        .ok()
+        .and_then(|encoded| STANDARD.decode(encoded).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .ok_or_else(|| format!("The secret bound to {name} cannot be decrypted"))?;
+        values.push((input, Some(value)));
+    }
+    Ok(values)
 }
 
 fn validate_value(value: &str) -> Result<(), Error> {

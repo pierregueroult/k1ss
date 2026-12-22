@@ -130,7 +130,7 @@ async fn auth_migration_upgrades_and_rolls_back_an_existing_database() -> Result
         assert!(error.to_string().contains("constraint failed"), "{error}");
     }
 
-    Migrator::down(&database, Some(23)).await?;
+    Migrator::down(&database, Some(25)).await?;
     let settings: i64 = sqlx::query_scalar("SELECT count(*) FROM settings")
         .fetch_one(pool)
         .await?;
@@ -289,11 +289,106 @@ async fn role_migration_keeps_legacy_assignments_and_upgrades_controllers() -> R
             .await?;
     assert_eq!(legacy, ["control_plane", "worker"]);
 
-    Migrator::down(&database, Some(19)).await?;
+    Migrator::down(&database, Some(21)).await?;
     let restored: Vec<String> = sqlx::query_scalar("SELECT role FROM node_roles ORDER BY role")
         .fetch_all(pool)
         .await?;
     assert_eq!(restored, legacy);
+    database.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn build_migrations_keep_existing_builds_and_seed_the_settings() -> Result<()> {
+    use crate::database::migration::Migrator;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("k1ss.db");
+    let existing = Database::connect(format!("sqlite://{}?mode=rwc", path.display())).await?;
+    Migrator::up(&existing, Some(25)).await?;
+    existing
+        .execute_unprepared(
+            "INSERT INTO applications (id, generation, created_at)
+             VALUES (x'00000000000000000000000000000001', 1, CURRENT_TIMESTAMP);
+             INSERT INTO application_builds
+                (id, application_id, repository, commit_hash, phase, image, updated_at)
+             VALUES ('old', x'00000000000000000000000000000001', 'vaulnaire', 'abc', 'ready',
+                'docker.io/library/nginx@sha256:00', CURRENT_TIMESTAMP);",
+        )
+        .await?;
+    existing.close().await?;
+
+    let database = open(&path).await?;
+    let pool = database.get_sqlite_connection_pool();
+    let kept: (String, String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT phase, image, error, started_at FROM application_builds WHERE id = 'old'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        kept,
+        (
+            "ready".to_owned(),
+            "docker.io/library/nginx@sha256:00".to_owned(),
+            None,
+            None
+        )
+    );
+    sqlx::query("UPDATE application_builds SET phase = 'queued' WHERE id = 'old'")
+        .execute(pool)
+        .await?;
+    let settings: (i64, i64, i64) = sqlx::query_as(
+        "SELECT max_source_mib, timeout_minutes, concurrency FROM build_settings WHERE id = 1",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(settings, (1024, 30, 2));
+    let error = sqlx::query("UPDATE build_settings SET concurrency = 9")
+        .execute(pool)
+        .await
+        .expect_err("concurrency above 8 must be refused");
+    assert!(error.to_string().contains("constraint failed"), "{error}");
+
+    Migrator::down(&database, Some(2)).await?;
+    let phase: String = sqlx::query_scalar("SELECT phase FROM application_builds WHERE id = 'old'")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(phase, "failed");
+    database.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_transaction_survives_a_concurrent_commit() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = open(&directory.path().join("k1ss.db")).await?;
+    database
+        .execute_unprepared("CREATE TABLE probe (value INTEGER NOT NULL)")
+        .await?;
+    let transaction = begin_write(&database).await?;
+    transaction
+        .execute_unprepared("SELECT count(*) FROM probe")
+        .await?;
+    // Another connection writes while the transaction is open.
+    let other = database.clone();
+    let concurrent = tokio::spawn(async move {
+        other
+            .execute_unprepared("INSERT INTO probe (value) VALUES (1)")
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    transaction
+        .execute_unprepared("INSERT INTO probe (value) VALUES (2)")
+        .await?;
+    transaction.commit().await?;
+    concurrent.await??;
+    let rows = database
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Sqlite,
+            "SELECT value FROM probe ORDER BY value",
+        ))
+        .await?;
+    assert_eq!(rows.len(), 2);
     database.close().await?;
     Ok(())
 }

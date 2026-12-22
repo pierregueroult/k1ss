@@ -12,7 +12,7 @@ use axum::{
     routing::{get, patch, post, put},
 };
 
-use sea_orm::{DatabaseTransaction, DbErr, TransactionTrait, prelude::DateTimeUtc};
+use sea_orm::{DatabaseTransaction, DbErr, prelude::DateTimeUtc};
 use serde::{Deserialize, Serialize};
 
 use super::auth::{AuthState, protect};
@@ -93,7 +93,7 @@ async fn admin_transaction(
 ) -> Result<DatabaseTransaction, FleetError> {
     let actor = state.require_identity(headers).await?;
     Role::require_admin(&actor.user.role)?;
-    let transaction = state.database.begin().await?;
+    let transaction = crate::database::begin_write(&state.database).await?;
     require_current_admin(&transaction, &actor).await?;
     Ok(transaction)
 }

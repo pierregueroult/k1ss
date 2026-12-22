@@ -69,20 +69,12 @@ pub(super) struct Variable {
     pub(super) runtime: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the build queue consumes build inputs")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BuildInput {
     pub(crate) name: String,
     pub(crate) kind: InputKind,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the build queue consumes build inputs")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InputKind {
     Plain(String),
@@ -231,10 +223,6 @@ fn validate_variables(
 /// sorted by name. `versions` maps each secret ID to its current version; a
 /// missing secret gets version 0, which no stored secret has, so the build fails
 /// when it loads the material instead of silently dropping the input.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the build queue consumes build inputs")
-)]
 pub(super) fn build_inputs(
     config: &Configuration,
     environment: Uuid,

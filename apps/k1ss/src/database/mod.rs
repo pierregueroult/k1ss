@@ -3,11 +3,28 @@ mod migration;
 
 use anyhow::{Context, Result};
 use sea_orm::{
-    ConnectOptions, Database, DatabaseConnection, TransactionTrait,
+    ConnectOptions, Database, DatabaseConnection, DbErr, SqliteTransactionMode, TransactionOptions,
+    TransactionTrait,
     sqlx::sqlite::{SqliteJournalMode, SqliteSynchronous},
 };
 use sea_orm_migration::MigratorTrait;
 use std::{path::Path, time::Duration};
+
+/// Starts a transaction that reads then writes. A deferred `BEGIN` takes a
+/// read snapshot first, and SQLite fails its first write at once with
+/// `SQLITE_BUSY_SNAPSHOT` when another connection committed in between, with
+/// no busy wait. `BEGIN IMMEDIATE` takes the write lock up front and waits for
+/// it within the busy timeout.
+pub(crate) async fn begin_write<C: TransactionTrait>(
+    database: &C,
+) -> Result<C::Transaction, DbErr> {
+    database
+        .begin_with_options(TransactionOptions {
+            sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+            ..TransactionOptions::default()
+        })
+        .await
+}
 
 pub(crate) async fn open(path: &Path) -> Result<DatabaseConnection> {
     let filename = path.to_owned();
@@ -31,8 +48,7 @@ pub(crate) async fn open(path: &Path) -> Result<DatabaseConnection> {
     let database = Database::connect(options)
         .await
         .with_context(|| format!("Failed to open SQLite database at {}", path.display()))?;
-    let transaction = database
-        .begin()
+    let transaction = begin_write(&database)
         .await
         .context("Failed to begin SQLite migration")?;
     migration::Migrator::up(&transaction, None)

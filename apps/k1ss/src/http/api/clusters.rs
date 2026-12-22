@@ -16,7 +16,7 @@ use crate::{
     clusters::state::{self, Create, CreateError, Overview},
     clusters::transport::ProvisioningAvailable,
 };
-use sea_orm::{DatabaseTransaction, TransactionTrait};
+use sea_orm::DatabaseTransaction;
 
 pub(super) fn routes(state: AuthState) -> Router {
     Router::new()
@@ -143,7 +143,7 @@ async fn export(
         .request(id)
         .await
         .map_err(|_| CreateError::Conflict("Could not issue a kubeconfig. Try again"))?;
-    let transaction = app.database.begin().await?;
+    let transaction = crate::database::begin_write(&app.database).await?;
     require_current_admin(&transaction, &identity).await?;
     transaction.commit().await?;
     Ok(Json(Export { kubeconfig }))
@@ -229,7 +229,7 @@ async fn delete_cluster(
 async fn admin(app: &AuthState, headers: &HeaderMap) -> Result<DatabaseTransaction, AuthError> {
     let actor = app.require_identity(headers).await?;
     Role::require_admin(&actor.user.role)?;
-    let transaction = app.database.begin().await?;
+    let transaction = crate::database::begin_write(&app.database).await?;
     require_current_admin(&transaction, &actor).await?;
     Ok(transaction)
 }

@@ -1,6 +1,6 @@
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, DatabaseTransaction,
-    EntityTrait, QueryFilter, QueryOrder, TransactionTrait, prelude::DateTimeUtc,
+    EntityTrait, QueryFilter, QueryOrder, prelude::DateTimeUtc,
 };
 use serde::Deserialize;
 
@@ -51,7 +51,7 @@ pub(crate) async fn create(
     let (name, email) = normalize_user(input.name, input.email)?;
     password::validate(&input.password)?;
     let hash = password::hash_async(input.password).await?;
-    let transaction = database.begin().await?;
+    let transaction = crate::database::begin_write(database).await?;
     require_current_admin(&transaction, actor).await?;
     let user = insert_user(&transaction, name, email, hash, input.role).await?;
     transaction.commit().await?;
@@ -72,7 +72,7 @@ pub(crate) async fn update(
         }
         None => None,
     };
-    let transaction = database.begin().await?;
+    let transaction = crate::database::begin_write(database).await?;
     require_current_admin(&transaction, actor).await?;
     let target = find_user(&transaction, id).await?;
     let role = input.role.as_str();
@@ -127,7 +127,7 @@ pub(crate) async fn delete(
     actor: &Identity,
     id: &str,
 ) -> Result<(), AuthError> {
-    let transaction = database.begin().await?;
+    let transaction = crate::database::begin_write(database).await?;
     require_current_admin(&transaction, actor).await?;
     let target = find_user(&transaction, id).await?;
     if target.role == "owner" || target.id == actor.user.id {

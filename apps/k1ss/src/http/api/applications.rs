@@ -6,7 +6,6 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use sea_orm::TransactionTrait;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -14,6 +13,7 @@ use super::auth::{AuthState, input, protect};
 use crate::{
     applications::{self, Configuration, Error, Revision, deployment, observability, secrets},
     auth::{AuthError, Role, sessions::require_current_admin},
+    builds::queue,
 };
 
 pub(super) fn routes(state: AuthState) -> Router {
@@ -33,6 +33,8 @@ pub(super) fn routes(state: AuthState) -> Router {
             get(log_stream),
         )
         .route("/{id}/builds", get(builds))
+        .route("/{id}/builds/{build}/log", get(build_log))
+        .route("/{id}/builds/{build}/retry", post(retry_build))
         .route("/{id}/secrets", get(list_secrets).post(create_secret))
         .route(
             "/{id}/secrets/{secret}",
@@ -130,7 +132,9 @@ async fn save(
 ) -> Result<Revision, ApiError> {
     let actor = state.require_identity(headers).await?;
     Role::require_admin(&actor.user.role)?;
-    let transaction = state.database.begin().await.map_err(AuthError::from)?;
+    let transaction = crate::database::begin_write(&state.database)
+        .await
+        .map_err(AuthError::from)?;
     require_current_admin(&transaction, &actor).await?;
     let revision =
         applications::save(&transaction, id, generation, actor.user.id, configuration).await?;
@@ -147,7 +151,9 @@ async fn delete(
     let actor = state.require_identity(&headers).await?;
     Role::require_admin(&actor.user.role)?;
     let Generation { generation } = input(body)?;
-    let transaction = state.database.begin().await.map_err(AuthError::from)?;
+    let transaction = crate::database::begin_write(&state.database)
+        .await
+        .map_err(AuthError::from)?;
     require_current_admin(&transaction, &actor).await?;
     applications::delete(&transaction, id, generation).await?;
     transaction.commit().await.map_err(AuthError::from)?;
@@ -172,7 +178,9 @@ async fn deploy(
     let actor = state.require_identity(&headers).await?;
     Role::require_admin(&actor.user.role)?;
     let Generation { generation } = input(body)?;
-    let transaction = state.database.begin().await.map_err(AuthError::from)?;
+    let transaction = crate::database::begin_write(&state.database)
+        .await
+        .map_err(AuthError::from)?;
     require_current_admin(&transaction, &actor).await?;
     let operation = deployment::enqueue(&transaction, id, environment, generation).await?;
     transaction.commit().await.map_err(AuthError::from)?;
@@ -317,7 +325,9 @@ async fn save_layout(
 ) -> Result<Json<applications::layout::Layout>, ApiError> {
     let actor = state.require_identity(&headers).await?;
     Role::require_admin(&actor.user.role)?;
-    let transaction = state.database.begin().await.map_err(AuthError::from)?;
+    let transaction = crate::database::begin_write(&state.database)
+        .await
+        .map_err(AuthError::from)?;
     require_current_admin(&transaction, &actor).await?;
     let saved = applications::layout::save(&transaction, id, input(body)?).await?;
     transaction.commit().await.map_err(AuthError::from)?;
@@ -331,6 +341,52 @@ async fn builds(
 ) -> Result<Json<Vec<applications::git::BuildSummary>>, ApiError> {
     state.require_identity(&headers).await?;
     Ok(Json(applications::git::history(&state.database, id).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogOffset {
+    #[serde(default)]
+    offset: u64,
+}
+
+async fn build_log(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Path((id, build)): Path<(Uuid, String)>,
+    Query(LogOffset { offset }): Query<LogOffset>,
+) -> Result<Json<queue::LogPage>, ApiError> {
+    state.require_identity(&headers).await?;
+    Ok(Json(
+        queue::log_page(
+            &state.database,
+            std::path::Path::new(crate::path::DATA_DIR),
+            id,
+            &build,
+            offset,
+        )
+        .await?,
+    ))
+}
+
+async fn retry_build(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Path((id, build)): Path<(Uuid, String)>,
+    wake: Option<Extension<queue::Wake>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let actor = state.require_identity(&headers).await?;
+    Role::require_admin(&actor.user.role)?;
+    let transaction = crate::database::begin_write(&state.database)
+        .await
+        .map_err(AuthError::from)?;
+    require_current_admin(&transaction, &actor).await?;
+    queue::retry(&transaction, id, &build).await?;
+    transaction.commit().await.map_err(AuthError::from)?;
+    if let Some(Extension(wake)) = wake {
+        wake.wake();
+    }
+    Ok(Json(serde_json::json!({ "id": build })))
 }
 
 async fn releases(
@@ -356,7 +412,9 @@ async fn restore_release(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let actor = state.require_identity(&headers).await?;
     Role::require_admin(&actor.user.role)?;
-    let transaction = state.database.begin().await.map_err(AuthError::from)?;
+    let transaction = crate::database::begin_write(&state.database)
+        .await
+        .map_err(AuthError::from)?;
     require_current_admin(&transaction, &actor).await?;
     let RestoreRelease {
         expected_operation_id,
@@ -402,7 +460,9 @@ async fn change_environment_state(
     let actor = state.require_identity(&headers).await?;
     Role::require_admin(&actor.user.role)?;
     let DesiredState { suspended } = input(body)?;
-    let transaction = state.database.begin().await.map_err(AuthError::from)?;
+    let transaction = crate::database::begin_write(&state.database)
+        .await
+        .map_err(AuthError::from)?;
     require_current_admin(&transaction, &actor).await?;
     let operation = deployment::change_state(&transaction, id, environment, suspended).await?;
     transaction.commit().await.map_err(AuthError::from)?;
@@ -419,7 +479,9 @@ async fn retry_operation(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let actor = state.require_identity(&headers).await?;
     Role::require_admin(&actor.user.role)?;
-    let transaction = state.database.begin().await.map_err(AuthError::from)?;
+    let transaction = crate::database::begin_write(&state.database)
+        .await
+        .map_err(AuthError::from)?;
     require_current_admin(&transaction, &actor).await?;
     let operation = deployment::retry(&transaction, id, environment, operation).await?;
     transaction.commit().await.map_err(AuthError::from)?;
@@ -467,7 +529,9 @@ async fn create_secret(
         environment_id,
         value,
     } = input(body)?;
-    let transaction = state.database.begin().await.map_err(AuthError::from)?;
+    let transaction = crate::database::begin_write(&state.database)
+        .await
+        .map_err(AuthError::from)?;
     require_current_admin(&transaction, &actor).await?;
     let secret = secrets::create(&transaction, id, environment_id, name, value).await?;
     transaction.commit().await.map_err(AuthError::from)?;
@@ -483,7 +547,9 @@ async fn rotate_secret(
     let actor = state.require_identity(&headers).await?;
     Role::require_admin(&actor.user.role)?;
     let RotateSecret { version, value } = input(body)?;
-    let transaction = state.database.begin().await.map_err(AuthError::from)?;
+    let transaction = crate::database::begin_write(&state.database)
+        .await
+        .map_err(AuthError::from)?;
     require_current_admin(&transaction, &actor).await?;
     let secret = secrets::rotate(&transaction, id, secret, version, value).await?;
     transaction.commit().await.map_err(AuthError::from)?;

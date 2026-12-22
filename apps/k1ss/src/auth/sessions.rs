@@ -1,7 +1,6 @@
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
-    TransactionTrait,
     prelude::{DateTimeUtc, Expr},
     sqlx,
 };
@@ -169,7 +168,7 @@ pub(crate) async fn change_password(
         return Err(AuthError::Unauthorized);
     };
     let new_hash = password::hash_async(new).await?;
-    let transaction = database.begin().await?;
+    let transaction = crate::database::begin_write(database).await?;
     let result = account::Entity::update_many()
         .col_expr(account::Column::Password, Expr::value(new_hash))
         .col_expr(account::Column::UpdatedAt, Expr::value(now()))

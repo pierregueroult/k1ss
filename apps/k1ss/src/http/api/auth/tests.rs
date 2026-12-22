@@ -878,3 +878,187 @@ async fn placement_patch_updates_the_machine_and_rejects_unknown_values() -> Res
     assert_eq!(status, StatusCode::NOT_FOUND);
     Ok(())
 }
+
+async fn member_cookie(router: &Router, owner_cookie: &str) -> Result<String> {
+    let (status, _, _) = send(
+        router,
+        Method::POST,
+        "/api/users",
+        Some(owner_cookie),
+        None,
+        Some(json!({
+            "name": "Test", "email": "member@example.test",
+            "password": PASSWORD, "role": "member",
+        })),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    Ok(sign_in(router, "member@example.test", PASSWORD).await?.0)
+}
+
+#[tokio::test]
+async fn retry_requeues_only_failed_builds() -> Result<()> {
+    use sea_orm::{ConnectionTrait, EntityTrait};
+
+    use crate::database::entity::application_build as build;
+
+    let directory = tempfile::tempdir()?;
+    let (database, router) = owner_router(&directory).await?;
+    let (owner, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let member = member_cookie(&router, &owner).await?;
+    let app = uuid::Uuid::new_v4();
+    let (failed, ready) = ("a".repeat(64), "b".repeat(64));
+    database
+        .execute_unprepared(&format!(
+            "INSERT INTO applications (id, generation, created_at)
+             VALUES (x'{app}', 1, CURRENT_TIMESTAMP);
+             INSERT INTO application_builds (id, application_id, repository, commit_hash, phase,
+                updated_at, error, started_at, finished_at)
+             VALUES ('{failed}', x'{app}', 'vaulnaire', 'abc', 'failed', CURRENT_TIMESTAMP,
+                'Dockerfile parse error', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+                ('{ready}', x'{app}', 'vaulnaire', 'def', 'ready', CURRENT_TIMESTAMP,
+                NULL, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);",
+            app = app.simple()
+        ))
+        .await?;
+
+    let (status, _, list) = send(
+        &router,
+        Method::GET,
+        &format!("/api/applications/{app}/builds"),
+        Some(&member),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let listed = list
+        .as_array()
+        .and_then(|builds| builds.iter().find(|build| build["id"] == failed.as_str()))
+        .context("failed build listed")?;
+    assert_eq!(listed["error"], "Dockerfile parse error");
+    assert!(listed["startedAt"].is_string() && listed["finishedAt"].is_string());
+    assert!(listed["component"].is_null());
+
+    let retry = |id: &str| format!("/api/applications/{app}/builds/{id}/retry");
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        &retry(&failed),
+        Some(&member),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = send(
+        &router,
+        Method::POST,
+        &retry(&failed),
+        Some(&owner),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let requeued = build::Entity::find_by_id(&failed)
+        .one(&database)
+        .await?
+        .context("build")?;
+    assert_eq!(requeued.phase, "queued");
+    assert_eq!(
+        (requeued.error, requeued.started_at, requeued.finished_at),
+        (None, None, None)
+    );
+    for id in [&failed, &ready] {
+        let (status, _, _) =
+            send(&router, Method::POST, &retry(id), Some(&owner), None, None).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        &format!(
+            "/api/applications/{}/builds/{ready}/retry",
+            uuid::Uuid::new_v4()
+        ),
+        Some(&owner),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    Ok(())
+}
+
+#[tokio::test]
+async fn member_cannot_change_build_settings() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (_database, router) = owner_router(&directory).await?;
+    let (owner, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let member = member_cookie(&router, &owner).await?;
+    let defaults = json!({"maxSourceMib": 1024, "timeoutMinutes": 30, "concurrency": 2});
+
+    let (status, _, body) = send(
+        &router,
+        Method::GET,
+        "/api/builds/settings",
+        Some(&member),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!((status, body), (StatusCode::OK, defaults.clone()));
+    let (status, _, _) = send(
+        &router,
+        Method::PATCH,
+        "/api/builds/settings",
+        Some(&member),
+        None,
+        Some(json!({"concurrency": 4})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(
+        &router,
+        Method::GET,
+        "/api/builds/settings",
+        None,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    for change in [
+        json!({"concurrency": 9}),
+        json!({"timeoutMinutes": 0}),
+        json!({"maxSourceMib": 8193}),
+    ] {
+        let (status, _, body) = send(
+            &router,
+            Method::PATCH,
+            "/api/builds/settings",
+            Some(&owner),
+            None,
+            Some(change),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+    let (status, _, body) = send(
+        &router,
+        Method::PATCH,
+        "/api/builds/settings",
+        Some(&owner),
+        None,
+        Some(json!({"concurrency": 4})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"maxSourceMib": 1024, "timeoutMinutes": 30, "concurrency": 4})
+    );
+    Ok(())
+}

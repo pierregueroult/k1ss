@@ -90,10 +90,6 @@ pub(crate) struct NodeView {
     pub(crate) dedicated: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "builds connect with the client certificate")
-)]
 pub(crate) struct ClientPaths {
     pub(crate) ca: PathBuf,
     pub(crate) cert: PathBuf,
@@ -102,10 +98,6 @@ pub(crate) struct ClientPaths {
     pub(crate) docker_config: PathBuf,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "builds wait for the builder endpoint")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Endpoint {
     pub(crate) address: Ipv4Addr,
@@ -114,10 +106,6 @@ pub(crate) struct Endpoint {
     pub(crate) server_name: String,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "builds wait for the builder endpoint")
-)]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(crate) enum BuilderError {
     #[error("No worker node can run the builder")]
@@ -248,6 +236,12 @@ impl Builders {
             .cloned()
     }
 
+    /// Records that no node of `cluster` can run the builder, as a poll would.
+    #[cfg(test)]
+    pub(crate) fn report_no_worker(&self, cluster: Uuid) {
+        self.record(cluster, Phase::NoWorker, None);
+    }
+
     /// Never waits: a cluster that has not reported lately shows `pending`.
     pub(crate) fn view(&self, cluster: Uuid) -> View {
         self.fresh(cluster)
@@ -259,18 +253,10 @@ impl Builders {
 
     /// Waits until the builder of `cluster` is ready. Fails at once when no
     /// node can run it, and after 30 s when the cluster does not report.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "builds wait for the builder endpoint")
-    )]
     pub(crate) async fn ensure(&self, cluster: Uuid) -> Result<Endpoint, BuilderError> {
         self.ensure_within(cluster, STALE, READY_TIMEOUT).await
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "builds wait for the builder endpoint")
-    )]
     async fn ensure_within(
         &self,
         cluster: Uuid,
@@ -466,10 +452,6 @@ fn render(data: &Path, node: Ipv4Addr, hostname: &str) -> Result<(String, Vec<Va
 /// Issues the controller client certificate for buildctl once, into
 /// `DATA_DIR/build/client.{pem,key}`, writes the push credentials into
 /// `DATA_DIR/build/docker/config.json` and returns the paths to pass to buildctl.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "builds connect with the client certificate")
-)]
 pub(crate) fn client_paths(data: &Path) -> Result<ClientPaths> {
     let build = registry_service::build_dir(data);
     let ca_pem = pki::read_ca_pem(&build)?;

@@ -5,7 +5,7 @@ use axum::{
     middleware,
     routing::{delete, get},
 };
-use sea_orm::{DatabaseTransaction, TransactionTrait};
+use sea_orm::DatabaseTransaction;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -96,7 +96,7 @@ async fn admin(
 ) -> Result<(DatabaseTransaction, String), AuthError> {
     let actor = auth.require_identity(headers).await?;
     Role::require_admin(&actor.user.role)?;
-    let transaction = auth.database.begin().await?;
+    let transaction = crate::database::begin_write(&auth.database).await?;
     require_current_admin(&transaction, &actor).await?;
     Ok((transaction, actor.user.id))
 }

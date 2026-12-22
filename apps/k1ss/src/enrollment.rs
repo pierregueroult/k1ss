@@ -5,7 +5,7 @@ use crate::network::{PREFIX_LENGTH, address_for_slot, controller::ControllerPeer
 use base64::{Engine, engine::general_purpose};
 use sea_orm::{
     ActiveValue::Set, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr,
-    EntityTrait, QueryOrder, SqlErr, Statement, TransactionTrait, prelude::DateTimeUtc,
+    EntityTrait, QueryOrder, SqlErr, Statement, prelude::DateTimeUtc,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -129,7 +129,7 @@ pub(crate) async fn enroll(
     }
 
     let token_hash = Sha256::digest(secret).to_vec();
-    let transaction = database.begin().await?;
+    let transaction = crate::database::begin_write(database).await?;
     let token = transaction
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
@@ -184,6 +184,7 @@ pub(crate) async fn enroll(
 mod tests {
     use super::*;
     use anyhow::Result;
+    use sea_orm::TransactionTrait;
 
     #[tokio::test]
     async fn concurrent_enrollment_consumes_a_token_once_and_rolls_back_on_conflict() -> Result<()>
