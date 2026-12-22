@@ -7,12 +7,77 @@ git remote add k1ss https://k1ss.example.com/git/example.git
 git push k1ss HEAD:main
 ```
 
-The first authorized push creates the bare repository. Subsequent pushes can update multiple branches. The repository view supports revoking access tokens. Pull requests and issues are outside the repository scope.
+The first authorized push creates the bare repository. Subsequent pushes can update multiple branches. The repository view supports revoking access tokens. Pull requests and issues are outside the repository scope. The API has no repository deletion yet.
 
 ## Deploying from Git
 
-An application component can select a local repository, branch, build context, and Dockerfile. The controller polls the selected Git reference and captures the exact commit. Build records track the source commit and execution result.
+An application component can select a local repository, branch, build context, and Dockerfile. The controller polls the selected Git reference every 12 seconds and captures the exact commit. Build records track the source commit and execution result. An image override on an environment replaces the build for that component.
 
-The controller drives the rootless BuildKit daemon of each cluster with a pinned `buildctl` over mutual TLS and pushes the image to the private registry at `10.77.0.1:5000`. Build secrets travel in the BuildKit session, and secret values of four bytes or more are replaced by `****` in the stored build log. The separate HTTPS build runner has been removed.
+Each build has an identity: a SHA-256 over the application, the Git source, the commit and the build inputs of the component in that environment. A new commit, a changed build variable, a changed build secret binding or a rotated build secret gives a new identity and queues one build. A change that only touches runtime settings, such as a runtime variable, replicas or resources, keeps the identity and redeploys the image already built.
 
-Each new commit, and each change of a build variable, build secret binding or bound build secret version, queues one build. The queue runs at most the configured number of builds at once and fails a build whose `git archive` exceeds the source limit or that runs past the timeout. The defaults are 1024 MiB, 30 minutes and 2 concurrent builds; `PATCH /api/builds/settings` changes them. A ready build is deployed by digest. A build that was running when the controller stopped fails with *The controller restarted during the build*; retry it from its failed state. Queued builds start again after a restart. The build log, capped at 8 MiB, is read page by page from `GET /api/applications/<id>/builds/<build>/log?offset=<bytes>`.
+A ready build is deployed by digest. The image is pushed as `10.77.0.1:5000/k1ss/<application-id>/<component-id>:<first 16 characters of the build ID>`, and the release records `10.77.0.1:5000/k1ss/<application-id>/<component-id>@sha256:<digest>`.
+
+### Build limits
+
+The queue runs at most the configured number of builds at once. Admins change the limits in **System → Settings → Build limits** or with `PATCH /api/builds/settings`.
+
+| Limit             | Default  | Bounds         | Effect                                                                     |
+| ----------------- | -------- | -------------- | -------------------------------------------------------------------------- |
+| Source archive    | 1024 MiB | 16 to 8192 MiB | A `git archive` larger than the limit fails the build before BuildKit runs |
+| Duration          | 30 min   | 1 to 240 min   | A build running past the limit is stopped and fails                        |
+| Concurrent builds | 2        | 1 to 8         | Further builds stay queued                                                 |
+
+Lowering the concurrency lets the running builds finish and starts no new build until the count is under the new value. A build that was running when the controller stopped fails with _The controller restarted during the build_; retry it from its failed state. Queued builds start again after a restart. Each build log is capped at 8 MiB; the last lines are kept after a truncation marker.
+
+### Build and runtime variables
+
+Variables and secret bindings belong to an environment and target one component. Each one has two switches: **Build** passes it to the Dockerfile build, **Runtime** injects it into the running containers. A new variable or binding is runtime only. At least one switch must stay on, and **Build** requires a component with a Git source. An environment holds at most 128 variables and 64 secret bindings. A plain value holds at most 4096 bytes and no NUL byte. Variable names start with a letter or `_` and are unique per component across variables and bindings.
+
+A build variable reaches the Dockerfile as a build argument (`ARG NAME`). Its value is visible in the image history, so keep confidential values in secrets.
+
+A build secret has a mode:
+
+| Mode                        | Dockerfile usage                                                | Where the value ends up                                                                         |
+| --------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| **BuildKit secret** default | `RUN --mount=type=secret,id=NAME ...` reads `/run/secrets/NAME` | Only the `RUN` step that mounts it. It is not written to a layer or to the image history        |
+| **Build argument**          | `ARG NAME`                                                      | The `buildctl` process arguments, the image config history and any layer the build writes it to |
+
+Choose **Build argument** only for a tool that cannot read a secret file. The dashboard warns that the value stays readable in the image layers and history, and anyone who can pull the image can read it. A `RUN` step that ignores an error reading the secret, for example `cat /run/secrets/NAME || true`, still succeeds: the build does not check that a mounted secret was used. Do not write a secret into the image yourself, for example by echoing it into a file, and do not write it in the Dockerfile: each `RUN` command line is recorded in the image history.
+
+Build-only secrets are never provisioned at runtime. Rotating a secret bound at runtime redeploys the new value at once; when the same secret is also bound for builds, the rotation also queues a rebuild, which deploys again.
+
+### Build logs and masking
+
+The log is written by the controller, masked before it reaches the disk, and read page by page from `GET /api/applications/<id>/builds/<build>/log?offset=<bytes>`. The dashboard follows it while the build is queued or running. Masking replaces every value of the build secrets, in both modes, and the registry push password with `****`. It has limits:
+
+- Values shorter than 4 bytes are not masked, because they would hide ordinary words.
+- It works line by line. A value split across two output lines is not recognized; a multi-line value is masked through each of its lines.
+- Only the raw value is matched. An escaped or encoded variant, such as a JSON or Go-quoted string, base64 or a hash, is not masked.
+- Plain build variables are not masked.
+
+The failed build error keeps the last lines of the log, so it is masked the same way.
+
+## Registry and builder
+
+The registry and the builders are created automatically. No setting enables them.
+
+The private registry is `distribution` v3.1.4, run as `k1ss-registry.service` on the controller machine. It listens on `10.77.0.1:5000`, the controller WireGuard address only, with TLS from a certificate authority generated by k1ss and htpasswd authentication. Image storage lives in `/var/lib/k1ss-registry` and deletion is disabled. There is no garbage collection: images of old builds stay on the controller disk.
+
+Each K3s node receives the registry CA and the pull credentials in `/etc/k1ss/k3s/registry-ca.pem` and `/etc/k1ss/k3s/registries.yaml`, referenced by the `private-registry` key of its K3s configuration. Nodes installed before the registry existed are converged and K3s restarts once. Only references to `10.77.0.1:5000` use these credentials.
+
+The registry has two accounts: `k1ss-pull` on every node and `k1ss-push` used by builds. htpasswd has no per-repository rules, so the pull account can also push, and a single push account serves every application of every cluster. A compromised node could push images but cannot change what runs: deployments reference images by digest. Per-repository tokens are tracked in [remaining work](../roadmap/remaining-work.md).
+
+Each cluster runs one rootless BuildKit v0.35.2 Deployment named `buildkitd` in the `k1ss-system` namespace. It is placed on the first usable node by WireGuard address: installed, ready, not revoked, not carrying the `k1ss.dev/reserved` taint, not cordoned, not dedicated to the control plane, and not the controller machine. It stays on its node until about a minute of consecutive observations find the node unusable, so a short restart does not kill a running build. Without a usable node, a build fails at once with _No worker node can run the builder_. The builder listens on port 1234 of its node WireGuard address, through a `hostPort`, with mutual TLS.
+
+The controller drives each build itself with a pinned `buildctl`: it sends the source, the build arguments and the secrets in the BuildKit session, reads the log and the image digest, and BuildKit pushes the image to the registry. The separate HTTPS build runner has been removed.
+
+### Build isolation
+
+Builds run your own repositories, and the current isolation is a trade-off for a single-owner fleet:
+
+- `RUN` steps have network access, so dependency installs work. No egress policy restricts what a build can reach yet.
+- BuildKit runs rootless with `--oci-worker-no-process-sandbox`: a `RUN` step can see the daemon processes, including the BuildKit TLS key and the secrets of concurrent builds on the same builder.
+- Every K3s node except the controller machine allows unprivileged user namespaces through a sysctl file, which rootless BuildKit requires.
+- All clusters share one BuildKit server certificate.
+
+Review a repository before building it, as you would before running it.

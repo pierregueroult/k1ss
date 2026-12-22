@@ -14,16 +14,23 @@ Build the dashboard with `bun run --filter k1ss-dashboard build` before compilin
 
 On Linux with systemd, install the compiled binary and run `sudo k1ss start`. Start bootstraps the local paths and starts the background service. Use `k1ss status`, `k1ss stop`, or `k1ss restart` to manage the service. The unit templates live in `apps/k1ss/resources`. Runtime shutdown closes the SQLite connection pool.
 
-| Path                    | Purpose                                                                             |
-| ----------------------- | ----------------------------------------------------------------------------------- |
-| `/etc/k1ss/config.toml` | Serde TOML configuration                                                            |
-| `/var/lib/k1ss/k1ss.db` | Controller SQLite state                                                             |
-| `/var/lib/k1ss/acme`    | ACME account and certificate cache, mode `0700`, created when `[server.tls]` is set |
-| `/var/cache/k1ss`       | Downloaded artifacts and caches                                                     |
-| `/run/k1ss`             | Runtime state                                                                       |
-| `/var/lib/k1ss-agent`   | Default remote agent state                                                          |
+| Path                     | Purpose                                                                             |
+| ------------------------ | ----------------------------------------------------------------------------------- |
+| `/etc/k1ss/config.toml`  | Serde TOML configuration                                                            |
+| `/var/lib/k1ss/k1ss.db`  | Controller SQLite state                                                             |
+| `/var/lib/k1ss/acme`     | ACME account and certificate cache, mode `0700`, created when `[server.tls]` is set |
+| `/var/cache/k1ss`        | Downloaded artifacts and caches                                                     |
+| `/run/k1ss`              | Runtime state                                                                       |
+| `/var/lib/k1ss-agent`    | Default remote agent state                                                          |
+| `/var/lib/k1ss-registry` | Private registry storage on the controller machine                                  |
 
 The default listener is `127.0.0.1:5477`. The `[server]` table accepts `host`, `port`, and `secure_cookies`. Secure cookies default to enabled for non-loopback binds. Configure `[wireguard].endpoint` with a reachable UDP socket address for fleet enrollment.
+
+### Private registry and builders
+
+The controller machine also runs the private image registry, `k1ss-registry.service` (`distribution` v3.1.4), on `10.77.0.1:5000`. It is reachable only over WireGuard, uses TLS from a k1ss certificate authority and htpasswd accounts. The k1ss service runs as a dynamic user without write access to `/etc`, so it prepares the certificates and credentials under its data directory, and the root cluster agent on the same machine writes the registry configuration and unit when it starts, retrying until it succeeds. A registry certificate close to its expiry is replaced at that point, so a restart of the cluster agent renews it.
+
+Each K3s cluster gets a rootless BuildKit Deployment in its `k1ss-system` namespace, reconciled by the cluster's server agent. The controller runs a pinned `buildctl` against it over mutual TLS for each build, then deploys the pushed image by digest. [Git repositories and builds](../guides/repositories.md) describes the placement rules, limits, variables, secrets and the isolation trade-offs.
 
 ### Controller HTTPS
 

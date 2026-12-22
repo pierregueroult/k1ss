@@ -21,8 +21,20 @@ Open **Delivery → Applications → Lab demo** and choose **Development**. The 
 | `test` or `test --lifecycle`             | Test forwarding and tunnel traffic, optionally restart and interface cleanup                                                                              |
 | `k3s-up` and `k3s-test`                  | Provision Standard K3s and validate cross-node pod connectivity                                                                                           |
 | `tls-test` or `tls-test --acme-down`     | Start a Pebble ACME server and check that the controller serves HTTPS with its certificate, or that a failure is reported when the ACME server is stopped |
+| `build-test` or `build-test --keep`      | Build an image from Git through the private registry and check its deployment, optionally keeping the application                                         |
 | `down`                                   | Stop the VM pair while retaining VM disks                                                                                                                 |
 | `destroy`                                | Delete the VM pair and its data                                                                                                                           |
+
+`build-test` needs the cluster created by `up --demo`; `k3s-up` provisions K3s outside the controller, so the controller cannot build for it. The command issues a push token, pushes two invented Dockerfiles to a new repository, and creates the application **Hotel Vaulnaire build test** with a build-only variable `GREETING`, a runtime-only variable `MODE` and the build secret `BUILD_TOKEN` in BuildKit secret mode. It then checks, and stops at the first failure:
+
+1. The build is ready within 10 minutes, its log shows the `GREETING` output and not the secret.
+2. From the controller VM, with the CA and pull credentials of the nodes, no manifest, config or layer of the image contains the secret.
+3. The pod runs the image from `10.77.0.1:5000/k1ss/` by digest, which proves the pull through `registries.yaml`, and has no build-only variable.
+4. Changing `MODE` redeploys the same digest without a new build.
+5. Changing `GREETING` builds again and deploys a new digest.
+6. A second component whose Dockerfile runs `exit 3` gives a failed build with a readable log and error.
+
+Without `--keep`, the command then revokes the push token and deletes the application, or suspends its environment when it was deployed, because the API cannot delete a deployed application yet. The repository and the registry images stay, since neither can be deleted through the API. Cleanup runs when a check fails but not after Ctrl-C.
 
 If the repository path makes the VM socket path too long, set `K1SS_LAB_LIMA_HOME` to a shorter directory such as `$HOME/.k1ss-lab` for every lab command.
 
