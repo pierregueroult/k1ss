@@ -10,5 +10,6 @@ k1ss is a self-hosted controller for Linux fleets, K3s clusters, Git repositorie
 | [K3s clusters](guides/clusters.md)                    | Provisioning, inventory, and maintenance                       |
 | [Git repositories and builds](guides/repositories.md) | First push, branch access, and builds                          |
 | [Application management](guides/applications.md)      | Environments, workloads, topology, releases, and observability |
+| [Domains and public routes](guides/domains.md)        | Domains, DNS checks, HTTPS routes, and their limits            |
 | [HTTP API](reference/http.md)                         | Route families, access, and examples                           |
 | [Remaining work](roadmap/remaining-work.md)           | Implementation gaps and acceptance checks                      |

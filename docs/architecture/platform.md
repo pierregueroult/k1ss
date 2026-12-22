@@ -54,6 +54,20 @@ The plain HTTP listener stays active next to HTTPS with its own rules: it keeps 
 
 SQLite creates the database on first use and applies SeaORM migrations transactionally. Pool size is 1–4 connections. The connection uses WAL, foreign keys, a five-second busy timeout, FULL synchronous mode, and disabled SQL logging. Schema entities and migrations live under `apps/k1ss/src/database`. The original settings test table was removed by migration.
 
+### Application exposure
+
+The `[exposure]` table configures the public routes of the applications: the ACME account behind the clusters' `k1ss-acme` ClusterIssuer and the resolver of the domain checks. Every key is optional.
+
+| Key                     | Purpose                                                                                                   |
+| ----------------------- | --------------------------------------------------------------------------------------------------------- |
+| `acme_directory`        | HTTPS ACME directory URL of the route certificates, default Let's Encrypt production                      |
+| `acme_contact`          | Optional contact that must start with `mailto:`, sent as the ACME account e-mail                          |
+| `acme_root_certificate` | Optional PEM file to trust for a private ACME server: the issuer's `caBundle` and an extra probe root     |
+| `nameserver`            | DNS server of the domain checks as `address:port`, such as `192.0.2.53:53`; the system resolver otherwise |
+| `private_addresses`     | Lab only: accept private addresses as public machine addresses, default `false`                           |
+
+The controller starts one resolver for the periodic checks and the checks on demand. It queries `nameserver` over UDP and TCP, or the servers of the system configuration, keeps no cache, never reads the hosts file, gives up after 5 seconds, and asks for fully qualified names, so search domains never apply. DNSSEC is not validated. If the resolver or the HTTPS prober cannot start, the controller logs _Domain checks are unavailable_ and runs without domain checks: a domain check on demand answers `503`. An `acme_root_certificate` the prober cannot read is logged, and the probes then trust the public roots only; the cluster issuer is left out in that case (see [K3s cluster management](../guides/clusters.md)). [Domains and public routes](../guides/domains.md) describes the checks and the route states.
+
 ## Identity and access
 
 Use `sudo k1ss init-owner --name "Owner" --email owner@example.com` for initial owner setup. Automation can supply the initial password through `--password-stdin`. Sign in through the dedicated login route. The system uses password hashes and cookie-backed sessions, with separate user, account, session, and verification entities.
