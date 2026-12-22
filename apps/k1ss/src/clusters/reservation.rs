@@ -10,8 +10,12 @@ pub(crate) const TAINT: &str = "k1ss.dev/reserved=true:NoSchedule";
 pub(crate) const TAINT_KEY: &str = "k1ss.dev/reserved";
 pub(crate) const TAINT_EFFECT: &str = "NoSchedule";
 /// The label Traefik selects its nodes with, on every node that has the
-/// `gateway` role.
-pub(crate) const GATEWAY_LABEL_KEY: &str = "k1ss.dev/gateway";
+/// `gateway` role. The NodeRestriction admission plugin, enabled by K3s,
+/// keeps a kubelet from setting labels under this prefix on its own Node, so
+/// a compromised worker cannot attract Traefik:
+/// <https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#noderestriction>
+/// and <https://docs.k3s.io/security/hardening-guide>.
+pub(crate) const GATEWAY_LABEL_KEY: &str = "node-restriction.kubernetes.io/k1ss-gateway";
 pub(crate) const GATEWAY_LABEL_VALUE: &str = "true";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,17 +130,27 @@ pub(crate) fn changes(
 
 /// Like [`changes`], but a node that is not wanted, such as a revoked
 /// machine still in Kubernetes, loses the gateway label: the label is owned
-/// by k1ss, unlike the nodes the taint leaves alone.
+/// by k1ss, unlike the nodes the taint leaves alone. Nodes are known by the
+/// address they report, so when two nodes report the same address neither
+/// gets the label: one of them may claim the address of a gateway.
 pub(crate) fn label_changes(
     wanted: &[(Ipv4Addr, bool)],
     observed: &[(String, Option<Ipv4Addr>, bool)],
 ) -> Vec<Change> {
+    let shared = |address: &Option<Ipv4Addr>| {
+        observed
+            .iter()
+            .filter(|(_, other, _)| other == address)
+            .count()
+            > 1
+    };
     observed
         .iter()
         .filter_map(|(node, address, present)| {
-            let set = wanted
-                .iter()
-                .any(|(candidate, set)| Some(*candidate) == *address && *set);
+            let set = !shared(address)
+                && wanted
+                    .iter()
+                    .any(|(candidate, set)| Some(*candidate) == *address && *set);
             (set != *present).then(|| Change {
                 node: node.clone(),
                 set,
@@ -180,6 +194,30 @@ pub(crate) fn label_args(change: &Change) -> Vec<String> {
         args.push("--overwrite".to_owned());
     }
     args
+}
+
+/// The label key k1ss used before NodeRestriction protected it, removed from
+/// the nodes that still carry it.
+pub(crate) const LEGACY_GATEWAY_LABEL_KEY: &str = "k1ss.dev/gateway";
+
+pub(crate) fn legacy_label_args(node: &str) -> Vec<String> {
+    vec![
+        "label".to_owned(),
+        "nodes".to_owned(),
+        node.to_owned(),
+        format!("{LEGACY_GATEWAY_LABEL_KEY}-"),
+    ]
+}
+
+/// The tolerations of the system services k1ss places on the reserved
+/// machines and the K3s server, as K3s lists them for its own add-ons, plus
+/// the reservation taint.
+pub(crate) fn system_tolerations() -> serde_json::Value {
+    serde_json::json!([
+        {"key": "CriticalAddonsOnly", "operator": "Exists"},
+        {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists", "effect": "NoSchedule"},
+        {"key": TAINT_KEY, "operator": "Equal", "value": "true", "effect": TAINT_EFFECT}
+    ])
 }
 
 #[cfg(test)]
@@ -405,7 +443,7 @@ pub(super) mod tests {
                 "label",
                 "nodes",
                 "agent",
-                "k1ss.dev/gateway=true",
+                "node-restriction.kubernetes.io/k1ss-gateway=true",
                 "--overwrite"
             ]
         );
@@ -426,7 +464,12 @@ pub(super) mod tests {
         );
         assert_eq!(
             label_args(&unlabel[0]),
-            ["label", "nodes", "agent", "k1ss.dev/gateway-"]
+            [
+                "label",
+                "nodes",
+                "agent",
+                "node-restriction.kubernetes.io/k1ss-gateway-"
+            ]
         );
     }
 
@@ -456,6 +499,36 @@ pub(super) mod tests {
         // The reservation taint keeps leaving unknown nodes alone.
         let reserved = [("revoked".to_owned(), Some(address_for_slot(2)), true)];
         assert!(changes(&[(address_for_slot(1), true)], &reserved).is_empty());
+    }
+
+    #[test]
+    fn two_nodes_reporting_the_same_address_get_no_gateway_label() {
+        // A node can report any InternalIP: one that claims the address of
+        // the gateway must not get the label, so neither does.
+        let wanted = gateways(&[member(1, true, false), member(2, false, true)]);
+        let observed = [
+            ("controller".to_owned(), Some(address_for_slot(1)), false),
+            ("gateway".to_owned(), Some(address_for_slot(2)), true),
+            ("impostor".to_owned(), Some(address_for_slot(2)), false),
+        ];
+        assert_eq!(
+            label_changes(&wanted, &observed),
+            vec![Change {
+                node: "gateway".to_owned(),
+                set: false
+            }]
+        );
+    }
+
+    #[test]
+    fn the_label_a_kubelet_cannot_set_replaces_the_old_one() {
+        // NodeRestriction keeps kubelets from setting labels under this
+        // prefix on their own Node.
+        assert!(GATEWAY_LABEL_KEY.starts_with("node-restriction.kubernetes.io/"));
+        assert_eq!(
+            legacy_label_args("agent"),
+            ["label", "nodes", "agent", "k1ss.dev/gateway-"]
+        );
     }
 
     #[tokio::test]

@@ -11,11 +11,10 @@
 
 use serde_json::{Value, json};
 
-use crate::clusters::reservation::{
-    GATEWAY_LABEL_KEY, GATEWAY_LABEL_VALUE, TAINT_EFFECT, TAINT_KEY,
-};
+use crate::clusters::reservation::{GATEWAY_LABEL_KEY, GATEWAY_LABEL_VALUE, system_tolerations};
 
-/// The chart values: one pod on every node labelled `k1ss.dev/gateway=true`,
+/// The chart values: one pod on every node labelled
+/// `node-restriction.kubernetes.io/k1ss-gateway=true`,
 /// listening on ports 80 and 443 of the node, behind a Service that is not
 /// exposed outside the cluster. The chart's default update strategy surges a
 /// second pod on the node (`maxUnavailable: 0`, `maxSurge: 1`), which can
@@ -37,11 +36,7 @@ pub(crate) fn values() -> Value {
         },
         "service": {"spec": {"type": "ClusterIP"}},
         "nodeSelector": {GATEWAY_LABEL_KEY: GATEWAY_LABEL_VALUE},
-        "tolerations": [
-            {"key": "CriticalAddonsOnly", "operator": "Exists"},
-            {"key": "node-role.kubernetes.io/control-plane", "operator": "Exists", "effect": "NoSchedule"},
-            {"key": TAINT_KEY, "operator": "Equal", "value": "true", "effect": TAINT_EFFECT}
-        ],
+        "tolerations": system_tolerations(),
         "providers": {
             "kubernetesCRD": {"enabled": true},
             "kubernetesIngress": {"enabled": true, "strictPrefixMatching": true}
@@ -87,7 +82,7 @@ mod tests {
                 },
                 "ports": {"web": {"hostPort": 80}, "websecure": {"hostPort": 443}},
                 "service": {"spec": {"type": "ClusterIP"}},
-                "nodeSelector": {"k1ss.dev/gateway": "true"},
+                "nodeSelector": {"node-restriction.kubernetes.io/k1ss-gateway": "true"},
                 "tolerations": [
                     {"key": "CriticalAddonsOnly", "operator": "Exists"},
                     {

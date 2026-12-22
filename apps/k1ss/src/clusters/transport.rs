@@ -424,6 +424,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             &mut inventory.nodes,
             NodeMark::Gateway,
         );
+        strip_legacy_gateway_labels(job.address, &inventory.nodes);
     }
     let ready_addresses = inventory
         .nodes
@@ -527,6 +528,27 @@ fn converge_nodes(
                 "K3s Agent could not update the {} of node {}: {error}",
                 mark.name(),
                 change.node
+            ),
+        }
+    }
+}
+
+/// Removes the gateway label k1ss set before it moved under the
+/// `node-restriction.kubernetes.io/` prefix, once per node that carries it.
+fn strip_legacy_gateway_labels(address: std::net::Ipv4Addr, nodes: &[super::kubernetes::Node]) {
+    for node in nodes.iter().filter(|node| node.legacy_gateway) {
+        let args = reservation::legacy_label_args(&node.name);
+        let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+        match super::kubernetes::kubectl(address, &args).output() {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => eprintln!(
+                "K3s Agent could not remove the old gateway label of node {}: {}",
+                node.name,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(error) => eprintln!(
+                "K3s Agent could not remove the old gateway label of node {}: {error}",
+                node.name
             ),
         }
     }

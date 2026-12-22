@@ -38,9 +38,13 @@ pub(crate) struct Node {
     pub(crate) unschedulable: bool,
     #[serde(default)]
     pub(crate) reserved: bool,
-    /// Carries the `k1ss.dev/gateway=true` label that Traefik selects.
+    /// Carries the gateway label that Traefik selects.
     #[serde(default)]
     pub(crate) gateway: bool,
+    /// Still carries the label k1ss set before the current one; never sent
+    /// to the controller.
+    #[serde(skip)]
+    pub(crate) legacy_gateway: bool,
     capacity: Resources,
     allocatable: Resources,
     usage: Option<Usage>,
@@ -220,6 +224,10 @@ pub(super) fn observe(address: Ipv4Addr) -> Snapshot {
                 .labels
                 .get(super::reservation::GATEWAY_LABEL_KEY)
                 == Some(&super::reservation::GATEWAY_LABEL_VALUE.to_owned()),
+            legacy_gateway: node
+                .metadata
+                .labels
+                .contains_key(super::reservation::LEGACY_GATEWAY_LABEL_KEY),
             capacity: node.status.capacity,
             allocatable: node.status.allocatable,
         })

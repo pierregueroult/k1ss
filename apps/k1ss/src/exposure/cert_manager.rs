@@ -4,7 +4,9 @@
 //! - HelmChart: <https://docs.k3s.io/helm>; chart values
 //!   <https://raw.githubusercontent.com/cert-manager/cert-manager/v1.22.0/deploy/charts/cert-manager/values.yaml>
 //!   (`crds.enabled` installs the CRDs with the chart, `enableCertificateOwnerRef`
-//!   makes the Secret of a Certificate go away with it).
+//!   makes the Secret of a Certificate go away with it, `nodeSelector` and
+//!   `tolerations` at the top level and under `webhook`, `cainjector` and
+//!   `startupapicheck`).
 //! - ClusterIssuer: <https://cert-manager.io/docs/configuration/acme/>
 //!   (`caBundle` is a base64 encoded PEM bundle) and
 //!   <https://cert-manager.io/docs/configuration/acme/http01/>.
@@ -19,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
 
-use crate::{clusters::kubernetes, config::ExposureConfig};
+use crate::{
+    clusters::{kubernetes, reservation::system_tolerations},
+    config::ExposureConfig,
+};
 
 pub(crate) const ISSUER: &str = "k1ss-acme";
 pub(crate) const NAMESPACE: &str = "cert-manager";
@@ -29,11 +34,29 @@ const MAX_CERTIFICATES: usize = 200;
 const MAX_MESSAGE: usize = 160;
 
 /// The Namespace and the HelmChart that installs cert-manager with its CRDs.
+/// The controller, the webhook, the CA injector and the startup check run on
+/// the K3s server, which holds every Secret of the cluster anyway, with the
+/// tolerations of the system services: cert-manager reads and writes Secrets
+/// in every namespace, so it never runs on an application node. The chart
+/// merges `nodeSelector` over its `kubernetes.io/os: linux` default, which is
+/// listed again.
 pub(crate) fn installation() -> Vec<Value> {
-    let values = json!({
-        "crds": {"enabled": true},
-        "enableCertificateOwnerRef": true
+    let placement = json!({
+        "nodeSelector": {
+            "kubernetes.io/os": "linux",
+            "node-role.kubernetes.io/control-plane": "true"
+        },
+        "tolerations": system_tolerations()
     });
+    let mut values = json!({
+        "crds": {"enabled": true},
+        "enableCertificateOwnerRef": true,
+        "nodeSelector": placement["nodeSelector"],
+        "tolerations": placement["tolerations"]
+    });
+    for part in ["webhook", "cainjector", "startupapicheck"] {
+        values[part] = placement.clone();
+    }
     vec![
         json!({
             "apiVersion": "v1",
@@ -214,10 +237,39 @@ mod tests {
                 .as_str()
                 .context("valuesContent is a string")?,
         )?;
-        assert_eq!(
-            values,
-            json!({"crds": {"enabled": true}, "enableCertificateOwnerRef": true})
-        );
+        // Every Deployment and the startup Job run on the K3s server, like
+        // the system services, never on an application node: cert-manager
+        // reads and writes Secrets in every namespace.
+        let placement = json!({
+            "nodeSelector": {
+                "kubernetes.io/os": "linux",
+                "node-role.kubernetes.io/control-plane": "true"
+            },
+            "tolerations": [
+                {"key": "CriticalAddonsOnly", "operator": "Exists"},
+                {
+                    "key": "node-role.kubernetes.io/control-plane",
+                    "operator": "Exists",
+                    "effect": "NoSchedule"
+                },
+                {
+                    "key": "k1ss.dev/reserved",
+                    "operator": "Equal",
+                    "value": "true",
+                    "effect": "NoSchedule"
+                }
+            ]
+        });
+        let mut expected = json!({
+            "crds": {"enabled": true},
+            "enableCertificateOwnerRef": true,
+            "nodeSelector": placement["nodeSelector"],
+            "tolerations": placement["tolerations"]
+        });
+        for part in ["webhook", "cainjector", "startupapicheck"] {
+            expected[part] = placement.clone();
+        }
+        assert_eq!(values, expected);
         Ok(())
     }
 
