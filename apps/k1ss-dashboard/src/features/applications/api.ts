@@ -4,7 +4,9 @@ import { z } from "zod";
 import { request } from "../auth/api";
 import { successSchema } from "../auth/schemas";
 import {
+  buildSchema,
   configurationSchema,
+  logPageSchema,
   deploymentSchema,
   environmentStateSchema,
   revisionSchema,
@@ -54,25 +56,36 @@ export const layoutQuery = (sessionId: string, id: string) =>
     queryFn: ({ signal }) => request(`/applications/${id}/layout`, layoutSchema, { signal }),
   });
 
-export const buildsQuery = (sessionId: string, id: string) =>
+/**
+ * Polls every 2 s while a build is queued or running, or while `watch` says one
+ * may start; slowly otherwise, since the controller also queues builds itself.
+ */
+export const buildsQuery = (sessionId: string, id: string, watch = false) =>
   queryOptions({
     queryKey: [...applicationsQuery(sessionId).queryKey, id, "builds"],
     queryFn: ({ signal }) =>
-      request(
-        `/applications/${id}/builds`,
-        z.array(
-          z.object({
-            repository: z.string(),
-            commit: z.string(),
-            phase: z.enum(["building", "ready", "failed"]),
-            image: z.string().nullable(),
-          }),
-        ),
-        { signal },
-      ),
+      request(`/applications/${id}/builds`, z.array(buildSchema), { signal }),
     enabled: Boolean(id),
-    refetchInterval: 3000,
+    refetchInterval: (query) =>
+      watch || query.state.data?.some(({ phase }) => phase === "queued" || phase === "building")
+        ? 2000
+        : 15000,
   });
+
+export const buildsApi = {
+  log: (id: string, buildId: string, offset: number, signal?: AbortSignal) =>
+    request(
+      `/applications/${id}/builds/${encodeURIComponent(buildId)}/log?offset=${offset}`,
+      logPageSchema,
+      { signal },
+    ),
+  retry: (id: string, buildId: string) =>
+    request(
+      `/applications/${id}/builds/${encodeURIComponent(buildId)}/retry`,
+      z.object({ id: z.string() }),
+      { method: "POST" },
+    ),
+};
 
 export const releasesQuery = (sessionId: string, id: string) =>
   queryOptions({
@@ -162,7 +175,12 @@ export const applicationsApi = {
       { method: "POST", body: { generation: revision.number } },
     ),
   save: (draft: Configuration, revision?: Revision) => {
-    const configuration = configurationSchema.parse(draft);
+    const parsed = configurationSchema.safeParse(draft);
+    if (!parsed.success)
+      return Promise.reject(
+        new Error(parsed.error.issues[0]?.message ?? "Check the configuration."),
+      );
+    const configuration = parsed.data;
     return revision
       ? request(`/applications/${revision.applicationId}`, revisionSchema, {
           method: "PATCH",

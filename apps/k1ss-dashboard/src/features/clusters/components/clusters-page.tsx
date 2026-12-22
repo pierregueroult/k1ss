@@ -31,6 +31,12 @@ const removalLabels = {
   forget: "Removing from Kubernetes",
 };
 
+const builderLabels = {
+  ready: "Ready",
+  pending: "Starting",
+  noWorker: "No worker node",
+};
+
 const labels = {
   queued: "Queued",
   provisioning: "Provisioning",
@@ -147,6 +153,14 @@ function ClusterCard({
             </AlertDescription>
           </Alert>
         )}
+        {cluster.builder.phase === "noWorker" && (
+          <Alert variant="destructive">
+            <AlertDescription>
+              No worker node can run the builder, so builds on this cluster fail. Add a ready
+              machine that is not reserved for the controller or a gateway.
+            </AlertDescription>
+          </Alert>
+        )}
         <dl className="flex flex-wrap gap-4 text-xs">
           <div className="grid gap-1">
             <dt className="text-muted-foreground">Pods</dt>
@@ -155,6 +169,15 @@ function ClusterCard({
           <div className="grid gap-1">
             <dt className="text-muted-foreground">Services</dt>
             <dd className="font-mono">{cluster.serviceCidr}</dd>
+          </div>
+          <div className="grid gap-1">
+            <dt className="text-muted-foreground">Builder</dt>
+            <dd>
+              {builderLabels[cluster.builder.phase]}
+              {cluster.builder.phase === "ready" &&
+                cluster.builder.node &&
+                ` on ${cluster.builder.node}`}
+            </dd>
           </div>
         </dl>
         <Table aria-label={`Machines in ${cluster.name}`}>

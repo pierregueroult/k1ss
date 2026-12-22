@@ -30,6 +30,7 @@ import { ApplicationForm } from "./application-form";
 import { ApplicationGraph } from "./application-graph";
 import { ApplicationObservability } from "./application-observability";
 import { ApplicationSecrets } from "./application-secrets";
+import { BuildList } from "./build-list";
 import { ReleaseHistory } from "./release-history";
 
 export function ApplicationsPage() {
@@ -46,20 +47,24 @@ export function ApplicationsPage() {
   const history = useQuery(revisionsQuery(session.id, selected?.applicationId ?? ""));
   const deploymentOptions = deploymentsQuery(session.id, selected?.applicationId ?? "");
   const deployments = useQuery(deploymentOptions);
-  const builds = useQuery(
-    buildsQuery(
-      session.id,
-      selected?.configuration.components.some(({ git }) => git) ? selected.applicationId : "",
-    ),
-  );
   const secretOptions = secretsQuery(session.id, selected?.applicationId ?? "", canManage);
   const secrets = useQuery(secretOptions);
   const statesOptions = environmentStatesQuery(session.id, selected?.applicationId ?? "");
   const states = useQuery(statesOptions);
+  // A running operation may queue builds: watch the list closely meanwhile.
+  const operating =
+    states.data?.some(({ phase }) => phase && phase !== "succeeded" && phase !== "failed") ?? false;
+  const buildOptions = buildsQuery(
+    session.id,
+    selected?.configuration.components.some(({ git }) => git) ? selected.applicationId : "",
+    operating,
+  );
+  const builds = useQuery(buildOptions);
   const refreshOperations = async () => {
     await Promise.all([
       client.invalidateQueries({ queryKey: deploymentOptions.queryKey }),
       client.invalidateQueries({ queryKey: statesOptions.queryKey }),
+      client.invalidateQueries({ queryKey: buildOptions.queryKey }),
     ]);
   };
   const deploy = useMutation({
@@ -98,6 +103,10 @@ export function ApplicationsPage() {
       applicationsApi.save(draft, editing === "new" ? undefined : (editing ?? undefined)),
     onSuccess: async (revision) => {
       await client.invalidateQueries({ queryKey: query.queryKey });
+      // Saving a Git application may queue builds while the list polls slowly.
+      void client.invalidateQueries({
+        queryKey: buildsQuery(session.id, revision.applicationId).queryKey,
+      });
       setSelectedId(revision.applicationId);
       setEditing(null);
     },
@@ -403,16 +412,15 @@ export function ApplicationsPage() {
                   <section>
                     <h2 className="font-medium">Builds</h2>
                     <RequestError error={builds.error} />
-                    {builds.data?.length === 0 && (
-                      <p className="text-muted-foreground">No builds recorded.</p>
+                    {builds.data && (
+                      <BuildList
+                        key={selected.applicationId}
+                        applicationId={selected.applicationId}
+                        components={selected.configuration.components}
+                        builds={builds.data}
+                        canManage={canManage}
+                      />
                     )}
-                    <ul>
-                      {builds.data?.map((build, index) => (
-                        <li key={index}>
-                          {build.repository} · {build.commit.slice(0, 12)} · {build.phase}
-                        </li>
-                      ))}
-                    </ul>
                   </section>
                 )}
                 <ApplicationObservability

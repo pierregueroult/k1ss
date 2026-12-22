@@ -60,6 +60,9 @@ export const summarySchema = z.object({
   name: z.string(),
   version: z.string(),
   reservation: z.object({ active: z.boolean(), reason: z.literal("noWorker").nullable() }),
+  builder: z
+    .object({ phase: z.enum(["ready", "pending", "noWorker"]), node: z.string().nullable() })
+    .default({ phase: "pending", node: null }),
   podCidr: z.string(),
   serviceCidr: z.string(),
   deletionMode: deletionModeSchema.nullish(),

@@ -1,5 +1,8 @@
 import { z } from "zod";
 
+const VARIABLE = "Each variable needs a component and a unique environment variable name";
+const BINDING = "Each secret binding needs a component, a secret and a unique environment variable";
+
 export const nameSchema = z.string().trim().min(1).max(128);
 const replicasSchema = z.number().int().min(0).max(65535);
 const imageSchema = z.string().regex(/^[a-zA-Z0-9./_:@-]{1,512}$/);
@@ -29,11 +32,39 @@ const overrideSchema = z.object({
   replicas: replicasSchema.nullable(),
 });
 
-const bindingSchema = z.object({
-  componentId: z.uuid(),
-  variable: z.string().regex(/^[A-Za-z_][A-Za-z_0-9]{0,127}$/),
-  secretId: z.uuid(),
-});
+const variableName = /^[A-Za-z_][A-Za-z_0-9]{0,127}$/;
+const USAGE = "A variable must be used at build time, at run time or both";
+const ARGUMENT = "Only a secret used at build time can be passed as a build argument";
+
+export const variableSchema = z
+  .object({
+    componentId: z.uuid(VARIABLE),
+    name: z.string().regex(variableName, VARIABLE),
+    value: z
+      .string()
+      .refine(
+        (value) => !value.includes("\0") && new TextEncoder().encode(value).length <= 4096,
+        "A variable value must contain at most 4096 bytes and no NUL",
+      ),
+    build: z.boolean().default(false),
+    runtime: z.boolean().default(true),
+  })
+  .refine(({ build, runtime }) => build || runtime, USAGE);
+
+export const bindingSchema = z
+  .object({
+    componentId: z.uuid(BINDING),
+    variable: z.string().regex(variableName, BINDING),
+    secretId: z.uuid(BINDING),
+    build: z.boolean().default(false),
+    runtime: z.boolean().default(true),
+    buildMode: z.enum(["secret", "argument"]).default("secret"),
+  })
+  .refine(({ build, runtime }) => build || runtime, USAGE)
+  .refine(({ build, buildMode }) => build || buildMode === "secret", ARGUMENT);
+
+export type Variable = z.output<typeof variableSchema>;
+export type Binding = z.output<typeof bindingSchema>;
 
 export const secretSchema = z.object({
   id: z.uuid(),
@@ -51,7 +82,14 @@ const environmentSchema = z.object({
   clusterId: z.uuid(),
   namespace: z.string().max(63),
   overrides: z.record(z.uuid(), overrideSchema),
-  secretBindings: z.array(bindingSchema).max(16).default([]),
+  variables: z
+    .array(variableSchema)
+    .max(128, "An environment can define at most 128 variables")
+    .default([]),
+  secretBindings: z
+    .array(bindingSchema)
+    .max(64, "An environment can define at most 64 secret bindings")
+    .default([]),
 });
 
 const endpointSchema = z.object({
@@ -90,14 +128,45 @@ const volumeSchema = z.object({
 
 export type Volume = z.output<typeof volumeSchema>;
 
-export const configurationSchema = z.object({
-  name: nameSchema,
-  description: z.string().max(2000),
-  components: z.array(componentSchema).max(100),
-  environments: z.array(environmentSchema).max(30),
-  network: networkSchema.default({ endpoints: [], connections: [] }),
-  volumes: z.array(volumeSchema).max(20).default([]),
-});
+export const configurationSchema = z
+  .object({
+    name: nameSchema,
+    description: z.string().max(2000),
+    components: z.array(componentSchema).max(100),
+    environments: z.array(environmentSchema).max(30),
+    network: networkSchema.default({ endpoints: [], connections: [] }),
+    volumes: z.array(volumeSchema).max(20).default([]),
+  })
+  .superRefine(({ components, environments }, context) => {
+    const sources = new Set(components.filter(({ git }) => git).map(({ id }) => id));
+    environments.forEach((environment, index) => {
+      const names = new Set<string>();
+      const inputs = [
+        ...environment.secretBindings.map((binding, position) => ({
+          path: ["secretBindings", position],
+          componentId: binding.componentId,
+          name: binding.variable,
+          build: binding.build,
+          message: BINDING,
+        })),
+        ...environment.variables.map((variable, position) => ({
+          path: ["variables", position],
+          componentId: variable.componentId,
+          name: variable.name,
+          build: variable.build,
+          message: VARIABLE,
+        })),
+      ];
+      for (const input of inputs) {
+        const path = ["environments", index, ...input.path];
+        const key = `${input.componentId}/${input.name}`;
+        if (names.has(key)) context.addIssue({ code: "custom", path, message: input.message });
+        names.add(key);
+        if (input.build && !sources.has(input.componentId))
+          context.addIssue({ code: "custom", path, message: "Build variables need a Git source" });
+      }
+    });
+  });
 
 export const revisionSchema = z.object({
   applicationId: z.uuid(),
@@ -144,3 +213,27 @@ export const deploymentSchema = z.object({
   error: z.string().nullable(),
   createdAt: z.iso.datetime({ offset: true }),
 });
+
+export const buildPhaseSchema = z.enum(["queued", "building", "ready", "failed"]);
+
+export const buildSchema = z.object({
+  id: z.string().regex(/^[0-9a-f]{64}$/),
+  component: z.uuid().nullable(),
+  repository: z.string(),
+  commit: z.string(),
+  phase: buildPhaseSchema,
+  image: z.string().nullable(),
+  error: z.string().nullable(),
+  startedAt: z.iso.datetime({ offset: true }).nullable(),
+  finishedAt: z.iso.datetime({ offset: true }).nullable(),
+});
+
+export type Build = z.output<typeof buildSchema>;
+
+export const logPageSchema = z.object({
+  text: z.string(),
+  nextOffset: z.number().int().nonnegative(),
+  complete: z.boolean(),
+});
+
+export type LogPage = z.output<typeof logPageSchema>;

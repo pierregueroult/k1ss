@@ -52,10 +52,34 @@ export function ApplicationForm({ revision, clusters, busy, secrets, onSave, onC
       },
       environments: draft.environments.map((environment) => ({
         ...environment,
+        variables: environment.variables.filter((variable) => variable.componentId !== id),
         secretBindings: environment.secretBindings.filter((binding) => binding.componentId !== id),
         overrides: Object.fromEntries(
           Object.entries(environment.overrides).filter(([componentId]) => componentId !== id),
         ),
+      })),
+    });
+  }
+
+  /** Drops the Git source of a component; its build-time inputs move to run time. */
+  function dropGitSource(component: Component) {
+    const runtimeOnly = <Input extends { componentId: string; build: boolean }>(input: Input) =>
+      input.componentId === component.id && input.build
+        ? { ...input, build: false, runtime: true }
+        : input;
+    setDraft({
+      ...draft,
+      components: draft.components.map((item) =>
+        item.id === component.id ? { ...component, git: undefined } : item,
+      ),
+      environments: draft.environments.map((environment) => ({
+        ...environment,
+        variables: environment.variables.map(runtimeOnly),
+        secretBindings: environment.secretBindings
+          .map(runtimeOnly)
+          .map((binding) =>
+            binding.build ? binding : { ...binding, buildMode: "secret" as const },
+          ),
       })),
     });
   }
@@ -197,7 +221,7 @@ export function ApplicationForm({ revision, clusters, busy, secrets, onSave, onC
                     <Button
                       type="button"
                       variant="outline"
-                      onClick={() => changeComponent({ ...component, git: undefined })}
+                      onClick={() => dropGitSource(component)}
                     >
                       Use OCI
                     </Button>
@@ -321,6 +345,7 @@ export function ApplicationForm({ revision, clusters, busy, secrets, onSave, onC
                       clusterId: "",
                       namespace: "",
                       overrides: {},
+                      variables: [],
                       secretBindings: [],
                     },
                   ],
