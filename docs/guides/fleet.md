@@ -12,7 +12,7 @@ k1ss manages WireGuard keys, peer configuration, private addressing, and the Lin
 
 Each machine shows a **Public IP** column. k1ss observes the public IPv4 and IPv6 addresses from the WireGuard endpoints the machine connects from. Use the public address dialog to override either address. An override wins over the observed value, setting both replaces any previous overrides, and clearing a field returns to the observed address. Only public addresses are accepted.
 
-The **Public entry** switch assigns or removes the Gateway role on a machine. The **Accept applications** switch sets placement. With the default automatic placement, Controller and Gateway machines are kept for system services once the cluster has other workers (see [K3s cluster management](clusters.md)). Allowing applications lifts that reservation for the machine.
+The **Public entry** switch, in the **Network** menu of a node, assigns or removes the Gateway role on a machine. The **Accept applications** switch sets placement. With the default automatic placement, Controller and Gateway machines are kept for system services once the cluster has other workers (see [K3s cluster management](clusters.md)). Allowing applications lifts that reservation for the machine.
 
 ## Agent versions
 
