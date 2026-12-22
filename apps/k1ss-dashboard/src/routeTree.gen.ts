@@ -18,6 +18,7 @@ import { Route as AuthenticatedAutomationsRouteImport } from './routes/_authenti
 import { Route as AuthenticatedBackupsRouteImport } from './routes/_authenticated/backups'
 import { Route as AuthenticatedClustersRouteImport } from './routes/_authenticated/clusters'
 import { Route as AuthenticatedDeploymentsRouteImport } from './routes/_authenticated/deployments'
+import { Route as AuthenticatedDomainsRouteImport } from './routes/_authenticated/domains'
 import { Route as AuthenticatedFleetRouteImport } from './routes/_authenticated/fleet'
 import { Route as AuthenticatedGatewaysRouteImport } from './routes/_authenticated/gateways'
 import { Route as AuthenticatedNetworkRouteImport } from './routes/_authenticated/network'
@@ -75,6 +76,11 @@ const AuthenticatedDeploymentsRoute =
     path: '/deployments',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedDomainsRoute = AuthenticatedDomainsRouteImport.update({
+  id: '/domains',
+  path: '/domains',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
 const AuthenticatedFleetRoute = AuthenticatedFleetRouteImport.update({
   id: '/fleet',
   path: '/fleet',
@@ -132,6 +138,7 @@ export interface FileRoutesByFullPath {
   '/backups': typeof AuthenticatedBackupsRoute
   '/clusters': typeof AuthenticatedClustersRoute
   '/deployments': typeof AuthenticatedDeploymentsRoute
+  '/domains': typeof AuthenticatedDomainsRoute
   '/fleet': typeof AuthenticatedFleetRoute
   '/gateways': typeof AuthenticatedGatewaysRoute
   '/network': typeof AuthenticatedNetworkRoute
@@ -150,6 +157,7 @@ export interface FileRoutesByTo {
   '/backups': typeof AuthenticatedBackupsRoute
   '/clusters': typeof AuthenticatedClustersRoute
   '/deployments': typeof AuthenticatedDeploymentsRoute
+  '/domains': typeof AuthenticatedDomainsRoute
   '/fleet': typeof AuthenticatedFleetRoute
   '/gateways': typeof AuthenticatedGatewaysRoute
   '/network': typeof AuthenticatedNetworkRoute
@@ -171,6 +179,7 @@ export interface FileRoutesById {
   '/_authenticated/backups': typeof AuthenticatedBackupsRoute
   '/_authenticated/clusters': typeof AuthenticatedClustersRoute
   '/_authenticated/deployments': typeof AuthenticatedDeploymentsRoute
+  '/_authenticated/domains': typeof AuthenticatedDomainsRoute
   '/_authenticated/fleet': typeof AuthenticatedFleetRoute
   '/_authenticated/gateways': typeof AuthenticatedGatewaysRoute
   '/_authenticated/network': typeof AuthenticatedNetworkRoute
@@ -193,6 +202,7 @@ export interface FileRouteTypes {
     | '/backups'
     | '/clusters'
     | '/deployments'
+    | '/domains'
     | '/fleet'
     | '/gateways'
     | '/network'
@@ -211,6 +221,7 @@ export interface FileRouteTypes {
     | '/backups'
     | '/clusters'
     | '/deployments'
+    | '/domains'
     | '/fleet'
     | '/gateways'
     | '/network'
@@ -231,6 +242,7 @@ export interface FileRouteTypes {
     | '/_authenticated/backups'
     | '/_authenticated/clusters'
     | '/_authenticated/deployments'
+    | '/_authenticated/domains'
     | '/_authenticated/fleet'
     | '/_authenticated/gateways'
     | '/_authenticated/network'
@@ -313,6 +325,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedDeploymentsRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/domains': {
+      id: '/_authenticated/domains'
+      path: '/domains'
+      fullPath: '/domains'
+      preLoaderRoute: typeof AuthenticatedDomainsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/fleet': {
       id: '/_authenticated/fleet'
       path: '/fleet'
@@ -386,6 +405,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedBackupsRoute: typeof AuthenticatedBackupsRoute
   AuthenticatedClustersRoute: typeof AuthenticatedClustersRoute
   AuthenticatedDeploymentsRoute: typeof AuthenticatedDeploymentsRoute
+  AuthenticatedDomainsRoute: typeof AuthenticatedDomainsRoute
   AuthenticatedFleetRoute: typeof AuthenticatedFleetRoute
   AuthenticatedGatewaysRoute: typeof AuthenticatedGatewaysRoute
   AuthenticatedNetworkRoute: typeof AuthenticatedNetworkRoute
@@ -405,6 +425,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedBackupsRoute: AuthenticatedBackupsRoute,
   AuthenticatedClustersRoute: AuthenticatedClustersRoute,
   AuthenticatedDeploymentsRoute: AuthenticatedDeploymentsRoute,
+  AuthenticatedDomainsRoute: AuthenticatedDomainsRoute,
   AuthenticatedFleetRoute: AuthenticatedFleetRoute,
   AuthenticatedGatewaysRoute: AuthenticatedGatewaysRoute,
   AuthenticatedNetworkRoute: AuthenticatedNetworkRoute,

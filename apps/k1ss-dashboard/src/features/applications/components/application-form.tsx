@@ -2,7 +2,8 @@ import { Button } from "@k1ss/components/button";
 import { Input } from "@k1ss/components/input";
 import { useState } from "react";
 
-import type { Component, Configuration, Environment, Revision, Secret } from "../schemas";
+import type { Domain } from "../../domains/schemas";
+import type { Component, Configuration, Environment, Network, Revision, Secret } from "../schemas";
 import { EnvironmentFields } from "./environment-fields";
 import { NetworkingFields } from "./networking-fields";
 import { VolumeFields } from "./volume-fields";
@@ -12,6 +13,7 @@ type Props = {
   clusters: { id: string; name: string }[];
   busy: boolean;
   secrets: Secret[];
+  domains: Domain[];
   onSave: (draft: Configuration) => void;
   onCancel: () => void;
 };
@@ -25,7 +27,15 @@ const emptyConfiguration: Configuration = {
   volumes: [],
 };
 
-export function ApplicationForm({ revision, clusters, busy, secrets, onSave, onCancel }: Props) {
+export function ApplicationForm({
+  revision,
+  clusters,
+  busy,
+  secrets,
+  domains,
+  onSave,
+  onCancel,
+}: Props) {
   const [draft, setDraft] = useState(revision?.configuration ?? emptyConfiguration);
 
   function changeComponent(component: Component) {
@@ -54,6 +64,7 @@ export function ApplicationForm({ revision, clusters, busy, secrets, onSave, onC
         ...environment,
         variables: environment.variables.filter((variable) => variable.componentId !== id),
         secretBindings: environment.secretBindings.filter((binding) => binding.componentId !== id),
+        routes: environment.routes.filter((route) => endpointIds.has(route.endpointId)),
         overrides: Object.fromEntries(
           Object.entries(environment.overrides).filter(([componentId]) => componentId !== id),
         ),
@@ -80,6 +91,19 @@ export function ApplicationForm({ revision, clusters, busy, secrets, onSave, onC
           .map((binding) =>
             binding.build ? binding : { ...binding, buildMode: "secret" as const },
           ),
+      })),
+    });
+  }
+
+  /** A removed endpoint takes its public routes with it. */
+  function changeNetwork(network: Network) {
+    const endpointIds = new Set(network.endpoints.map(({ id }) => id));
+    setDraft({
+      ...draft,
+      network,
+      environments: draft.environments.map((environment) => ({
+        ...environment,
+        routes: environment.routes.filter((route) => endpointIds.has(route.endpointId)),
       })),
     });
   }
@@ -325,7 +349,7 @@ export function ApplicationForm({ revision, clusters, busy, secrets, onSave, onC
         <NetworkingFields
           components={draft.components}
           network={draft.network}
-          onChange={(network) => setDraft({ ...draft, network })}
+          onChange={changeNetwork}
         />
         <section className="space-y-3">
           <div className="flex items-center justify-between gap-3">
@@ -347,6 +371,7 @@ export function ApplicationForm({ revision, clusters, busy, secrets, onSave, onC
                       overrides: {},
                       variables: [],
                       secretBindings: [],
+                      routes: [],
                     },
                   ],
                 })
@@ -362,6 +387,8 @@ export function ApplicationForm({ revision, clusters, busy, secrets, onSave, onC
               components={draft.components}
               clusters={clusters}
               secrets={secrets}
+              endpoints={draft.network.endpoints}
+              domains={domains}
               existing={
                 revision?.configuration.environments.some(({ id }) => id === environment.id) ??
                 false

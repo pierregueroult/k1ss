@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { domainStatusSchema, hostnameSchema, pathSchema } from "../domains/schemas";
+
 const VARIABLE = "Each variable needs a component and a unique environment variable name";
 const BINDING = "Each secret binding needs a component, a secret and a unique environment variable";
 
@@ -76,6 +78,17 @@ export const secretSchema = z.object({
 
 export type Secret = z.output<typeof secretSchema>;
 
+const ENDPOINT = "A route needs a TCP endpoint of this application";
+
+const routeSchema = z.object({
+  id: z.uuid(),
+  endpointId: z.uuid(ENDPOINT),
+  hostname: hostnameSchema,
+  path: pathSchema.default("/"),
+});
+
+export type Route = z.output<typeof routeSchema>;
+
 const environmentSchema = z.object({
   id: z.uuid(),
   name: nameSchema,
@@ -90,6 +103,7 @@ const environmentSchema = z.object({
     .array(bindingSchema)
     .max(64, "An environment can define at most 64 secret bindings")
     .default([]),
+  routes: z.array(routeSchema).max(32, "An environment can define at most 32 routes").default([]),
 });
 
 const endpointSchema = z.object({
@@ -137,9 +151,35 @@ export const configurationSchema = z
     network: networkSchema.default({ endpoints: [], connections: [] }),
     volumes: z.array(volumeSchema).max(20).default([]),
   })
-  .superRefine(({ components, environments }, context) => {
+  .superRefine(({ components, environments, network }, context) => {
     const sources = new Set(components.filter(({ git }) => git).map(({ id }) => id));
+    const tcp = new Set(
+      network.endpoints.filter(({ protocol }) => protocol === "tcp").map(({ id }) => id),
+    );
+    const owners = new Map<string, string>();
     environments.forEach((environment, index) => {
+      const pairs = new Set<string>();
+      environment.routes.forEach((route, position) => {
+        const path = ["environments", index, "routes", position];
+        if (!tcp.has(route.endpointId))
+          context.addIssue({ code: "custom", path, message: ENDPOINT });
+        const pair = `${route.hostname}${route.path}`;
+        if (pairs.has(pair))
+          context.addIssue({
+            code: "custom",
+            path,
+            message: "Each hostname and path pair must be unique in an environment",
+          });
+        pairs.add(pair);
+        const owner = owners.get(route.hostname) ?? environment.id;
+        if (owner !== environment.id)
+          context.addIssue({
+            code: "custom",
+            path,
+            message: "A hostname belongs to one environment only",
+          });
+        owners.set(route.hostname, owner);
+      });
       const names = new Set<string>();
       const inputs = [
         ...environment.secretBindings.map((binding, position) => ({
@@ -236,5 +276,27 @@ export const logPageSchema = z.object({
   nextOffset: z.number().int().nonnegative(),
   complete: z.boolean(),
 });
+
+const routeStateSchema = z.object({
+  id: z.uuid(),
+  endpointId: z.uuid(),
+  hostname: z.string(),
+  path: z.string(),
+  status: z.enum(["waitingDns", "active"]),
+  dnsStatus: domainStatusSchema,
+  message: z.string().nullable(),
+  checkedAt: z.iso.datetime({ offset: true }).nullable(),
+  certificate: z.enum(["issued", "pending", "failed"]).nullable(),
+  certificateMessage: z.string().nullable(),
+  reachable: z.boolean().nullable(),
+  reachableMessage: z.string().nullable(),
+});
+
+export const environmentRoutesSchema = z.array(
+  z.object({ environmentId: z.uuid(), routes: z.array(routeStateSchema) }),
+);
+
+export type RouteState = z.output<typeof routeStateSchema>;
+export type EnvironmentRoutes = z.output<typeof environmentRoutesSchema>;
 
 export type LogPage = z.output<typeof logPageSchema>;

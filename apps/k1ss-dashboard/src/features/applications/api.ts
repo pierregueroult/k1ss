@@ -8,6 +8,7 @@ import {
   configurationSchema,
   logPageSchema,
   deploymentSchema,
+  environmentRoutesSchema,
   environmentStateSchema,
   revisionSchema,
   releaseSummarySchema,
@@ -103,6 +104,24 @@ export const environmentStatesQuery = (sessionId: string, id: string) =>
       request(`/applications/${id}/environments`, z.array(environmentStateSchema), { signal }),
     enabled: Boolean(id),
     refetchInterval: 3000,
+  });
+
+/**
+ * Polls every 15 s while a route is not active and reachable: DNS checks,
+ * certificates and probes move on their own.
+ */
+export const routesQuery = (sessionId: string, id: string) =>
+  queryOptions({
+    queryKey: [...applicationsQuery(sessionId).queryKey, id, "routes"],
+    queryFn: ({ signal }) =>
+      request(`/applications/${id}/routes`, environmentRoutesSchema, { signal }),
+    enabled: Boolean(id),
+    refetchInterval: (query) =>
+      query.state.data?.some(({ routes }) =>
+        routes.some(({ status, reachable }) => status !== "active" || reachable !== true),
+      )
+        ? 15000
+        : false,
   });
 
 export const secretsQuery = (sessionId: string, id: string, enabled: boolean) =>

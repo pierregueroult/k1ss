@@ -6,7 +6,9 @@ import { NativeSelect, NativeSelectOption } from "@k1ss/components/native-select
 import { Switch } from "@k1ss/components/switch";
 import { useId } from "react";
 
-import type { Binding, Component, Environment, Secret, Variable } from "../schemas";
+import type { Domain } from "../../domains/schemas";
+import type { Binding, Component, Environment, Network, Secret, Variable } from "../schemas";
+import { RouteFields } from "./route-fields";
 
 type Props = {
   environment: Environment;
@@ -14,6 +16,8 @@ type Props = {
   clusters: { id: string; name: string }[];
   existing: boolean;
   secrets: Secret[];
+  endpoints: Network["endpoints"];
+  domains: Domain[];
   onChange: (environment: Environment) => void;
   onRemove: () => void;
 };
@@ -24,6 +28,8 @@ export function EnvironmentFields({
   clusters,
   existing,
   secrets,
+  endpoints,
+  domains,
   onChange,
   onRemove,
 }: Props) {
@@ -372,6 +378,12 @@ export function EnvironmentFields({
           ))}
         </div>
       )}
+      <RouteFields
+        routes={environment.routes}
+        endpoints={endpoints}
+        domains={domains.filter(({ clusterId }) => clusterId === environment.clusterId)}
+        onChange={(routes) => onChange({ ...environment, routes })}
+      />
       <Button type="button" variant="outline" onClick={onRemove}>
         Remove environment
       </Button>

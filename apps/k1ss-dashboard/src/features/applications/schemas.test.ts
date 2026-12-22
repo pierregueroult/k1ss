@@ -1,10 +1,19 @@
 import { describe, expect, it } from "vitest";
 
-import { bindingSchema, buildSchema, configurationSchema, variableSchema } from "./schemas";
+import {
+  bindingSchema,
+  buildSchema,
+  configurationSchema,
+  environmentRoutesSchema,
+  variableSchema,
+} from "./schemas";
 
 const API = "3f1d2c4b-5a6e-4f70-8a9b-0c1d2e3f4a5b";
 const WEB = "4a2e3d5c-6b7f-4a81-9bac-1d2e3f4a5b6c";
 const SECRET = "5b3f4e6d-7c80-4b92-8cbd-2e3f4a5b6c7d";
+const HTTP = "8e627b90-afb3-4ec5-9f0a-5b6c7d8e9fa0";
+const DNS = "9f738ca1-b0c4-4fd6-8a1b-6c7d8e9fa0b1";
+const ROUTE = "a0849db2-c1d5-4ae7-9b2c-7d8e9fa0b1c2";
 
 const build = {
   id: "a".repeat(64),
@@ -94,6 +103,13 @@ function configuration(environment: Record<string, unknown>) {
       },
       { id: WEB, name: "web", kind: "service", image: "nginx:1", replicas: 1 },
     ],
+    network: {
+      endpoints: [
+        { id: HTTP, name: "http", componentId: WEB, port: 8080, protocol: "tcp" },
+        { id: DNS, name: "dns", componentId: API, port: 53, protocol: "udp" },
+      ],
+      connections: [],
+    },
     environments: [
       {
         id: "6c405f7e-8d91-4ca3-9dce-3f4a5b6c7d8e",
@@ -154,6 +170,119 @@ describe("configurationSchema", () => {
     ).toBe(false);
     expect(
       configurationSchema.safeParse(configuration({ secretBindings: bindings(65) })).success,
+    ).toBe(false);
+  });
+});
+
+describe("routes", () => {
+  const route = {
+    id: ROUTE,
+    endpointId: HTTP,
+    hostname: "reservations.hotel-vaulnaire.test",
+    path: "/",
+  };
+
+  it("reads an environment saved before routes as an empty list", () => {
+    expect(configurationSchema.parse(configuration({})).environments[0]?.routes).toEqual([]);
+  });
+
+  it("keeps the routes of a configuration unchanged", () => {
+    const parsed = configurationSchema.parse(configuration({ routes: [route] }));
+    expect(parsed.environments[0]?.routes).toEqual([route]);
+    expect(configurationSchema.parse(parsed).environments[0]?.routes).toEqual([route]);
+  });
+
+  it("normalizes the hostname and the path like the API", () => {
+    const parsed = configurationSchema.parse(
+      configuration({
+        routes: [{ ...route, hostname: "Reservations.Hotel-Vaulnaire.TEST", path: "/api/" }],
+      }),
+    );
+    expect(parsed.environments[0]?.routes[0]).toMatchObject({
+      hostname: "reservations.hotel-vaulnaire.test",
+      path: "/api",
+    });
+  });
+
+  it("needs a TCP endpoint of the application", () => {
+    const result = configurationSchema.safeParse(
+      configuration({ routes: [{ ...route, endpointId: DNS }] }),
+    );
+    expect(result.error?.issues[0]?.message).toBe(
+      "A route needs a TCP endpoint of this application",
+    );
+  });
+
+  it("refuses the same hostname and path twice in an environment", () => {
+    const result = configurationSchema.safeParse(
+      configuration({ routes: [route, { ...route, id: SECRET, path: "" }] }),
+    );
+    expect(result.error?.issues[0]?.message).toBe(
+      "Each hostname and path pair must be unique in an environment",
+    );
+  });
+
+  it("caps routes at 32 per environment", () => {
+    const routes = Array.from({ length: 33 }, (_, index) => ({
+      ...route,
+      id: crypto.randomUUID(),
+      path: `/r${index}`,
+    }));
+    expect(
+      configurationSchema.safeParse(configuration({ routes: routes.slice(0, 32) })).success,
+    ).toBe(true);
+    expect(configurationSchema.safeParse(configuration({ routes })).error?.issues[0]?.message).toBe(
+      "An environment can define at most 32 routes",
+    );
+  });
+});
+
+describe("environmentRoutesSchema", () => {
+  const status = {
+    id: ROUTE,
+    endpointId: HTTP,
+    hostname: "reservations.hotel-vaulnaire.test",
+    path: "/",
+    status: "waitingDns",
+    dnsStatus: "error",
+    message: "reservations.hotel-vaulnaire.test points to 198.51.100.4",
+    checkedAt: "2026-12-22T10:10:00.5Z",
+    certificate: null,
+    certificateMessage: null,
+    reachable: null,
+    reachableMessage: null,
+  };
+
+  it("reads a route waiting for its DNS records", () => {
+    const [environment] = environmentRoutesSchema.parse([{ environmentId: DNS, routes: [status] }]);
+    expect(environment?.routes[0]).toMatchObject({ status: "waitingDns", dnsStatus: "error" });
+  });
+
+  it("reads an active route with its certificate and probe", () => {
+    const [environment] = environmentRoutesSchema.parse([
+      {
+        environmentId: DNS,
+        routes: [
+          {
+            ...status,
+            status: "active",
+            dnsStatus: "verified",
+            message: null,
+            certificate: "issued",
+            reachable: false,
+            reachableMessage: "Connection refused",
+          },
+        ],
+      },
+    ]);
+    expect(environment?.routes[0]).toMatchObject({ certificate: "issued", reachable: false });
+  });
+
+  it("rejects an unknown state", () => {
+    expect(
+      environmentRoutesSchema.safeParse([
+        { environmentId: DNS, routes: [{ ...status, status: "ready" }] },
+      ]).success,
     ).toBe(false);
   });
 });

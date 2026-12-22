@@ -16,6 +16,7 @@ import { useState } from "react";
 import { RequestError } from "../../auth/components/forms";
 import { useIdentity } from "../../auth/hooks/identity";
 import { clustersQuery } from "../../clusters/api";
+import { domainsQuery } from "../../domains/api";
 import {
   applicationsApi,
   applicationsQuery,
@@ -23,6 +24,7 @@ import {
   deploymentsQuery,
   environmentStatesQuery,
   revisionsQuery,
+  routesQuery,
   secretsQuery,
 } from "../api";
 import type { Configuration, Revision } from "../schemas";
@@ -32,6 +34,7 @@ import { ApplicationObservability } from "./application-observability";
 import { ApplicationSecrets } from "./application-secrets";
 import { BuildList } from "./build-list";
 import { ReleaseHistory } from "./release-history";
+import { RouteStatus } from "./route-status";
 
 export function ApplicationsPage() {
   const { session, user } = useIdentity();
@@ -43,6 +46,7 @@ export function ApplicationsPage() {
   const [selectedId, setSelectedId] = useState("");
   const [editing, setEditing] = useState<Revision | "new" | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const domains = useQuery({ ...domainsQuery(session.id), enabled: Boolean(editing) });
   const selected = applications.data?.find(({ applicationId }) => applicationId === selectedId);
   const history = useQuery(revisionsQuery(session.id, selected?.applicationId ?? ""));
   const deploymentOptions = deploymentsQuery(session.id, selected?.applicationId ?? "");
@@ -107,6 +111,9 @@ export function ApplicationsPage() {
       void client.invalidateQueries({
         queryKey: buildsQuery(session.id, revision.applicationId).queryKey,
       });
+      void client.invalidateQueries({
+        queryKey: routesQuery(session.id, revision.applicationId).queryKey,
+      });
       setSelectedId(revision.applicationId);
       setEditing(null);
     },
@@ -138,12 +145,13 @@ export function ApplicationsPage() {
             <CardTitle>{editing === "new" ? "New application" : "Edit configuration"}</CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
-            <RequestError error={save.error ?? clusters.error} />
+            <RequestError error={save.error ?? clusters.error ?? domains.error} />
             <ApplicationForm
               revision={editing === "new" ? undefined : editing}
               clusters={clusters.data?.clusters ?? []}
               busy={save.isPending}
               secrets={editing === "new" ? [] : (secrets.data ?? [])}
+              domains={domains.data ?? []}
               onSave={save.mutate}
               onCancel={() => edit(null)}
             />
@@ -351,6 +359,12 @@ export function ApplicationsPage() {
                     })}
                   </ul>
                 </section>
+                <RouteStatus
+                  key={`routes-${selected.applicationId}`}
+                  sessionId={session.id}
+                  applicationId={selected.applicationId}
+                  configuration={selected.configuration}
+                />
                 {canManage && (
                   <>
                     <RequestError error={secrets.error} />

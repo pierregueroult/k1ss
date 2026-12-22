@@ -14,6 +14,7 @@ import {
   IconSettings,
   IconStack2,
   IconUsers,
+  IconWorld,
 } from "@k1ss/components/icons";
 
 export const navigation = [
@@ -24,6 +25,7 @@ export const navigation = [
       { label: "Clusters", to: "/clusters", icon: IconStack2 },
       { label: "Network", to: "/network", icon: IconNetwork },
       { label: "Gateways", to: "/gateways", icon: IconRouter },
+      { label: "Domains", to: "/domains", icon: IconWorld },
       { label: "Storage", to: "/storage", icon: IconDatabase },
     ],
   },
