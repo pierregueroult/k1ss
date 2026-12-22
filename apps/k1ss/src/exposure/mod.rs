@@ -5,10 +5,6 @@ pub(crate) mod checks;
 pub(crate) mod controller_route;
 pub(crate) mod dns;
 pub(crate) mod domains;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the route handlers validate hostnames and paths")
-)]
 pub(crate) mod names;
 pub(crate) mod system;
 pub(crate) mod traefik;

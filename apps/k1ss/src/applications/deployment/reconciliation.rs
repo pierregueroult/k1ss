@@ -178,6 +178,23 @@ pub(in crate::applications) fn effective(config: &Configuration, target: Uuid) -
     {
         items.push(json!(variables));
     }
+    // Absent before public routes existed, so that older snapshots keep their
+    // identity.
+    let routes = environment
+        .routes
+        .iter()
+        .map(|item| {
+            (
+                item.id,
+                json!({"endpoint":item.endpoint_id,"hostname":item.hostname,"path":item.path}),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    if !routes.is_empty()
+        && let Some(items) = identity.as_array_mut()
+    {
+        items.push(json!({ "routes": routes }));
+    }
     Some(identity)
 }
 
@@ -215,6 +232,32 @@ pub(super) async fn observation(
         plan: serde_json::from_str(&applied.plan)?,
         materials: Vec::new(),
     }))
+}
+
+/// Applies the environment's current release again, as a drift repair does,
+/// so that the agent reconciles what changed outside the configuration, such
+/// as its active public routes. Returns whether an operation was queued:
+/// nothing is queued for a suspended or never deployed environment, while an
+/// operation runs, or after a failure, whose retry or next deployment applies
+/// the current state.
+pub(in crate::applications) async fn redeploy(
+    db: &DatabaseTransaction,
+    target: Uuid,
+) -> Result<bool, Error> {
+    let Some(applied) = latest(db, target).await? else {
+        return Ok(false);
+    };
+    if applied.phase != "succeeded" || applied.release_id.is_none() {
+        return Ok(false);
+    }
+    if super::lifecycle::target(db, applied.application_id, target)
+        .await?
+        .suspended
+    {
+        return Ok(false);
+    }
+    repair(db, applied).await?;
+    Ok(true)
 }
 
 pub(super) async fn repair(

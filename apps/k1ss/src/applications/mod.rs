@@ -4,6 +4,7 @@ pub(crate) mod git;
 pub(crate) mod layout;
 mod networking;
 pub(crate) mod observability;
+pub(crate) mod routes;
 pub(crate) mod secrets;
 mod volumes;
 
@@ -114,6 +115,7 @@ pub(crate) async fn save(
     previous: Option<i32>,
     author_id: String,
     mut configuration: Configuration,
+    controller_domain: Option<&str>,
 ) -> Result<Revision, Error> {
     configuration.validate()?;
     secrets::validate_scope(db, id, &configuration).await?;
@@ -172,6 +174,7 @@ pub(crate) async fn save(
         }
     };
     sync_environments(db, id, &configuration).await?;
+    routes::sync(db, id, &configuration, controller_domain).await?;
     application_revision::ActiveModel {
         application_id: Set(id),
         number: Set(number),

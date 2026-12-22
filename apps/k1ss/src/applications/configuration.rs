@@ -55,6 +55,8 @@ pub(super) struct Environment {
     pub(super) variables: Vec<Variable>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) secret_bindings: Vec<super::secrets::Binding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) routes: Vec<super::routes::Route>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -166,6 +168,7 @@ impl Configuration {
             validate_namespace(environment)?;
             super::secrets::validate_bindings(&environment.secret_bindings, &components, &sources)?;
             validate_variables(environment, &components, &sources)?;
+            super::routes::validate(environment, &self.network)?;
             for (&component, value) in &environment.overrides {
                 if !components.contains(&component) {
                     return Err(Error::Invalid("An override references a missing component"));
@@ -176,6 +179,7 @@ impl Configuration {
                 .overrides
                 .retain(|_, value| value.image.is_some() || value.replicas.is_some());
         }
+        super::routes::validate_hostnames(&self.environments)?;
         self.validate_volumes()
     }
 }
@@ -333,6 +337,28 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&effective)?,
             PRE_LOT2_EFFECTIVE.trim_end()
+        );
+        Ok(())
+    }
+
+    const PRE_LOT3_SNAPSHOT: &str = include_str!("testdata/pre-lot3-snapshot.json");
+    const PRE_LOT3_EFFECTIVE: &str = include_str!("testdata/pre-lot3-effective.json");
+
+    /// A snapshot saved before public routes existed, with every field of the
+    /// time, keeps its bytes and its deployment identity, so that it triggers
+    /// no redeployment.
+    #[test]
+    fn pre_lot3_snapshot_keeps_its_bytes_and_deployment_identity() -> anyhow::Result<()> {
+        let config: Configuration = serde_json::from_str(PRE_LOT3_SNAPSHOT)?;
+        assert!(config.environments[0].routes.is_empty());
+        let serialized = serde_json::to_string(&config)?;
+        assert_eq!(serialized, PRE_LOT3_SNAPSHOT.trim_end());
+        assert!(!serialized.contains("\"routes\""));
+        let effective =
+            super::super::deployment::reconciliation::effective(&config, ENVIRONMENT.parse()?);
+        assert_eq!(
+            serde_json::to_string(&effective)?,
+            PRE_LOT3_EFFECTIVE.trim_end()
         );
         Ok(())
     }

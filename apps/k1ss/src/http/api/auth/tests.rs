@@ -1316,3 +1316,117 @@ async fn domains_are_read_by_members_and_written_by_admins() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn routes_are_read_by_members_and_reserve_their_hostname() -> Result<()> {
+    use crate::{
+        applications::routes::tests::{configuration, insert_domain, route},
+        exposure::{ControllerDomain, domains::tests::insert_cluster},
+    };
+
+    let directory = tempfile::tempdir()?;
+    let (database, router) = owner_router(&directory).await?;
+    let (owner, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let member = member_cookie(&router, &owner).await?;
+    let router = router.layer(axum::Extension(ControllerDomain(
+        "dash.hotel-vaulnaire.example".to_owned(),
+    )));
+    let cluster = insert_cluster(&database).await?;
+    let domain = insert_domain(&database, "hotel-vaulnaire.example", cluster, "verified").await?;
+    let with = |environment: uuid::Uuid, hostname: &str| {
+        configuration(&[(environment, cluster, json!([route(hostname, "/")]))])
+    };
+    let create = |body: Value| {
+        send(
+            &router,
+            Method::POST,
+            "/api/applications",
+            Some(&owner),
+            None,
+            Some(body),
+        )
+    };
+
+    let (status, _, body) =
+        create(with(uuid::Uuid::new_v4(), "dash.hotel-vaulnaire.example")).await?;
+    assert_eq!(
+        (status, body["message"].as_str()),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("This hostname belongs to the controller")
+        )
+    );
+    let environment = uuid::Uuid::new_v4();
+    let (status, _, created) = create(with(environment, "App.Hotel-Vaulnaire.example")).await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let routes = format!(
+        "/api/applications/{}/routes",
+        created["applicationId"]
+            .as_str()
+            .context("application ID")?
+    );
+    let (status, _, listed) =
+        send(&router, Method::GET, &routes, Some(&member), None, None).await?;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed[0]["environmentId"], environment.to_string());
+    let listed = &listed[0]["routes"][0];
+    assert_eq!(listed["hostname"], "app.hotel-vaulnaire.example");
+    assert_eq!(listed["path"], "/");
+    assert_eq!(listed["status"], "waitingDns");
+    assert_eq!(listed["dnsStatus"], "pending");
+    let (status, _, _) = send(&router, Method::GET, &routes, None, None, None).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = send(
+        &router,
+        Method::GET,
+        &format!("/api/applications/{}/routes", uuid::Uuid::new_v4()),
+        Some(&member),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _, body) = send(
+        &router,
+        Method::DELETE,
+        &format!("/api/domains/{domain}"),
+        Some(&owner),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(
+        (status, body["message"].as_str()),
+        (StatusCode::CONFLICT, Some("This domain is used by a route"))
+    );
+    let (status, _, body) =
+        create(with(uuid::Uuid::new_v4(), "app.hotel-vaulnaire.example")).await?;
+    assert_eq!(
+        (status, body["message"].as_str()),
+        (StatusCode::CONFLICT, Some("Hostname is already used"))
+    );
+
+    // Two saves racing for the same hostname: exactly one wins.
+    let (first, second) = tokio::join!(
+        create(with(uuid::Uuid::new_v4(), "booking.brumelonde.example")),
+        create(with(uuid::Uuid::new_v4(), "booking.brumelonde.example")),
+    );
+    let (first, second) = (first?, second?);
+    let mut statuses = [first.0, second.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::CREATED, StatusCode::CONFLICT],
+        "{} {}",
+        first.2,
+        second.2
+    );
+    let loser = if first.0 == StatusCode::CONFLICT {
+        first.2
+    } else {
+        second.2
+    };
+    assert_eq!(loser["message"], "Hostname is already used");
+    Ok(())
+}

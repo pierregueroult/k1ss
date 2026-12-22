@@ -1,24 +1,33 @@
-//! DNS checks of the domains: every 10 minutes, at creation and on demand.
+//! DNS checks of the domains and of the route hostnames: every 10 minutes, at
+//! creation and on demand. An environment whose active routes change with a
+//! check is redeployed.
 
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, DatabaseConnection, EntityTrait, IntoActiveModel,
-    QueryOrder, prelude::DateTimeUtc,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
+    IntoActiveModel, QueryFilter, QueryOrder, prelude::DateTimeUtc,
 };
 use tokio::{task::JoinHandle, time::MissedTickBehavior};
 use uuid::Uuid;
 
 use super::{
-    dns::{Lookup, Resolver, Verdict, judge},
+    dns::{Addresses, Lookup, Resolver, Verdict, judge},
     domains,
 };
-use crate::database::entity::domain::{self, DomainStatus};
+use crate::{
+    applications::routes,
+    database::entity::{
+        application_environment,
+        domain::{self, DomainStatus},
+        public_hostname,
+    },
+};
 
 const PERIOD: Duration = Duration::from_secs(10 * 60);
 
-/// Checks every domain now, then every 10 minutes.
+/// Checks every domain and hostname now, then every 10 minutes.
 pub(crate) fn spawn(database: DatabaseConnection, resolver: Resolver) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(PERIOD);
@@ -32,20 +41,33 @@ pub(crate) fn spawn(database: DatabaseConnection, resolver: Resolver) -> JoinHan
     })
 }
 
-/// Checks every domain one after the other; a failure on one does not stop
-/// the others.
+/// Checks every domain, then every route hostname, one after the other; a
+/// failure on one does not stop the others.
 pub(crate) async fn run_once(database: &DatabaseConnection, resolver: &impl Lookup) -> Result<()> {
-    let all = domain::Entity::find()
-        .order_by_asc(domain::Column::Name)
-        .all(database)
-        .await?;
-    for domain in all {
-        let name = domain.name.clone();
-        if let Err(error) = check(database, resolver, domain).await {
-            eprintln!("Failed to check the domain {name}: {error:#}");
+    redeploying(database, async {
+        let all = domain::Entity::find()
+            .order_by_asc(domain::Column::Name)
+            .all(database)
+            .await?;
+        for domain in all {
+            let name = domain.name.clone();
+            if let Err(error) = check(database, resolver, domain).await {
+                eprintln!("Failed to check the domain {name}: {error:#}");
+            }
         }
-    }
-    Ok(())
+        let hostnames = public_hostname::Entity::find()
+            .order_by_asc(public_hostname::Column::Hostname)
+            .all(database)
+            .await?;
+        for hostname in hostnames {
+            let name = hostname.hostname.clone();
+            if let Err(error) = check_hostname(database, resolver, hostname).await {
+                eprintln!("Failed to check the hostname {name}: {error:#}");
+            }
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Checks one domain and returns it as saved, or `None` when it does not
@@ -55,16 +77,85 @@ pub(crate) async fn check_domain(
     resolver: &impl Lookup,
     id: Uuid,
 ) -> Result<Option<domain::Model>> {
-    match domain::Entity::find_by_id(id).one(database).await? {
-        Some(domain) => check(database, resolver, domain).await,
-        None => Ok(None),
+    redeploying(database, async {
+        match domain::Entity::find_by_id(id).one(database).await? {
+            Some(domain) => check(database, resolver, domain).await,
+            None => Ok(None),
+        }
+    })
+    .await
+}
+
+/// Checks the hostnames of the application that were never checked: those
+/// its last save added.
+pub(crate) async fn check_new_hostnames(
+    database: &DatabaseConnection,
+    resolver: &impl Lookup,
+    application: Uuid,
+) -> Result<()> {
+    let hostnames = public_hostname::Entity::find()
+        .filter(public_hostname::Column::ApplicationId.eq(application))
+        .filter(public_hostname::Column::CheckedAt.is_null())
+        .order_by_asc(public_hostname::Column::Hostname)
+        .all(database)
+        .await?;
+    if hostnames.is_empty() {
+        return Ok(());
     }
+    redeploying(database, async {
+        for hostname in hostnames {
+            check_hostname(database, resolver, hostname).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Runs `checks`, then redeploys the environments whose active routes they
+/// changed.
+async fn redeploying<T>(
+    database: &DatabaseConnection,
+    checks: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let before = routes::active_sets(database).await?;
+    let outcome = checks.await?;
+    routes::redeploy_changed(database, &before).await?;
+    Ok(outcome)
 }
 
 enum Outcome {
     Judged(Verdict),
     /// The resolver failed (SERVFAIL, timeout, network): not a verdict.
     Failed(String),
+}
+
+/// Looks `name` up, unless the cluster has no public entry to compare with.
+async fn resolve(resolver: &impl Lookup, expected: &Addresses, name: &str) -> Outcome {
+    if expected.ipv4.is_empty() && expected.ipv6.is_empty() {
+        return Outcome::Judged(Verdict::NoPublicEntry);
+    }
+    match resolver.lookup(name).await {
+        Ok(found) => Outcome::Judged(judge(&found, expected)),
+        Err(error) => Outcome::Failed(format!("{error:#}")),
+    }
+}
+
+/// The status and message to save for `name`. A resolver failure keeps a
+/// verified status and its message; any other status keeps its value with the
+/// failure as message.
+fn decide(
+    outcome: Outcome,
+    name: &str,
+    status: &DomainStatus,
+    message: Option<String>,
+) -> (DomainStatus, Option<String>) {
+    match outcome {
+        Outcome::Judged(verdict) => judged(name, verdict),
+        Outcome::Failed(_) if *status == DomainStatus::Verified => {
+            (DomainStatus::Verified, message)
+        }
+        Outcome::Failed(reason) => (status.clone(), Some(format!("DNS check failed: {reason}"))),
+    }
 }
 
 /// Resolves outside any transaction, then saves the outcome on the domain as
@@ -75,14 +166,8 @@ async fn check(
     domain: domain::Model,
 ) -> Result<Option<domain::Model>> {
     let expected = domains::expected_addresses(database, domain.cluster_id).await?;
-    let outcome = if expected.ipv4.is_empty() && expected.ipv6.is_empty() {
-        Outcome::Judged(Verdict::NoPublicEntry)
-    } else {
-        match resolver.lookup(&domains::check_name(&domain.name)).await {
-            Ok(found) => Outcome::Judged(judge(&found, &expected)),
-            Err(error) => Outcome::Failed(format!("{error:#}")),
-        }
-    };
+    let name = domains::check_name(&domain.name);
+    let outcome = resolve(resolver, &expected, &name).await;
 
     let transaction = crate::database::begin_write(database).await?;
     let Some(current) = domain::Entity::find_by_id(domain.id)
@@ -91,16 +176,7 @@ async fn check(
     else {
         return Ok(None);
     };
-    let (status, message) = match outcome {
-        Outcome::Judged(verdict) => judged(&current.name, verdict),
-        Outcome::Failed(_) if current.status == DomainStatus::Verified => {
-            (DomainStatus::Verified, current.message.clone())
-        }
-        Outcome::Failed(reason) => (
-            current.status.clone(),
-            Some(format!("DNS check failed: {reason}")),
-        ),
-    };
+    let (status, message) = decide(outcome, &name, &current.status, current.message.clone());
     let mut model = current.into_active_model();
     model.status = Set(status);
     model.message = Set(message);
@@ -110,10 +186,51 @@ async fn check(
     Ok(Some(saved))
 }
 
+/// Checks a route hostname against the public entries of its environment's
+/// cluster, like a domain, and saves the outcome unless the hostname was
+/// released or moved to another environment meanwhile.
+async fn check_hostname(
+    database: &DatabaseConnection,
+    resolver: &impl Lookup,
+    hostname: public_hostname::Model,
+) -> Result<()> {
+    let Some(environment) = application_environment::Entity::find_by_id(hostname.environment_id)
+        .one(database)
+        .await?
+    else {
+        return Ok(());
+    };
+    let expected = domains::expected_addresses(database, environment.cluster_id).await?;
+    let outcome = resolve(resolver, &expected, &hostname.hostname).await;
+
+    let transaction = crate::database::begin_write(database).await?;
+    let Some(current) = public_hostname::Entity::find_by_id(hostname.hostname)
+        .one(&transaction)
+        .await?
+        .filter(|current| current.environment_id == hostname.environment_id)
+    else {
+        return Ok(());
+    };
+    let (status, message) = decide(
+        outcome,
+        &current.hostname,
+        &current.status,
+        current.message.clone(),
+    );
+    let mut model = current.into_active_model();
+    model.status = Set(status);
+    model.message = Set(message);
+    model.checked_at = Set(Some(DateTimeUtc::from(SystemTime::now())));
+    model.update(&transaction).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+/// `name` is the name that was looked up.
 fn judged(name: &str, verdict: Verdict) -> (DomainStatus, Option<String>) {
     let message = match verdict {
         Verdict::Verified => return (DomainStatus::Verified, None),
-        Verdict::Missing => format!("No address found for {}", domains::check_name(name)),
+        Verdict::Missing => format!("No address found for {name}"),
         Verdict::Unexpected(addresses) => format!(
             "{} is not a public entry of this cluster",
             addresses
@@ -222,6 +339,85 @@ mod tests {
             .await?
             .and_then(|domain| domain.checked_at)
             .expect("checked"))
+    }
+
+    #[tokio::test]
+    async fn a_hostname_that_becomes_active_redeploys_its_environment() -> Result<()> {
+        use serde_json::json;
+
+        use crate::{
+            applications::routes::tests::{
+                configuration, deployed, hostname, insert_author, route, save,
+            },
+            database::entity::application_deployment_operation as operation,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let database = database::open(&directory.path().join("k1ss.db")).await?;
+        insert_author(&database).await?;
+        let cluster = insert_cluster(&database).await?;
+        insert_node(&database, cluster, true, Some("203.0.113.10"), None).await?;
+        let (application, environment) = (Uuid::new_v4(), Uuid::new_v4());
+        let routes = json!([route("booking.brumelonde.example", "/")]);
+        save(
+            &database,
+            application,
+            None,
+            &configuration(&[(environment, cluster, routes)]),
+        )
+        .await??;
+        deployed(&database, application, environment).await?;
+        let operations = || async {
+            operation::Entity::find()
+                .filter(operation::Column::EnvironmentId.eq(environment))
+                .order_by_asc(operation::Column::CreatedAt)
+                .all(&database)
+                .await
+        };
+        let state = || async {
+            let saved = hostname(&database, "booking.brumelonde.example")
+                .await?
+                .expect("reserved");
+            anyhow::Ok((saved.status, saved.message))
+        };
+        let resolver = FakeResolver::default();
+
+        // The save checks its new hostname: still elsewhere, nothing to do.
+        resolver.answer(Ok(&["198.51.100.7"]));
+        check_new_hostnames(&database, &resolver, application).await?;
+        assert_eq!(
+            state().await?,
+            (
+                DomainStatus::Error,
+                Some("198.51.100.7 is not a public entry of this cluster".to_owned())
+            )
+        );
+        assert_eq!(
+            *resolver.asked.lock().unwrap(),
+            ["booking.brumelonde.example"]
+        );
+        check_new_hostnames(&database, &resolver, application).await?;
+        assert_eq!(resolver.asked.lock().unwrap().len(), 1, "checked once");
+        assert_eq!(operations().await?.len(), 1);
+
+        resolver.answer(Ok(&["203.0.113.10"]));
+        run_once(&database, &resolver).await?;
+        assert_eq!(state().await?, (DomainStatus::Verified, None));
+        let all = operations().await?;
+        assert_eq!(all.len(), 2, "the route became active");
+        assert_eq!(all[1].phase, "applying");
+        assert_eq!(all[1].release_id, all[0].release_id);
+
+        database
+            .execute_unprepared("UPDATE application_deployment_operations SET phase = 'succeeded'")
+            .await?;
+        run_once(&database, &resolver).await?;
+        assert_eq!(operations().await?.len(), 2, "nothing changed");
+
+        resolver.answer(Ok(&["198.51.100.7"]));
+        run_once(&database, &resolver).await?;
+        assert_eq!(operations().await?.len(), 3, "the route went down");
+        Ok(())
     }
 
     #[tokio::test]

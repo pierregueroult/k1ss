@@ -14,6 +14,14 @@ The React Flow editor visualizes components, volumes, endpoints, and connections
 
 Create secrets at application or environment scope and bind them to component environment variables. k1ss encrypts secret values at rest, exposes metadata through the application API, and injects values through Kubernetes Secrets. Use a target cluster with K3s secrets encryption enabled. Rotation reconciles the affected running environment.
 
+## Public routes
+
+Expose a component on the internet with a public route in its environment: a TCP endpoint of the application, a hostname and an optional path, `/` by default. An environment holds at most 32 routes, and a hostname belongs to one environment of the fleet.
+
+Use a subdomain of a [verified domain](../reference/http.md#domain-routes) attached to the environment's cluster, such as `app.example.com`. When domains nest, the most specific one decides. A hostname outside every declared domain is a custom hostname: point its A records at the cluster's gateway machines yourself. The controller's own domain is never available.
+
+A route stays _waiting for DNS_ until its hostname, and its domain when it has one, resolves only to the gateway addresses of the cluster. k1ss checks a hostname when you add it, then every 10 minutes, and redeploys the environment when its active routes change. Removing a route or its environment releases the hostname. A domain cannot be deleted while a route uses it.
+
 ## Releases and operations
 
 A configuration revision records a snapshot. A release resolves that configuration for an environment and records immutable image digests. A deployment operation records an attempt to apply the release and evaluate readiness. Saved configuration changes and managed Kubernetes drift are reconciled. Use the deployment history to follow progress and retry failed operations.

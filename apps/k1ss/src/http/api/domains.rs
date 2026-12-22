@@ -21,6 +21,7 @@ use crate::{
     database::entity::{
         cluster,
         domain::{self, DomainStatus},
+        public_hostname,
     },
     exposure::{
         ControllerDomain, checks,
@@ -185,6 +186,14 @@ async fn remove(
     Role::require_admin(&actor.user.role)?;
     let transaction = crate::database::begin_write(&state.database).await?;
     require_current_admin(&transaction, &actor).await?;
+    if public_hostname::Entity::find()
+        .filter(public_hostname::Column::DomainId.eq(id))
+        .one(&transaction)
+        .await?
+        .is_some()
+    {
+        return Err(DomainsError::Conflict("This domain is used by a route"));
+    }
     let deleted = domain::Entity::delete_by_id(id).exec(&transaction).await?;
     if deleted.rows_affected == 0 {
         return Err(DomainsError::NotFound("Domain not found"));

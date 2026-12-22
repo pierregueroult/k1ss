@@ -11,9 +11,13 @@ use uuid::Uuid;
 
 use super::auth::{AuthState, input, protect};
 use crate::{
-    applications::{self, Configuration, Error, Revision, deployment, observability, secrets},
+    applications::{
+        self, Configuration, Error, Revision, deployment, observability, routes as public_routes,
+        secrets,
+    },
     auth::{AuthError, Role, sessions::require_current_admin},
     builds::queue,
+    exposure::{ControllerDomain, checks, dns::Resolver},
 };
 
 pub(super) fn routes(state: AuthState) -> Router {
@@ -21,6 +25,7 @@ pub(super) fn routes(state: AuthState) -> Router {
         .route("/", get(list).post(create))
         .route("/{id}", get(detail).patch(update).delete(delete))
         .route("/{id}/revisions", get(history))
+        .route("/{id}/routes", get(route_statuses))
         .route("/{id}/layout", get(layout).patch(save_layout))
         .route(
             "/{id}/environments/{environment}/observability",
@@ -99,12 +104,33 @@ async fn history(
     Ok(Json(applications::history(&state.database, id).await?))
 }
 
+/// What a save needs beyond the request: the controller's own domain, which no
+/// route may take, and the resolver that checks the new route hostnames.
+struct Exposure {
+    controller: Option<Extension<ControllerDomain>>,
+    resolver: Option<Extension<Resolver>>,
+}
+
 async fn create(
     State(state): State<AuthState>,
     headers: HeaderMap,
+    controller: Option<Extension<ControllerDomain>>,
+    resolver: Option<Extension<Resolver>>,
     body: Result<Json<Configuration>, JsonRejection>,
 ) -> Result<(StatusCode, Json<Revision>), ApiError> {
-    let revision = save(&state, &headers, Uuid::new_v4(), None, input(body)?).await?;
+    let exposure = Exposure {
+        controller,
+        resolver,
+    };
+    let revision = save(
+        &state,
+        &headers,
+        &exposure,
+        Uuid::new_v4(),
+        None,
+        input(body)?,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(revision)))
 }
 
@@ -112,20 +138,35 @@ async fn update(
     State(state): State<AuthState>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    controller: Option<Extension<ControllerDomain>>,
+    resolver: Option<Extension<Resolver>>,
     body: Result<Json<Update>, JsonRejection>,
 ) -> Result<Json<Revision>, ApiError> {
     let Update {
         generation,
         configuration,
     } = input(body)?;
+    let exposure = Exposure {
+        controller,
+        resolver,
+    };
     Ok(Json(
-        save(&state, &headers, id, Some(generation), configuration).await?,
+        save(
+            &state,
+            &headers,
+            &exposure,
+            id,
+            Some(generation),
+            configuration,
+        )
+        .await?,
     ))
 }
 
 async fn save(
     state: &AuthState,
     headers: &HeaderMap,
+    exposure: &Exposure,
     id: Uuid,
     generation: Option<i32>,
     configuration: Configuration,
@@ -136,10 +177,41 @@ async fn save(
         .await
         .map_err(AuthError::from)?;
     require_current_admin(&transaction, &actor).await?;
-    let revision =
-        applications::save(&transaction, id, generation, actor.user.id, configuration).await?;
+    let controller = exposure
+        .controller
+        .as_ref()
+        .map(|Extension(ControllerDomain(domain))| domain.as_str());
+    let revision = applications::save(
+        &transaction,
+        id,
+        generation,
+        actor.user.id,
+        configuration,
+        controller,
+    )
+    .await?;
     transaction.commit().await.map_err(AuthError::from)?;
+
+    // The new hostnames are checked once the configuration is saved, without
+    // holding the request; their state shows in the routes.
+    if let Some(Extension(resolver)) = exposure.resolver.clone() {
+        let database = state.database.clone();
+        tokio::spawn(async move {
+            if let Err(error) = checks::check_new_hostnames(&database, &resolver, id).await {
+                eprintln!("Failed to check new route hostnames: {error:#}");
+            }
+        });
+    }
     Ok(revision)
+}
+
+async fn route_statuses(
+    State(state): State<AuthState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<public_routes::EnvironmentRoutes>>, ApiError> {
+    state.require_identity(&headers).await?;
+    Ok(Json(public_routes::statuses(&state.database, id).await?))
 }
 
 async fn delete(

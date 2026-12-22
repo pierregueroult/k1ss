@@ -17,6 +17,7 @@ pub(crate) mod namespace_operation;
 pub(crate) mod node;
 #[expect(dead_code)]
 pub(crate) mod node_role;
+pub(crate) mod public_hostname;
 pub(crate) mod repository_token;
 pub(crate) mod session;
 #[expect(dead_code)]
