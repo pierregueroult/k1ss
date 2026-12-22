@@ -231,33 +231,32 @@ pub(super) async fn observation(
         phase: super::Phase::Observe,
         plan: serde_json::from_str(&applied.plan)?,
         materials: Vec::new(),
+        routes: None,
     }))
 }
 
-/// Applies the environment's current release again, as a drift repair does,
-/// so that the agent reconciles what changed outside the configuration, such
-/// as its active public routes. Returns whether an operation was queued:
-/// nothing is queued for a suspended or never deployed environment, while an
-/// operation runs, or after a failure, whose retry or next deployment applies
-/// the current state.
-pub(in crate::applications) async fn redeploy(
+/// Deploys the environment's current release again, as a drift repair does,
+/// when the routes active now that this release serves differ from those
+/// the last successful manifest apply was sent. Nothing is queued for a
+/// suspended or never deployed environment, while an operation runs, or when
+/// the last operation stopped before it had a release. A failed redeploy
+/// leaves the recorded routes as they were, so the next call queues it again.
+pub(in crate::applications) async fn converge_routes(
     db: &DatabaseTransaction,
     target: Uuid,
-) -> Result<bool, Error> {
+    active: &[crate::applications::routes::ActiveRoute],
+) -> Result<(), Error> {
     let Some(applied) = latest(db, target).await? else {
-        return Ok(false);
+        return Ok(());
     };
-    if applied.phase != "succeeded" || applied.release_id.is_none() {
-        return Ok(false);
+    if !matches!(applied.phase.as_str(), "succeeded" | "failed") || applied.release_id.is_none() {
+        return Ok(());
     }
-    if super::lifecycle::target(db, applied.application_id, target)
-        .await?
-        .suspended
-    {
-        return Ok(false);
+    let plan: Plan = serde_json::from_str(&applied.plan)?;
+    if super::exposure::select(active, &plan) == super::exposure::recorded(db, target).await? {
+        return Ok(());
     }
-    repair(db, applied).await?;
-    Ok(true)
+    repair(db, applied).await
 }
 
 pub(super) async fn repair(

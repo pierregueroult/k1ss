@@ -36,6 +36,7 @@ pub(super) fn apply(
     address: Ipv4Addr,
     plan: &Plan,
     materials: &[crate::applications::secrets::Material],
+    routes: Option<&[crate::applications::routes::ActiveRoute]>,
 ) -> Result<()> {
     ensure!(
         plan.workloads.iter().all(|workload| {
@@ -46,40 +47,20 @@ pub(super) fn apply(
         }),
         "Workload image must use a pinned digest"
     );
-    let mut namespace = json!({
-        "apiVersion": "v1", "kind": "Namespace",
-        "metadata": {"name": plan.namespace, "labels": labels(plan)}
-    });
-    namespace["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] = json!("restricted");
-    owned(address, plan, &[], &namespace)?;
+    owned(address, plan, &[], &namespace(plan))?;
     for item in bootstrap(plan) {
         owned(address, plan, &[], &item)?;
     }
 
     let user = format!("--as=system:serviceaccount:{}:{MANAGER}", plan.namespace);
     let args = [user.as_str()];
-    owned(
-        address,
-        plan,
-        &args,
-        &json!({
-            "apiVersion":"networking.k8s.io/v1", "kind":"NetworkPolicy",
-            "metadata":metadata(plan, "default-isolation"),
-            "spec":{
-                "podSelector":{}, "policyTypes":["Ingress","Egress"],
-                "egress":[{
-                    "to":[{
-                        "namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}},
-                        "podSelector":{"matchLabels":{"k8s-app":"kube-dns"}}
-                    }],
-                    "ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]
-                }]
-            }
-        }),
-    )?;
+    owned(address, plan, &args, &default_isolation(plan))?;
 
     super::runtime_secrets::provision(address, plan, materials)?;
     super::networking::apply(address, plan, &args)?;
+    if let Some(routes) = routes {
+        super::exposure::apply(address, plan, &args, routes)?;
+    }
     if !plan.volumes.is_empty() {
         for resource in storage_permissions(plan) {
             owned(address, plan, &[], &resource)?;
@@ -89,19 +70,44 @@ pub(super) fn apply(
 
     for workload in &plan.workloads {
         if workload.kind == Kind::Stateful {
-            owned(
-                address,
-                plan,
-                &args,
-                &json!({
-                    "apiVersion":"v1", "kind":"Service", "metadata":metadata(plan, &name(workload)),
-                    "spec":{"clusterIP":"None","selector":{"k1ss.dev/component":workload.id}}
-                }),
-            )?;
+            owned(address, plan, &args, &stateful_service(plan, workload))?;
         }
         owned(address, plan, &args, &workload_resource(plan, workload))?;
     }
     Ok(())
+}
+
+fn namespace(plan: &Plan) -> Value {
+    let mut namespace = json!({
+        "apiVersion": "v1", "kind": "Namespace",
+        "metadata": {"name": plan.namespace, "labels": labels(plan)}
+    });
+    namespace["metadata"]["labels"]["pod-security.kubernetes.io/enforce"] = json!("restricted");
+    namespace
+}
+
+fn default_isolation(plan: &Plan) -> Value {
+    json!({
+        "apiVersion":"networking.k8s.io/v1", "kind":"NetworkPolicy",
+        "metadata":metadata(plan, "default-isolation"),
+        "spec":{
+            "podSelector":{}, "policyTypes":["Ingress","Egress"],
+            "egress":[{
+                "to":[{
+                    "namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}},
+                    "podSelector":{"matchLabels":{"k8s-app":"kube-dns"}}
+                }],
+                "ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]
+            }]
+        }
+    })
+}
+
+fn stateful_service(plan: &Plan, workload: &Workload) -> Value {
+    json!({
+        "apiVersion":"v1", "kind":"Service", "metadata":metadata(plan, &name(workload)),
+        "spec":{"clusterIP":"None","selector":{"k1ss.dev/component":workload.id}}
+    })
 }
 
 fn bootstrap(plan: &Plan) -> [Value; 6] {
@@ -113,7 +119,10 @@ fn bootstrap(plan: &Plan) -> [Value; 6] {
             "rules":[
                 {"apiGroups":["apps"],"resources":["deployments","statefulsets"],"verbs":["get","create","patch"]},
                 {"apiGroups":[""],"resources":["services"],"verbs":["get","create","patch"]},
-                {"apiGroups":["networking.k8s.io"],"resources":["networkpolicies"],"verbs":["get","create","patch"]}
+                {"apiGroups":["networking.k8s.io"],"resources":["networkpolicies"],"verbs":["get","create","patch"]},
+                {"apiGroups":["networking.k8s.io"],"resources":["ingresses"],"verbs":["get","list","create","patch","delete"]},
+                {"apiGroups":["networking.k8s.io"],"resources":["networkpolicies"],
+                    "resourceNames":[super::exposure::PUBLIC_ROUTES, super::exposure::ACME_SOLVERS],"verbs":["delete"]}
             ]
         }),
         json!({
@@ -250,11 +259,26 @@ pub(super) fn submit(address: Ipv4Addr, auth: &[&str], object: &Value, exists: b
     let mut command = kubectl(address, auth);
     if exists {
         command.args(["apply", "--server-side"]);
+        if takes_over(object) {
+            command.arg("--force-conflicts");
+        }
     } else {
         command.arg("create");
     }
     command.args(["--field-manager", MANAGER, "-f", "-"]);
     run_with_json(command, object)
+}
+
+/// Whether an update must take over the fields that the `create` of the same
+/// object recorded under this manager: `kubectl create --field-manager`
+/// records an `Update` entry, which server-side apply treats as another
+/// manager, so changing an atomic list such as the rules of a Role, the
+/// rules of an Ingress or the ports of a policy would otherwise conflict.
+/// Only objects whose whole content k1ss writes are taken over; the
+/// workloads keep their conflict checks.
+fn takes_over(object: &Value) -> bool {
+    object["kind"] == "Role"
+        || object["metadata"]["labels"]["k1ss.dev/resource"] == super::exposure::PUBLIC_ROUTE
 }
 
 pub(super) fn run_with_json(mut command: std::process::Command, object: &Value) -> Result<()> {
@@ -441,7 +465,95 @@ pub(super) fn drifted(address: Ipv4Addr, plan: &Plan) -> Result<bool> {
 mod tests {
     use super::*;
 
+    const PRE_LOT3_PLAN: &str = include_str!("../testdata/pre-lot3-plan.json");
+    /// What the code rendered from `PRE_LOT3_PLAN` before public routes
+    /// existed, captured at 2601e0c.
+    const PRE_LOT3_MANIFESTS: &str = include_str!("../testdata/pre-lot3-manifests.json");
     const PRE_LOT2_PLAN: &str = include_str!("../testdata/pre-lot2-plan.json");
+
+    /// Every object [`apply`] renders from the plan alone, in its order; the
+    /// Secrets and volume claims depend on the cluster.
+    fn objects(plan: &Plan, routes: &[crate::applications::routes::ActiveRoute]) -> Vec<Value> {
+        let mut items = vec![namespace(plan)];
+        items.extend(bootstrap(plan));
+        items.push(default_isolation(plan));
+        items.extend(super::super::networking::policies(plan));
+        items.extend(super::super::networking::endpoint_services(plan));
+        items.extend(super::super::exposure::ingresses(plan, routes));
+        items.extend(super::super::exposure::policies(plan, routes));
+        if !plan.volumes.is_empty() {
+            items.extend(storage_permissions(plan));
+        }
+        for workload in &plan.workloads {
+            if workload.kind == Kind::Stateful {
+                items.push(stateful_service(plan, workload));
+            }
+            items.push(workload_resource(plan, workload));
+        }
+        items
+    }
+
+    #[test]
+    fn an_environment_without_routes_renders_what_it_did_before_lot3() -> anyhow::Result<()> {
+        let plan: Plan = serde_json::from_str(PRE_LOT3_PLAN)?;
+        assert_eq!(serde_json::to_string(&plan)?, PRE_LOT3_PLAN.trim_end());
+        let mut expected: Vec<Value> = serde_json::from_str(PRE_LOT3_MANIFESTS)?;
+        // The one change: the manager Role may manage the route Ingresses and
+        // delete the two route policies, so that removed routes are cleaned up.
+        let role = expected
+            .iter_mut()
+            .find(|item| item["kind"] == "Role" && item["metadata"]["name"] == MANAGER)
+            .expect("manager Role");
+        let rules = role["rules"].as_array_mut().expect("rules");
+        rules.push(
+            json!({"apiGroups":["networking.k8s.io"],"resources":["ingresses"],
+            "verbs":["get","list","create","patch","delete"]}),
+        );
+        rules.push(
+            json!({"apiGroups":["networking.k8s.io"],"resources":["networkpolicies"],
+            "resourceNames":["public-routes","acme-solvers"],"verbs":["delete"]}),
+        );
+        assert_eq!(objects(&plan, &[]), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn only_roles_and_public_route_objects_take_over_their_create() -> anyhow::Result<()> {
+        let plan: Plan = serde_json::from_str(PRE_LOT3_PLAN)?;
+        let plain = objects(&plan, &[]);
+        let taken = plain
+            .iter()
+            .filter(|item| takes_over(item))
+            .map(|item| item["metadata"]["name"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            taken,
+            [MANAGER, "k1ss-endpoint-cleanup", "k1ss-persistent-volumes"]
+        );
+        let route: crate::applications::routes::ActiveRoute = serde_json::from_value(json!({
+            "route": {"id": "5bde05c7-a0bb-40a1-b1b2-beff7f7ec279",
+                "endpointId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+                "hostname": "reservations.hotel-vaulnaire.test", "path": "/"},
+            "port": 8080, "service": "endpoint-a1b2c3d4e5f64a7b8c9d0e1f2a3b4c5d"
+        }))?;
+        let exposed = objects(&plan, &[route]);
+        assert_eq!(exposed.iter().filter(|item| takes_over(item)).count(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn the_manager_role_manages_ingresses() -> anyhow::Result<()> {
+        let plan: Plan = serde_json::from_str(PRE_LOT3_PLAN)?;
+        let role = bootstrap(&plan)
+            .into_iter()
+            .find(|item| item["kind"] == "Role" && item["metadata"]["name"] == MANAGER)
+            .expect("manager Role");
+        assert!(role["rules"].as_array().expect("rules").contains(&json!({
+            "apiGroups":["networking.k8s.io"],"resources":["ingresses"],
+            "verbs":["get","list","create","patch","delete"]
+        })));
+        Ok(())
+    }
     const PRE_LOT2_MANIFESTS: &str = include_str!("../testdata/pre-lot2-manifests.json");
 
     #[test]

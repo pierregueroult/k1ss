@@ -1,3 +1,4 @@
+pub(super) mod exposure;
 mod kubernetes;
 mod lifecycle;
 mod networking;
@@ -12,7 +13,8 @@ use std::net::Ipv4Addr;
 
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseTransaction, EntityTrait,
-    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, entity::prelude::DateTimeUtc,
+    IntoActiveModel, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    entity::prelude::DateTimeUtc,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -37,6 +39,10 @@ pub(crate) struct Job {
     plan: Plan,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     materials: Vec<super::secrets::Material>,
+    /// The public routes to serve, filled in by [`Job::prepare_routes`];
+    /// `None` leaves the routes of the namespace untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routes: Option<Vec<super::routes::ActiveRoute>>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -446,6 +452,24 @@ async fn queue(
 }
 
 impl Job {
+    /// Computes, for an Apply of the manifests, the routes that are active
+    /// now and served by the release being applied, and records them on the
+    /// operation. Runs for every server Agent; on error the job must not be
+    /// sent, or the Agent would remove the live routes.
+    pub(crate) async fn prepare_routes(
+        &mut self,
+        database: &sea_orm::DatabaseConnection,
+    ) -> Result<(), Error> {
+        if !(matches!(self.phase, Phase::Apply) && self.plan.action.applies_manifest()) {
+            return Ok(());
+        }
+        let active = super::routes::active(database, self.plan.environment).await?;
+        let routes = exposure::select(&active, &self.plan);
+        exposure::record(database, self.id, &routes).await?;
+        self.routes = Some(routes);
+        Ok(())
+    }
+
     pub(crate) async fn prepare(
         &mut self,
         database: &sea_orm::DatabaseConnection,
@@ -613,6 +637,7 @@ pub(crate) async fn poll(
                 .ok_or(Error::Invalid("Invalid deployment phase"))?,
             plan: serde_json::from_str(&model.plan)?,
             materials: Vec::new(),
+            routes: None,
         }));
     }
     reconciliation::observation(db, cluster).await
@@ -694,6 +719,26 @@ async fn progress(
     active.error = Set(error);
     active.updated_at = Set(now());
     active.update(db).await?;
+    if phase == "succeeded" {
+        // A route that became active while the operation ran is served now.
+        // A failure here must not undo the progress: the periodic checks
+        // converge the routes again.
+        let savepoint = db.begin().await?;
+        let environment = current.environment_id;
+        let outcome = async {
+            let routes = super::routes::active(&savepoint, environment).await?;
+            reconciliation::converge_routes(&savepoint, environment, &routes).await
+        }
+        .await;
+        match outcome {
+            Ok(()) => savepoint.commit().await?,
+            Err(error) => {
+                eprintln!(
+                    "Failed to update the public routes of environment {environment}: {error}"
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -731,7 +776,7 @@ pub(crate) fn execute(address: Ipv4Addr, job: Job) -> Report {
             }
         }),
         Phase::Apply => if job.plan.action.applies_manifest() {
-            kubernetes::apply(address, &job.plan, &job.materials)
+            kubernetes::apply(address, &job.plan, &job.materials, job.routes.as_deref())
         } else {
             kubernetes::scale(address, &job.plan)
         }

@@ -144,6 +144,9 @@ pub(super) struct Report {
     pub(super) builder: Option<crate::builds::builder::Observed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) exposure: Option<crate::exposure::system::Observed>,
+    /// The route certificates, absent when they could not be listed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) certificates: Option<Vec<crate::exposure::cert_manager::CertificateStatus>>,
 }
 
 #[derive(FromQueryResult)]
@@ -480,6 +483,18 @@ pub(super) async fn poll(
                     ))
                     .await?;
             }
+            if is_server && let Some(certificates) = report.certificates {
+                transaction
+                    .execute_raw(Statement::from_sql_and_values(
+                        DbBackend::Sqlite,
+                        "UPDATE clusters SET certificates = ? WHERE id = ?",
+                        [
+                            serde_json::to_string(&certificates)?.into(),
+                            row.cluster_id.into(),
+                        ],
+                    ))
+                    .await?;
+            }
             if is_server && let Some(addresses) = report.ready_addresses {
                 transaction
                     .execute_raw(Statement::from_sql_and_values(
@@ -722,6 +737,7 @@ mod tests {
                 deployment: None,
                 builder: None,
                 exposure: None,
+                certificates: None,
                 ready_addresses: Some(vec![address_for_slot(1)]),
             }),
         )
@@ -751,6 +767,7 @@ mod tests {
                 deployment: None,
                 builder: None,
                 exposure: None,
+                certificates: None,
                 ready_addresses: None,
             }),
         )
@@ -811,6 +828,7 @@ mod tests {
             deployment: None,
             builder: None,
             exposure: None,
+            certificates: None,
         };
         poll(&database, 2, Some(report(true, None))).await?;
         let transaction = database.begin().await?;
@@ -910,6 +928,7 @@ mod tests {
             deployment: None,
             builder: None,
             exposure: None,
+            certificates: None,
             ready_addresses: None,
         };
 

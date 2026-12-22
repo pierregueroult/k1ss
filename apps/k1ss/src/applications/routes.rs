@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use sea_orm::{
     ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
-    DatabaseTransaction, EntityTrait, QueryFilter, QuerySelect, prelude::DateTimeUtc,
+    DatabaseTransaction, EntityTrait, QueryFilter, prelude::DateTimeUtc,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -22,7 +22,7 @@ use crate::{
         domain::{self, DomainStatus},
         public_hostname,
     },
-    exposure::names,
+    exposure::{cert_manager::CertificateStatus, names},
 };
 
 /// An environment serves at most this many routes.
@@ -42,7 +42,8 @@ pub(crate) struct Route {
 
 /// A route whose hostname, and domain when it has one, passed its DNS check,
 /// with the Service that serves it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ActiveRoute {
     pub(crate) route: Route,
     pub(crate) port: u16,
@@ -234,14 +235,24 @@ pub(crate) async fn active(
         .filter(|(hostname, domain)| is_active(hostname, domain.as_ref()))
         .map(|(hostname, _)| hostname.hostname)
         .collect::<HashSet<_>>();
+    Ok(routes_of(&configuration, environment_id, &verified))
+}
+
+/// The routes of `environment_id` in `configuration` whose hostname is in
+/// `verified`, with the Service of their endpoint.
+fn routes_of(
+    configuration: &Configuration,
+    environment_id: Uuid,
+    verified: &HashSet<String>,
+) -> Vec<ActiveRoute> {
     let Some(environment) = configuration
         .environments
         .iter()
         .find(|item| item.id == environment_id)
     else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
-    Ok(environment
+    environment
         .routes
         .iter()
         .filter(|route| verified.contains(&route.hostname))
@@ -257,49 +268,84 @@ pub(crate) async fn active(
                 service: format!("endpoint-{}", endpoint.id.simple()),
             })
         })
+        .collect()
+}
+
+/// The active routes of every environment that has one.
+pub(crate) type ActiveSets = BTreeMap<Uuid, Vec<ActiveRoute>>;
+
+/// Every active route of the fleet, read with one query for the hostnames
+/// and their domains and one for the current configurations that have a
+/// verified hostname.
+pub(crate) async fn active_sets(db: &impl ConnectionTrait) -> Result<ActiveSets, Error> {
+    let mut verified = BTreeMap::<Uuid, (Uuid, HashSet<String>)>::new();
+    for (hostname, domain) in public_hostname::Entity::find()
+        .find_also_related(domain::Entity)
+        .all(db)
+        .await?
+    {
+        if is_active(&hostname, domain.as_ref()) {
+            verified
+                .entry(hostname.environment_id)
+                .or_insert_with(|| (hostname.application_id, HashSet::new()))
+                .1
+                .insert(hostname.hostname);
+        }
+    }
+    if verified.is_empty() {
+        return Ok(ActiveSets::new());
+    }
+    let mut configurations = HashMap::new();
+    for row in db
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Sqlite,
+            "SELECT applications.id, application_revisions.snapshot
+             FROM applications
+             JOIN application_revisions
+                ON application_revisions.application_id = applications.id
+                AND application_revisions.number = applications.generation
+             WHERE applications.id IN (
+                SELECT application_id FROM public_hostnames WHERE status = 'verified')",
+        ))
+        .await?
+    {
+        let id = row.try_get_by_index::<Uuid>(0)?;
+        let snapshot = row.try_get_by_index::<String>(1)?;
+        configurations.insert(id, serde_json::from_str::<Configuration>(&snapshot)?);
+    }
+    Ok(verified
+        .into_iter()
+        .filter_map(|(environment, (application, hostnames))| {
+            let configuration = configurations.get(&application)?;
+            let routes = routes_of(configuration, environment, &hostnames);
+            (!routes.is_empty()).then_some((environment, routes))
+        })
         .collect())
 }
 
-/// The active routes of every environment that has a hostname.
-pub(crate) type ActiveSets = BTreeMap<Uuid, Vec<ActiveRoute>>;
-
-pub(crate) async fn active_sets(db: &DatabaseConnection) -> Result<ActiveSets, Error> {
-    let environments = public_hostname::Entity::find()
-        .select_only()
-        .column(public_hostname::Column::EnvironmentId)
-        .distinct()
-        .into_tuple::<Uuid>()
-        .all(db)
-        .await?;
-    let mut sets = ActiveSets::new();
+/// Brings the public routes of every environment in line with its DNS
+/// checks: an environment whose last deployment applied other routes than
+/// those active now is deployed again with its current release. The state is
+/// compared, not a change, so a route that became active while an operation
+/// ran, or whose redeploy could not be queued, is caught up by the next call.
+/// A failure on one environment does not stop the others.
+pub(crate) async fn converge(db: &DatabaseConnection) -> Result<(), Error> {
+    let sets = active_sets(db).await?;
+    let mut environments = sets.keys().copied().collect::<BTreeSet<_>>();
+    environments.extend(super::deployment::exposure::recorded_environments(db).await?);
     for environment in environments {
-        sets.insert(environment, active(db, environment).await?);
-    }
-    Ok(sets)
-}
-
-/// Redeploys, by reusing its current release, every environment whose active
-/// routes differ from `before`, so that its public routes follow their DNS
-/// checks.
-pub(crate) async fn redeploy_changed(
-    db: &DatabaseConnection,
-    before: &ActiveSets,
-) -> Result<(), Error> {
-    let after = active_sets(db).await?;
-    let environments = before
-        .keys()
-        .chain(after.keys())
-        .copied()
-        .collect::<BTreeSet<_>>();
-    for environment in environments {
-        if before.get(&environment).map_or(&[][..], Vec::as_slice)
-            == after.get(&environment).map_or(&[][..], Vec::as_slice)
-        {
-            continue;
+        let active = sets.get(&environment).map_or(&[][..], Vec::as_slice);
+        let outcome = async {
+            let transaction = crate::database::begin_write(db).await?;
+            super::deployment::reconciliation::converge_routes(&transaction, environment, active)
+                .await?;
+            transaction.commit().await?;
+            Ok::<_, Error>(())
         }
-        let transaction = crate::database::begin_write(db).await?;
-        super::deployment::reconciliation::redeploy(&transaction, environment).await?;
-        transaction.commit().await?;
+        .await;
+        if let Err(error) = outcome {
+            eprintln!("Failed to update the public routes of environment {environment}: {error}");
+        }
     }
     Ok(())
 }
@@ -310,6 +356,15 @@ pub(crate) enum State {
     /// The hostname, or its domain, has not passed its DNS check.
     WaitingDns,
     Active,
+}
+
+/// The certificate of an active route, as cert-manager reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CertificateState {
+    Issued,
+    Pending,
+    Failed,
 }
 
 #[derive(Serialize)]
@@ -323,6 +378,12 @@ pub(crate) struct RouteStatus {
     /// Why the route is not active yet.
     message: Option<String>,
     checked_at: Option<DateTimeUtc>,
+    /// Absent while the route is not active and has no certificate.
+    certificate: Option<CertificateState>,
+    certificate_message: Option<String>,
+    /// The last HTTPS probe of an active route, absent before the first one.
+    reachable: Option<bool>,
+    reachable_message: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -330,6 +391,103 @@ pub(crate) struct RouteStatus {
 pub(crate) struct EnvironmentRoutes {
     environment_id: Uuid,
     routes: Vec<RouteStatus>,
+}
+
+/// The last probe of a route: whether it answered over HTTPS, and why not.
+type Probe = (bool, Option<String>);
+
+/// What the clusters and the probes say about the routes of the application:
+/// the certificates by namespace and name, and the probes by route.
+struct Observations {
+    namespaces: HashMap<Uuid, String>,
+    certificates: HashMap<(String, String), CertificateStatus>,
+    probes: HashMap<Uuid, Probe>,
+}
+
+async fn observations(db: &DatabaseConnection, application: Uuid) -> Result<Observations, Error> {
+    let environments = application_environment::Entity::find()
+        .filter(application_environment::Column::ApplicationId.eq(application))
+        .all(db)
+        .await?;
+    let mut certificates = HashMap::new();
+    for row in db
+        .query_all_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Sqlite,
+            "SELECT certificates FROM clusters WHERE certificates IS NOT NULL AND id IN (
+                SELECT cluster_id FROM application_environments WHERE application_id = ?)",
+            [application.into()],
+        ))
+        .await?
+    {
+        let listed: Vec<CertificateStatus> =
+            serde_json::from_str(&row.try_get_by_index::<String>(0)?)?;
+        for certificate in listed {
+            certificates.insert(
+                (certificate.namespace.clone(), certificate.name.clone()),
+                certificate,
+            );
+        }
+    }
+    let mut probes = HashMap::new();
+    for row in db
+        .query_all_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Sqlite,
+            "SELECT route_id, reachable, message FROM public_route_probes
+             WHERE environment_id IN (
+                SELECT id FROM application_environments WHERE application_id = ?)",
+            [application.into()],
+        ))
+        .await?
+    {
+        probes.insert(
+            row.try_get_by_index::<Uuid>(0)?,
+            (
+                row.try_get_by_index::<bool>(1)?,
+                row.try_get_by_index::<Option<String>>(2)?,
+            ),
+        );
+    }
+    Ok(Observations {
+        namespaces: environments
+            .into_iter()
+            .map(|environment| (environment.id, environment.namespace))
+            .collect(),
+        certificates,
+        probes,
+    })
+}
+
+/// The name of the Ingress of a route; its TLS Secret and Certificate add
+/// `-tls`.
+pub(crate) fn ingress_name(route: Uuid) -> String {
+    format!("route-{}", route.simple())
+}
+
+impl Observations {
+    fn certificate(
+        &self,
+        environment: Uuid,
+        route: Uuid,
+        active: bool,
+    ) -> (Option<CertificateState>, Option<String>) {
+        let found = self.namespaces.get(&environment).and_then(|namespace| {
+            self.certificates
+                .get(&(namespace.clone(), format!("{}-tls", ingress_name(route))))
+        });
+        match found {
+            Some(certificate) if certificate.ready => (Some(CertificateState::Issued), None),
+            Some(certificate) => (
+                Some(if certificate.failed {
+                    CertificateState::Failed
+                } else {
+                    CertificateState::Pending
+                }),
+                certificate.message.clone(),
+            ),
+            None if active => (Some(CertificateState::Pending), None),
+            None => (None, None),
+        }
+    }
 }
 
 /// The routes of every environment of the application's current
@@ -354,6 +512,7 @@ pub(crate) async fn statuses(
             )
         })
         .collect::<HashMap<_, _>>();
+    let observed = observations(db, application).await?;
     Ok(configuration
         .environments
         .into_iter()
@@ -385,12 +544,26 @@ pub(crate) async fn statuses(
                             }
                             None => (State::WaitingDns, DomainStatus::Pending, None, None),
                         };
+                    let active = status == State::Active;
+                    let (certificate, certificate_message) =
+                        observed.certificate(environment.id, route.id, active);
+                    let (reachable, reachable_message) = observed
+                        .probes
+                        .get(&route.id)
+                        .filter(|_| active)
+                        .map_or((None, None), |(reachable, message)| {
+                            (Some(*reachable), message.clone())
+                        });
                     RouteStatus {
                         route,
                         status,
                         dns_status,
                         message,
                         checked_at,
+                        certificate,
+                        certificate_message,
+                        reachable,
+                        reachable_message,
                     }
                 })
                 .collect(),
@@ -813,8 +986,13 @@ pub(crate) mod tests {
         environment: Uuid,
     ) -> anyhow::Result<()> {
         let time = super::super::deployment::now();
-        let plan = json!({"environment": environment, "namespace": "brumelonde", "workloads": []})
-            .to_string();
+        let plan = json!({
+            "environment": environment, "namespace": "brumelonde", "workloads": [],
+            "network": {"endpoints": [
+                {"id": HTTP, "name": "http", "componentId": WEB, "port": 8080, "protocol": "tcp"}
+            ], "connections": []}
+        })
+        .to_string();
         let release = Uuid::new_v4();
         application_release::ActiveModel {
             id: Set(release),
@@ -902,6 +1080,89 @@ pub(crate) mod tests {
             ["booking.vaulnaire.example"]
         );
         assert!(active(&db, Uuid::new_v4()).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn statuses_carry_the_certificate_and_the_probe_of_active_routes() -> anyhow::Result<()> {
+        let (_directory, db, cluster, _) = setup().await?;
+        let (application, environment) = (Uuid::new_v4(), Uuid::new_v4());
+        let (issued, failed, waiting) = (
+            route("www.hotel-vaulnaire.example", "/"),
+            route("booking.hotel-vaulnaire.example", "/"),
+            route("spa.hotel-vaulnaire.example", "/"),
+        );
+        save(
+            &db,
+            application,
+            None,
+            &configuration(&[(
+                environment,
+                cluster,
+                json!([issued.clone(), failed.clone(), waiting.clone()]),
+            )]),
+        )
+        .await??;
+        db.execute_unprepared(
+            "UPDATE public_hostnames SET status = 'verified'
+             WHERE hostname IN ('www.hotel-vaulnaire.example', 'booking.hotel-vaulnaire.example')",
+        )
+        .await?;
+        let namespace = application_environment::Entity::find_by_id(environment)
+            .one(&db)
+            .await?
+            .expect("environment")
+            .namespace;
+        let id = |route: &Value| -> anyhow::Result<Uuid> {
+            Ok(serde_json::from_value(route["id"].clone())?)
+        };
+        let certificates = json!([
+            {"namespace": namespace, "name": format!("{}-tls", ingress_name(id(&issued)?)),
+                "ready": true},
+            {"namespace": namespace, "name": format!("{}-tls", ingress_name(id(&failed)?)),
+                "ready": false, "failed": true, "message": "The ACME order failed"},
+            {"namespace": "elsewhere", "name": format!("{}-tls", ingress_name(id(&waiting)?)),
+                "ready": true}
+        ]);
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "UPDATE clusters SET certificates = ? WHERE id = ?",
+            [certificates.to_string().into(), cluster.into()],
+        ))
+        .await?;
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO public_route_probes (route_id, environment_id, reachable, message, checked_at)
+             VALUES (?, ?, 0, 'TLS handshake failed', CURRENT_TIMESTAMP)",
+            [id(&failed)?.into(), environment.into()],
+        ))
+        .await?;
+
+        let listed = serde_json::to_value(statuses(&db, application).await?)?;
+        let by_host = |host: &str| {
+            listed[0]["routes"]
+                .as_array()
+                .and_then(|routes| routes.iter().find(|route| route["hostname"] == host))
+                .cloned()
+                .expect("listed")
+        };
+        let www = by_host("www.hotel-vaulnaire.example");
+        assert_eq!(
+            (&www["status"], &www["certificate"], &www["reachable"]),
+            (&json!("active"), &json!("issued"), &Value::Null)
+        );
+        let booking = by_host("booking.hotel-vaulnaire.example");
+        assert_eq!(booking["certificate"], "failed");
+        assert_eq!(booking["certificateMessage"], "The ACME order failed");
+        assert_eq!(booking["reachable"], false);
+        assert_eq!(booking["reachableMessage"], "TLS handshake failed");
+        let spa = by_host("spa.hotel-vaulnaire.example");
+        assert_eq!(spa["status"], "waitingDns");
+        assert_eq!(
+            spa["certificate"],
+            Value::Null,
+            "another namespace's certificate"
+        );
         Ok(())
     }
 }

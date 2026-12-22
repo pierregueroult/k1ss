@@ -2022,6 +2022,7 @@ dependencies = [
  "tower-http",
  "ureq",
  "uuid",
+ "webpki-roots",
  "wireguard-control",
  "x509-parser",
 ]

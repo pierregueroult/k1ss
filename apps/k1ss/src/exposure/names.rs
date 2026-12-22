@@ -25,21 +25,26 @@ pub(crate) fn valid_hostname(
 }
 
 /// Checks a route path: it starts with `/`, has at most 256 characters from
-/// `[A-Za-z0-9._~/-]` and no `.` or `..` segment. An empty path is `/`.
+/// `[A-Za-z0-9._~/-]` and no empty, `.` or `..` segment. An empty path is
+/// `/`. A trailing `/` is dropped, so that `/api/` and `/api` are one route:
+/// the Ingress prefix matches whole segments, and serves `/api`, `/api/` and
+/// `/api/x` either way.
 pub(crate) fn valid_path(path: &str) -> Result<String, &'static str> {
-    if path.is_empty() {
+    if path.is_empty() || path == "/" {
         return Ok("/".to_owned());
     }
-    let valid = path.starts_with('/')
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    let valid = trimmed.starts_with('/')
         && path.len() <= MAX_PATH_LENGTH
-        && path
+        && trimmed
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._~/-".contains(&byte))
-        && !path
+        && !trimmed
             .split('/')
-            .any(|segment| segment == "." || segment == "..");
+            .skip(1)
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..");
     if valid {
-        Ok(path.to_owned())
+        Ok(trimmed.to_owned())
     } else {
         Err("Enter a path such as /api")
     }
@@ -144,8 +149,14 @@ mod tests {
             Ok("/api/v1.2/a_b-c~d".to_owned())
         );
         assert!(valid_path(&format!("/{}", "a".repeat(255))).is_ok());
+        assert_eq!(valid_path("/api/"), Ok("/api".to_owned()));
+        assert_eq!(valid_path("/api/v1/"), Ok("/api/v1".to_owned()));
         for path in [
             "api",
+            "//",
+            "//api",
+            "/api//v1",
+            "/api//",
             "/a b",
             "/%2e",
             "/a?b",

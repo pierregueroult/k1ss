@@ -20,7 +20,10 @@ use crate::clusters::reservation::{
 /// exposed outside the cluster. The chart's default update strategy surges a
 /// second pod on the node (`maxUnavailable: 0`, `maxSurge: 1`), which can
 /// never schedule next to the old one on the same host ports: the old pod is
-/// stopped first instead.
+/// stopped first instead. Ingress prefixes match whole path segments, as the
+/// Kubernetes `Prefix` path type says (`/api` serves `/api` and `/api/x`, not
+/// `/apiary`), instead of Traefik's default character-wise match:
+/// <https://github.com/traefik/traefik/blob/v3.7.19/pkg/provider/kubernetes/ingress/kubernetes.go>.
 pub(crate) fn values() -> Value {
     json!({
         "deployment": {"kind": "DaemonSet"},
@@ -41,7 +44,7 @@ pub(crate) fn values() -> Value {
         ],
         "providers": {
             "kubernetesCRD": {"enabled": true},
-            "kubernetesIngress": {"enabled": true}
+            "kubernetesIngress": {"enabled": true, "strictPrefixMatching": true}
         }
     })
 }
@@ -101,7 +104,7 @@ mod tests {
                 ],
                 "providers": {
                     "kubernetesCRD": {"enabled": true},
-                    "kubernetesIngress": {"enabled": true}
+                    "kubernetesIngress": {"enabled": true, "strictPrefixMatching": true}
                 }
             })
         );

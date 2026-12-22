@@ -35,6 +35,7 @@ mod m20261216_000026_extend_application_builds;
 mod m20261216_000027_create_build_settings;
 mod m20261222_000028_create_domains;
 mod m20261222_000029_create_public_hostnames;
+mod m20261222_000030_record_public_route_state;
 
 use sea_orm_migration::prelude::*;
 
@@ -73,6 +74,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261216_000027_create_build_settings::Migration),
             Box::new(m20261222_000028_create_domains::Migration),
             Box::new(m20261222_000029_create_public_hostnames::Migration),
+            Box::new(m20261222_000030_record_public_route_state::Migration),
         ]
     }
 }

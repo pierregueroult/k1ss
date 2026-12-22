@@ -15,31 +15,47 @@ const RESOURCE: &str = "k1ss.dev/resource";
 const ENDPOINT: &str = "internal-endpoint";
 
 pub(super) fn apply(address: Ipv4Addr, plan: &Plan, auth: &[&str]) -> Result<()> {
-    for workload in &plan.workloads {
-        upsert(address, plan, auth, &policy(plan, workload.id))?;
+    for policy in policies(plan) {
+        upsert(address, plan, auth, &policy)?;
     }
 
     let mut desired = HashSet::new();
-    for endpoint in &plan.network.endpoints {
-        let name = format!("endpoint-{}", endpoint.id.simple());
-        let mut meta = metadata(plan, &name);
-        meta["labels"][RESOURCE] = json!(ENDPOINT);
-        upsert(
-            address,
-            plan,
-            auth,
-            &json!({
+    for service in endpoint_services(plan) {
+        upsert(address, plan, auth, &service)?;
+        if let Some(name) = service["metadata"]["name"].as_str() {
+            desired.insert(name.to_owned());
+        }
+    }
+    prune_endpoints(address, auth, plan, &desired)
+}
+
+/// The connection policy of every workload.
+pub(super) fn policies(plan: &Plan) -> Vec<Value> {
+    plan.workloads
+        .iter()
+        .map(|workload| policy(plan, workload.id))
+        .collect()
+}
+
+/// One ClusterIP Service per endpoint, named `endpoint-<id>`.
+pub(super) fn endpoint_services(plan: &Plan) -> Vec<Value> {
+    plan.network
+        .endpoints
+        .iter()
+        .map(|endpoint| {
+            let name = format!("endpoint-{}", endpoint.id.simple());
+            let mut meta = metadata(plan, &name);
+            meta["labels"][RESOURCE] = json!(ENDPOINT);
+            json!({
                 "apiVersion":"v1", "kind":"Service", "metadata":meta,
                 "spec":{
                     "type":"ClusterIP",
                     "selector":selector(plan, endpoint.component_id),
                     "ports":[{"name":"endpoint", "port":endpoint.port, "targetPort":endpoint.port, "protocol":endpoint.protocol.kubernetes()}]
                 }
-            }),
-        )?;
-        desired.insert(name);
-    }
-    prune_endpoints(address, auth, plan, &desired)
+            })
+        })
+        .collect()
 }
 
 fn upsert(address: Ipv4Addr, plan: &Plan, auth: &[&str], object: &Value) -> Result<()> {

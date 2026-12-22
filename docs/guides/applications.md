@@ -20,7 +20,9 @@ Expose a component on the internet with a public route in its environment: a TCP
 
 Use a subdomain of a [verified domain](../reference/http.md#domain-routes) attached to the environment's cluster, such as `app.example.com`. When domains nest, the most specific one decides. A hostname outside every declared domain is a custom hostname: point its A records at the cluster's gateway machines yourself. The controller's own domain is never available.
 
-A route stays _waiting for DNS_ until its hostname, and its domain when it has one, resolves only to the gateway addresses of the cluster. k1ss checks a hostname when you add it, then every 10 minutes, and redeploys the environment when its active routes change. Removing a route or its environment releases the hostname. A domain cannot be deleted while a route uses it.
+A route stays _waiting for DNS_ until its hostname, and its domain when it has one, resolves only to the gateway addresses of the cluster. k1ss checks a hostname when you add it, then every 10 minutes, and redeploys the environment when its active routes differ from the routes its last deployment applied, as soon as no deployment is running. Removing a route or its environment releases the hostname. A domain cannot be deleted while a route uses it.
+
+An active route is served over HTTPS only, by Traefik on port 443 of the gateways, with a certificate that cert-manager obtains through ACME HTTP-01 on port 80 from `[exposure] acme_directory`. The path matches whole segments: `/api` serves `/api` and `/api/orders`, never `/apiary`. A trailing `/` is dropped on save and an empty segment (`//`) is refused. Every 10 minutes the controller also requests each active route over HTTPS, on the first IPv4 address of its hostname, and reports whether it answers with a valid certificate. Do not point an AAAA record at a gateway for now: Traefik's host ports are not mapped for IPv6.
 
 ## Releases and operations
 

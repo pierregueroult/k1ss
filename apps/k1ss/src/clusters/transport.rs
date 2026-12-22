@@ -164,6 +164,14 @@ async fn serve(
             {
                 eprintln!("Cluster deployment could not open its required application secrets");
             }
+            // An Apply without its routes would remove the live ones: it waits
+            // for the next poll instead.
+            if let Some(deployment) = job.deployment.as_mut()
+                && let Err(error) = deployment.prepare_routes(&database).await
+            {
+                eprintln!("Cluster deployment could not compute its public routes: {error}");
+                job.deployment = None;
+            }
             if slot == 1 {
                 job.observation = observations
                     .pending(
@@ -283,6 +291,7 @@ async fn agent(local: bool, wireguard_unit: Option<String>) {
                     deployment: None,
                     builder: None,
                     exposure: None,
+                    certificates: None,
                 });
             }
             Err(error) => eprintln!("K3s Agent worker failed: {error}"),
@@ -332,6 +341,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             deployment: None,
             builder: None,
             exposure: None,
+            certificates: None,
         }));
     }
     let converging = converges(&job, node::member_of(job.cluster));
@@ -379,6 +389,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             deployment: None,
             builder: None,
             exposure: None,
+            certificates: None,
         }));
     }
     let token =
@@ -398,6 +409,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
         .map(|observation| observability::execute(job.address, observation));
     let builder = crate::builds::builder::reconcile(job.address, job.builder);
     let exposure = crate::exposure::system::reconcile(job.address, job.exposure);
+    let certificates = crate::exposure::cert_manager::observe(job.address);
     let mut inventory = super::kubernetes::observe(job.address);
     converge_nodes(
         job.address,
@@ -433,6 +445,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
         deployment,
         builder,
         exposure,
+        certificates,
     }))
 }
 

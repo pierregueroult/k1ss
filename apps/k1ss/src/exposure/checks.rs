@@ -1,13 +1,16 @@
 //! DNS checks of the domains and of the route hostnames: every 10 minutes, at
-//! creation and on demand. An environment whose active routes change with a
-//! check is redeployed.
+//! creation and on demand. After each check the public routes of every
+//! environment are brought in line with the active ones
+//! ([`routes::converge`]); the periodic run then probes every active route
+//! over HTTPS.
 
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::Set, ColumnTrait, DatabaseConnection, EntityTrait,
-    IntoActiveModel, QueryFilter, QueryOrder, prelude::DateTimeUtc,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    DbBackend, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder, Statement,
+    prelude::DateTimeUtc,
 };
 use tokio::{task::JoinHandle, time::MissedTickBehavior};
 use uuid::Uuid;
@@ -15,6 +18,7 @@ use uuid::Uuid;
 use super::{
     dns::{Addresses, Lookup, Resolver, Verdict, judge},
     domains,
+    probe::{self, Prober},
 };
 use crate::{
     applications::routes,
@@ -28,13 +32,17 @@ use crate::{
 const PERIOD: Duration = Duration::from_secs(10 * 60);
 
 /// Checks every domain and hostname now, then every 10 minutes.
-pub(crate) fn spawn(database: DatabaseConnection, resolver: Resolver) -> JoinHandle<()> {
+pub(crate) fn spawn(
+    database: DatabaseConnection,
+    resolver: Resolver,
+    prober: impl Prober + Send + Sync + 'static,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(PERIOD);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             ticks.tick().await;
-            if let Err(error) = run_once(&database, &resolver).await {
+            if let Err(error) = run_once(&database, &resolver, &prober).await {
                 eprintln!("Failed to check the domains: {error:#}");
             }
         }
@@ -42,32 +50,35 @@ pub(crate) fn spawn(database: DatabaseConnection, resolver: Resolver) -> JoinHan
 }
 
 /// Checks every domain, then every route hostname, one after the other; a
-/// failure on one does not stop the others.
-pub(crate) async fn run_once(database: &DatabaseConnection, resolver: &impl Lookup) -> Result<()> {
-    redeploying(database, async {
-        let all = domain::Entity::find()
-            .order_by_asc(domain::Column::Name)
-            .all(database)
-            .await?;
-        for domain in all {
-            let name = domain.name.clone();
-            if let Err(error) = check(database, resolver, domain).await {
-                eprintln!("Failed to check the domain {name}: {error:#}");
-            }
+/// failure on one does not stop the others. Then converges the routes and
+/// probes the active ones.
+pub(crate) async fn run_once(
+    database: &DatabaseConnection,
+    resolver: &impl Lookup,
+    prober: &impl Prober,
+) -> Result<()> {
+    let all = domain::Entity::find()
+        .order_by_asc(domain::Column::Name)
+        .all(database)
+        .await?;
+    for domain in all {
+        let name = domain.name.clone();
+        if let Err(error) = check(database, resolver, domain).await {
+            eprintln!("Failed to check the domain {name}: {error:#}");
         }
-        let hostnames = public_hostname::Entity::find()
-            .order_by_asc(public_hostname::Column::Hostname)
-            .all(database)
-            .await?;
-        for hostname in hostnames {
-            let name = hostname.hostname.clone();
-            if let Err(error) = check_hostname(database, resolver, hostname).await {
-                eprintln!("Failed to check the hostname {name}: {error:#}");
-            }
+    }
+    let hostnames = public_hostname::Entity::find()
+        .order_by_asc(public_hostname::Column::Hostname)
+        .all(database)
+        .await?;
+    for hostname in hostnames {
+        let name = hostname.hostname.clone();
+        if let Err(error) = check_hostname(database, resolver, hostname).await {
+            eprintln!("Failed to check the hostname {name}: {error:#}");
         }
-        Ok(())
-    })
-    .await
+    }
+    routes::converge(database).await?;
+    probe_routes(database, resolver, prober).await
 }
 
 /// Checks one domain and returns it as saved, or `None` when it does not
@@ -77,17 +88,17 @@ pub(crate) async fn check_domain(
     resolver: &impl Lookup,
     id: Uuid,
 ) -> Result<Option<domain::Model>> {
-    redeploying(database, async {
-        match domain::Entity::find_by_id(id).one(database).await? {
-            Some(domain) => check(database, resolver, domain).await,
-            None => Ok(None),
-        }
-    })
-    .await
+    let checked = match domain::Entity::find_by_id(id).one(database).await? {
+        Some(domain) => check(database, resolver, domain).await?,
+        None => return Ok(None),
+    };
+    routes::converge(database).await?;
+    Ok(checked)
 }
 
 /// Checks the hostnames of the application that were never checked: those
-/// its last save added.
+/// its last save added, then converges the routes, so that a route the save
+/// removed is taken down at once.
 pub(crate) async fn check_new_hostnames(
     database: &DatabaseConnection,
     resolver: &impl Lookup,
@@ -99,28 +110,82 @@ pub(crate) async fn check_new_hostnames(
         .order_by_asc(public_hostname::Column::Hostname)
         .all(database)
         .await?;
-    if hostnames.is_empty() {
-        return Ok(());
+    for hostname in hostnames {
+        check_hostname(database, resolver, hostname).await?;
     }
-    redeploying(database, async {
-        for hostname in hostnames {
-            check_hostname(database, resolver, hostname).await?;
-        }
-        Ok(())
-    })
-    .await
+    routes::converge(database).await?;
+    Ok(())
 }
 
-/// Runs `checks`, then redeploys the environments whose active routes they
-/// changed.
-async fn redeploying<T>(
+/// Probes every active route over HTTPS, one after the other and outside of
+/// any transaction, saves the outcomes and forgets the routes that are no
+/// longer active.
+async fn probe_routes(
     database: &DatabaseConnection,
-    checks: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    let before = routes::active_sets(database).await?;
-    let outcome = checks.await?;
-    routes::redeploy_changed(database, &before).await?;
-    Ok(outcome)
+    resolver: &impl Lookup,
+    prober: &impl Prober,
+) -> Result<()> {
+    let sets = routes::active_sets(database).await?;
+    let mut probed = Vec::new();
+    for (environment, active) in &sets {
+        for item in active {
+            let path = if item.route.path.is_empty() {
+                "/"
+            } else {
+                item.route.path.as_str()
+            };
+            let outcome = probe::reach(resolver, prober, &item.route.hostname, path).await;
+            let (reachable, message) = match outcome {
+                Ok(()) => (true, None),
+                Err(error) => (false, Some(truncate(&format!("{error:#}")))),
+            };
+            database
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "INSERT INTO public_route_probes
+                        (route_id, environment_id, reachable, message, checked_at)
+                     VALUES (?, ?, ?, ?, ?)
+                     ON CONFLICT (route_id) DO UPDATE SET environment_id = excluded.environment_id,
+                        reachable = excluded.reachable, message = excluded.message,
+                        checked_at = excluded.checked_at",
+                    [
+                        item.route.id.into(),
+                        (*environment).into(),
+                        reachable.into(),
+                        message.into(),
+                        DateTimeUtc::from(SystemTime::now()).into(),
+                    ],
+                ))
+                .await?;
+            probed.push(item.route.id);
+        }
+    }
+    let stale = database
+        .query_all_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            "SELECT route_id FROM public_route_probes",
+        ))
+        .await?
+        .iter()
+        .map(|row| row.try_get_by_index::<Uuid>(0))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|route| !probed.contains(route));
+    for route in stale {
+        database
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "DELETE FROM public_route_probes WHERE route_id = ?",
+                [route.into()],
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Keeps a probe message short enough for the API.
+fn truncate(message: &str) -> String {
+    message.chars().take(240).collect()
 }
 
 enum Outcome {
@@ -259,6 +324,26 @@ mod tests {
         },
     };
 
+    /// Reaches every route, or none, and records what it was asked.
+    #[derive(Default)]
+    struct FakeProber {
+        down: Mutex<Option<String>>,
+        asked: Mutex<Vec<(std::net::IpAddr, String, String)>>,
+    }
+
+    impl Prober for FakeProber {
+        async fn probe(&self, address: std::net::IpAddr, hostname: &str, path: &str) -> Result<()> {
+            self.asked
+                .lock()
+                .unwrap()
+                .push((address, hostname.to_owned(), path.to_owned()));
+            match self.down.lock().unwrap().clone() {
+                Some(reason) => Err(anyhow::Error::msg(reason)),
+                None => Ok(()),
+            }
+        }
+    }
+
     /// Answers every lookup with the configured addresses, or fails with the
     /// configured reason, and records the names asked for.
     #[derive(Default)]
@@ -341,15 +426,20 @@ mod tests {
             .expect("checked"))
     }
 
-    #[tokio::test]
-    async fn a_hostname_that_becomes_active_redeploys_its_environment() -> Result<()> {
+    /// An application with one route on `booking.brumelonde.example`,
+    /// deployed once before the route existed.
+    struct Deployed {
+        _directory: tempfile::TempDir,
+        database: DatabaseConnection,
+        application: Uuid,
+        environment: Uuid,
+    }
+
+    async fn deployed_with_a_route() -> Result<Deployed> {
         use serde_json::json;
 
-        use crate::{
-            applications::routes::tests::{
-                configuration, deployed, hostname, insert_author, route, save,
-            },
-            database::entity::application_deployment_operation as operation,
+        use crate::applications::routes::tests::{
+            configuration, deployed, insert_author, route, save,
         };
 
         let directory = tempfile::tempdir()?;
@@ -367,24 +457,71 @@ mod tests {
         )
         .await??;
         deployed(&database, application, environment).await?;
-        let operations = || async {
-            operation::Entity::find()
-                .filter(operation::Column::EnvironmentId.eq(environment))
+        Ok(Deployed {
+            _directory: directory,
+            database,
+            application,
+            environment,
+        })
+    }
+
+    impl Deployed {
+        async fn operations(
+            &self,
+        ) -> Result<Vec<crate::database::entity::application_deployment_operation::Model>> {
+            use crate::database::entity::application_deployment_operation as operation;
+            Ok(operation::Entity::find()
+                .filter(operation::Column::EnvironmentId.eq(self.environment))
                 .order_by_asc(operation::Column::CreatedAt)
-                .all(&database)
-                .await
-        };
+                .all(&self.database)
+                .await?)
+        }
+
+        /// What the Agent poll does when it sends the Apply job of the last
+        /// operation: records the routes active now.
+        async fn send_routes(&self) -> Result<()> {
+            let active = routes::active(&self.database, self.environment).await?;
+            let last = self.operations().await?.pop().expect("an operation");
+            self.database
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "UPDATE application_deployment_operations SET public_routes = ? WHERE id = ?",
+                    [serde_json::to_string(&active)?.into(), last.id.into()],
+                ))
+                .await?;
+            Ok(())
+        }
+
+        async fn finish(&self, phase: &str) -> Result<()> {
+            self.database
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "UPDATE application_deployment_operations SET phase = ?",
+                    [phase.into()],
+                ))
+                .await?;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hostname_that_becomes_active_redeploys_its_environment() -> Result<()> {
+        use crate::applications::routes::tests::hostname;
+
+        let app = deployed_with_a_route().await?;
+        let database = &app.database;
         let state = || async {
-            let saved = hostname(&database, "booking.brumelonde.example")
+            let saved = hostname(database, "booking.brumelonde.example")
                 .await?
                 .expect("reserved");
             anyhow::Ok((saved.status, saved.message))
         };
         let resolver = FakeResolver::default();
+        let prober = FakeProber::default();
 
         // The save checks its new hostname: still elsewhere, nothing to do.
         resolver.answer(Ok(&["198.51.100.7"]));
-        check_new_hostnames(&database, &resolver, application).await?;
+        check_new_hostnames(database, &resolver, app.application).await?;
         assert_eq!(
             state().await?,
             (
@@ -396,27 +533,169 @@ mod tests {
             *resolver.asked.lock().unwrap(),
             ["booking.brumelonde.example"]
         );
-        check_new_hostnames(&database, &resolver, application).await?;
+        check_new_hostnames(database, &resolver, app.application).await?;
         assert_eq!(resolver.asked.lock().unwrap().len(), 1, "checked once");
-        assert_eq!(operations().await?.len(), 1);
+        assert_eq!(app.operations().await?.len(), 1);
 
         resolver.answer(Ok(&["203.0.113.10"]));
-        run_once(&database, &resolver).await?;
+        run_once(database, &resolver, &prober).await?;
         assert_eq!(state().await?, (DomainStatus::Verified, None));
-        let all = operations().await?;
+        let all = app.operations().await?;
         assert_eq!(all.len(), 2, "the route became active");
         assert_eq!(all[1].phase, "applying");
         assert_eq!(all[1].release_id, all[0].release_id);
 
-        database
-            .execute_unprepared("UPDATE application_deployment_operations SET phase = 'succeeded'")
-            .await?;
-        run_once(&database, &resolver).await?;
-        assert_eq!(operations().await?.len(), 2, "nothing changed");
+        app.send_routes().await?;
+        app.finish("succeeded").await?;
+        prober.asked.lock().unwrap().clear();
+        run_once(database, &resolver, &prober).await?;
+        assert_eq!(app.operations().await?.len(), 2, "nothing changed");
+        assert_eq!(
+            *prober.asked.lock().unwrap(),
+            [(
+                "203.0.113.10".parse()?,
+                "booking.brumelonde.example".to_owned(),
+                "/".to_owned()
+            )],
+            "only the active route is probed, once per run"
+        );
 
         resolver.answer(Ok(&["198.51.100.7"]));
-        run_once(&database, &resolver).await?;
-        assert_eq!(operations().await?.len(), 3, "the route went down");
+        run_once(database, &resolver, &prober).await?;
+        assert_eq!(app.operations().await?.len(), 3, "the route went down");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_save_that_removes_a_route_takes_it_down_at_once() -> Result<()> {
+        use crate::applications::routes::tests::{configuration, save};
+
+        let app = deployed_with_a_route().await?;
+        let database = &app.database;
+        let resolver = FakeResolver::default();
+        resolver.answer(Ok(&["203.0.113.10"]));
+        run_once(database, &resolver, &FakeProber::default()).await?;
+        app.send_routes().await?;
+        app.finish("succeeded").await?;
+        assert_eq!(app.operations().await?.len(), 2);
+
+        let cluster =
+            crate::database::entity::application_environment::Entity::find_by_id(app.environment)
+                .one(database)
+                .await?
+                .expect("environment")
+                .cluster_id;
+        save(
+            database,
+            app.application,
+            Some(1),
+            &configuration(&[(app.environment, cluster, serde_json::json!([]))]),
+        )
+        .await??;
+        check_new_hostnames(database, &resolver, app.application).await?;
+        assert_eq!(app.operations().await?.len(), 3, "redeployed without it");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_route_that_becomes_active_during_a_deployment_is_served_after_it() -> Result<()> {
+        use crate::applications::deployment;
+
+        let app = deployed_with_a_route().await?;
+        let database = &app.database;
+        // The first deployment is still being verified.
+        app.finish("verifying").await?;
+        let resolver = FakeResolver::default();
+        resolver.answer(Ok(&["203.0.113.10"]));
+        run_once(database, &resolver, &FakeProber::default()).await?;
+        assert_eq!(app.operations().await?.len(), 1, "never two at once");
+
+        let running = app.operations().await?.remove(0);
+        let report: deployment::Report = serde_json::from_value(serde_json::json!({
+            "id": running.id, "phase": "verify", "outcome": "Ready"
+        }))?;
+        let transaction = database::begin_write(database).await?;
+        let cluster =
+            crate::database::entity::application_environment::Entity::find_by_id(app.environment)
+                .one(&transaction)
+                .await?
+                .expect("environment")
+                .cluster_id;
+        deployment::poll(&transaction, cluster, Some(report)).await?;
+        transaction.commit().await?;
+        let all = app.operations().await?;
+        assert_eq!(all[0].phase, "succeeded");
+        assert_eq!(all.len(), 2, "redeployed as soon as it ended");
+        assert_eq!(all[1].phase, "applying");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_route_redeploy_is_retried_at_the_next_run() -> Result<()> {
+        let app = deployed_with_a_route().await?;
+        let database = &app.database;
+        let resolver = FakeResolver::default();
+        let prober = FakeProber::default();
+        resolver.answer(Ok(&["203.0.113.10"]));
+        run_once(database, &resolver, &prober).await?;
+        assert_eq!(app.operations().await?.len(), 2);
+
+        // The Agent was sent the route, but Kubernetes rejected the apply.
+        app.send_routes().await?;
+        app.finish("failed").await?;
+        run_once(database, &resolver, &prober).await?;
+        let all = app.operations().await?;
+        assert_eq!(all.len(), 3, "retried");
+        assert_eq!(all[2].phase, "applying");
+
+        app.send_routes().await?;
+        app.finish("succeeded").await?;
+        run_once(database, &resolver, &prober).await?;
+        assert_eq!(app.operations().await?.len(), 3, "served at last");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probes_are_saved_and_forgotten_with_their_route() -> Result<()> {
+        let app = deployed_with_a_route().await?;
+        let database = &app.database;
+        let resolver = FakeResolver::default();
+        let prober = FakeProber::default();
+        let probes = || async {
+            let rows = database
+                .query_all_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT reachable, message FROM public_route_probes",
+                ))
+                .await?;
+            rows.iter()
+                .map(|row| {
+                    Ok((
+                        row.try_get_by_index::<bool>(0)?,
+                        row.try_get_by_index::<Option<String>>(1)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+
+        resolver.answer(Ok(&["203.0.113.10"]));
+        *prober.down.lock().unwrap() = Some("TLS handshake failed".to_owned());
+        run_once(database, &resolver, &prober).await?;
+        assert_eq!(
+            probes().await?,
+            [(false, Some("TLS handshake failed".to_owned()))]
+        );
+
+        *prober.down.lock().unwrap() = None;
+        run_once(database, &resolver, &prober).await?;
+        assert_eq!(probes().await?, [(true, None)]);
+
+        resolver.answer(Ok(&["198.51.100.7"]));
+        run_once(database, &resolver, &prober).await?;
+        assert!(
+            probes().await?.is_empty(),
+            "an inactive route is not probed"
+        );
         Ok(())
     }
 
@@ -430,7 +709,7 @@ mod tests {
         let resolver = FakeResolver::default();
 
         resolver.answer(Ok(&["203.0.113.10"]));
-        run_once(&database, &resolver).await?;
+        run_once(&database, &resolver, &FakeProber::default()).await?;
         assert_eq!(
             state(&database, domain).await?,
             (DomainStatus::Verified, None)
@@ -441,7 +720,7 @@ mod tests {
         );
 
         resolver.answer(Ok(&["203.0.113.10", "198.51.100.7"]));
-        run_once(&database, &resolver).await?;
+        run_once(&database, &resolver, &FakeProber::default()).await?;
         assert_eq!(
             state(&database, domain).await?,
             (
@@ -451,7 +730,7 @@ mod tests {
         );
 
         resolver.answer(Ok(&[]));
-        run_once(&database, &resolver).await?;
+        run_once(&database, &resolver, &FakeProber::default()).await?;
         assert_eq!(
             state(&database, domain).await?,
             (

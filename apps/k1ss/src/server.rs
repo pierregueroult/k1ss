@@ -109,7 +109,22 @@ pub(crate) async fn run(
     let domain_checks = match crate::exposure::dns::Resolver::new(exposure.nameserver) {
         Ok(resolver) => {
             routers = routers.extension(resolver.clone());
-            Some(crate::exposure::checks::spawn(database.clone(), resolver))
+            let root = exposure.acme_root_certificate.as_deref();
+            let prober = crate::exposure::probe::Https::new(root).or_else(|error| {
+                eprintln!("The route probes trust the public roots only: {error:#}");
+                crate::exposure::probe::Https::new(None)
+            });
+            match prober {
+                Ok(prober) => Some(crate::exposure::checks::spawn(
+                    database.clone(),
+                    resolver,
+                    prober,
+                )),
+                Err(error) => {
+                    eprintln!("Domain checks are unavailable: {error:#}");
+                    None
+                }
+            }
         }
         Err(error) => {
             eprintln!("Domain checks are unavailable: {error:#}");
@@ -162,7 +177,10 @@ pub(crate) async fn run(
                     broker,
                     observations,
                     builders,
-                    crate::exposure::system::Applies::new(tls.map(|config| config.domain.as_str())),
+                    crate::exposure::system::Applies::new(
+                        tls.map(|config| config.domain.as_str()),
+                        exposure,
+                    ),
                 )));
             }
             Err(error) => eprintln!("Cluster provisioning is unavailable: {error:#}"),
