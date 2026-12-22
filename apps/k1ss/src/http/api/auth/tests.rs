@@ -936,9 +936,35 @@ async fn retry_requeues_only_failed_builds() -> Result<()> {
         .as_array()
         .and_then(|builds| builds.iter().find(|build| build["id"] == failed.as_str()))
         .context("failed build listed")?;
-    assert_eq!(listed["error"], "Dockerfile parse error");
+    assert!(listed.get("error").is_none(), "{listed}");
     assert!(listed["startedAt"].is_string() && listed["finishedAt"].is_string());
     assert!(listed["component"].is_null());
+    let (status, _, list) = send(
+        &router,
+        Method::GET,
+        &format!("/api/applications/{app}/builds"),
+        Some(&owner),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let listed = list
+        .as_array()
+        .and_then(|builds| builds.iter().find(|build| build["id"] == failed.as_str()))
+        .context("failed build listed to the owner")?;
+    assert_eq!(listed["error"], "Dockerfile parse error");
+
+    let log = format!("/api/applications/{app}/builds/{failed}/log");
+    let (status, _, _) = send(&router, Method::GET, &log, Some(&member), None, None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The handler reads the real data directory, which a test host may not
+    // let it read: the owner passes the role check either way.
+    let (status, _, body) = send(&router, Method::GET, &log, Some(&owner), None, None).await?;
+    assert!(
+        matches!(status, StatusCode::OK | StatusCode::CONFLICT),
+        "{status} {body}"
+    );
 
     let retry = |id: &str| format!("/api/applications/{app}/builds/{id}/retry");
     let (status, _, _) = send(

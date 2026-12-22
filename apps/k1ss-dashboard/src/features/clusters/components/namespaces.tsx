@@ -66,6 +66,7 @@ export function Namespaces({ cluster, canManage }: { cluster: Summary; canManage
               {canManage &&
                 name !== "default" &&
                 !name.startsWith("kube-") &&
+                !name.startsWith("k1ss-") &&
                 phase === "Active" && (
                   <AlertDialog>
                     <AlertDialogTrigger

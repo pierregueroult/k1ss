@@ -48,14 +48,14 @@ Build-only secrets are never provisioned at runtime. Rotating a secret bound at 
 
 ### Build logs and masking
 
-The log is written by the controller, masked before it reaches the disk, and read page by page from `GET /api/applications/<id>/builds/<build>/log?offset=<bytes>`. The dashboard follows it while the build is queued or running. Masking replaces every value of the build secrets, in both modes, and the registry push password with `****`. It has limits:
+The log is written by the controller, masked before it reaches the disk, and read page by page from `GET /api/applications/<id>/builds/<build>/log?offset=<bytes>`. Only owners and admins can read it, and the dashboard shows the **Log** button to them only. The dashboard follows it while the build is queued or running, and retries every 2 s after a lost connection, a `409` or a server error. Masking replaces every value of the build secrets, in both modes, and the registry push password with `****`. It has limits:
 
 - Values shorter than 4 bytes are not masked, because they would hide ordinary words.
 - It works line by line. A value split across two output lines is not recognized; a multi-line value is masked through each of its lines.
 - Only the raw value is matched. An escaped or encoded variant, such as a JSON or Go-quoted string, base64 or a hash, is not masked.
 - Plain build variables are not masked.
 
-The failed build error keeps the last lines of the log, so it is masked the same way.
+The failed build error keeps the last lines of the log, so it is masked the same way, and it is shown to owners and admins only. Members see the build phases.
 
 ## Registry and builder
 
@@ -79,5 +79,8 @@ Builds run your own repositories, and the current isolation is a trade-off for a
 - BuildKit runs rootless with `--oci-worker-no-process-sandbox`: a `RUN` step can see the daemon processes, including the BuildKit TLS key and the secrets of concurrent builds on the same builder.
 - Every K3s node except the controller machine allows unprivileged user namespaces through a sysctl file, which rootless BuildKit requires.
 - All clusters share one BuildKit server certificate.
+- The BuildKit cache is shared between all applications built on the same builder: a build can reuse, and read, cache entries of another application.
+- A `RUN` step can reach the controller, its API included, like any pod of the cluster, since no egress policy applies to builds yet.
+- The registry runs on the controller machine and stops with it. While the controller is down, a pod rescheduled to a node that does not have its image yet cannot pull it.
 
 Review a repository before building it, as you would before running it.

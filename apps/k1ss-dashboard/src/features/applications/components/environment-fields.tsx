@@ -83,20 +83,20 @@ export function EnvironmentFields({
         </label>
         <label className="space-y-1 text-sm">
           Cluster
-          <select
-            className="bg-background block h-9 w-full rounded-md border px-2"
+          <NativeSelect
+            className="w-full"
             required
             disabled={existing}
             value={environment.clusterId}
             onChange={(e) => onChange({ ...environment, clusterId: e.target.value })}
           >
-            <option value="">Select a cluster</option>
+            <NativeSelectOption value="">Select a cluster</NativeSelectOption>
             {clusters.map((cluster) => (
-              <option key={cluster.id} value={cluster.id}>
+              <NativeSelectOption key={cluster.id} value={cluster.id}>
                 {cluster.name}
-              </option>
+              </NativeSelectOption>
             ))}
-          </select>
+          </NativeSelect>
         </label>
         <label className="space-y-1 text-sm">
           Namespace
@@ -161,9 +161,9 @@ export function EnvironmentFields({
             <div className="grid items-end gap-3 md:grid-cols-3">
               <label className="space-y-1 text-sm">
                 Component
-                <select
+                <NativeSelect
                   required
-                  className="bg-background block h-9 w-full rounded-md border px-2"
+                  className="w-full"
                   value={variable.componentId}
                   onChange={(event) =>
                     changeVariable(
@@ -175,13 +175,13 @@ export function EnvironmentFields({
                     )
                   }
                 >
-                  <option value="">Select a component</option>
+                  <NativeSelectOption value="">Select a component</NativeSelectOption>
                   {components.map(({ id, name }) => (
-                    <option key={id} value={id}>
+                    <NativeSelectOption key={id} value={id}>
                       {name}
-                    </option>
+                    </NativeSelectOption>
                   ))}
-                </select>
+                </NativeSelect>
               </label>
               <label className="space-y-1 text-sm">
                 Environment variable
@@ -264,9 +264,9 @@ export function EnvironmentFields({
               <div className="grid items-end gap-3 md:grid-cols-3">
                 <label className="space-y-1 text-sm">
                   Component
-                  <select
+                  <NativeSelect
                     required
-                    className="bg-background block h-9 w-full rounded-md border px-2"
+                    className="w-full"
                     value={binding.componentId}
                     onChange={(event) => {
                       const next = withComponent(
@@ -276,13 +276,13 @@ export function EnvironmentFields({
                       changeBinding(index, next.build ? next : { ...next, buildMode: "secret" });
                     }}
                   >
-                    <option value="">Select a component</option>
+                    <NativeSelectOption value="">Select a component</NativeSelectOption>
                     {components.map(({ id, name }) => (
-                      <option key={id} value={id}>
+                      <NativeSelectOption key={id} value={id}>
                         {name}
-                      </option>
+                      </NativeSelectOption>
                     ))}
-                  </select>
+                  </NativeSelect>
                 </label>
                 <label className="space-y-1 text-sm">
                   Environment variable
@@ -297,21 +297,21 @@ export function EnvironmentFields({
                 </label>
                 <label className="space-y-1 text-sm">
                   Secret
-                  <select
+                  <NativeSelect
                     required
-                    className="bg-background block h-9 w-full rounded-md border px-2"
+                    className="w-full"
                     value={binding.secretId}
                     onChange={(event) =>
                       changeBinding(index, { ...binding, secretId: event.target.value })
                     }
                   >
-                    <option value="">Select a secret</option>
+                    <NativeSelectOption value="">Select a secret</NativeSelectOption>
                     {available.map(({ id, name, environmentId }) => (
-                      <option key={id} value={id}>
+                      <NativeSelectOption key={id} value={id}>
                         {name} · {environmentId ? "Environment" : "Application"}
-                      </option>
+                      </NativeSelectOption>
                     ))}
-                  </select>
+                  </NativeSelect>
                 </label>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-3">

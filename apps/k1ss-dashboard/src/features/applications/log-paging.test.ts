@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { LOG_PAGE_BYTES, LOG_POLL_MS, appendLog, nextLogRequest } from "./log-paging";
+import { ApiError } from "../auth/api";
+import {
+  LOG_PAGE_BYTES,
+  LOG_POLL_MS,
+  appendLog,
+  nextLogRequest,
+  retriesLogRead,
+} from "./log-paging";
 
 describe("nextLogRequest", () => {
   it("stops polling once the log is complete", () => {
@@ -34,5 +41,27 @@ describe("appendLog", () => {
       text: "efghij",
       trimmed: true,
     });
+  });
+});
+
+describe("retriesLogRead", () => {
+  it("retries after a lost connection", () => {
+    expect(retriesLogRead(new TypeError("Failed to fetch"))).toBe(true);
+  });
+
+  it("retries while the log is unavailable or the controller fails", () => {
+    for (const status of [409, 500, 502, 503]) {
+      expect(retriesLogRead(new ApiError(status, "The build log is unavailable"))).toBe(true);
+    }
+  });
+
+  it("stops when the server refuses or the build is gone", () => {
+    for (const status of [400, 401, 403, 404]) {
+      expect(retriesLogRead(new ApiError(status, "Refused"))).toBe(false);
+    }
+  });
+
+  it("stops on an unexpected response", () => {
+    expect(retriesLogRead(new Error("The server returned an unexpected response."))).toBe(false);
   });
 });

@@ -465,8 +465,10 @@ pub(crate) fn client_paths(data: &Path) -> Result<ClientPaths> {
 }
 
 /// Writes the Docker configuration buildctl reads from `$DOCKER_CONFIG` to
-/// authenticate the push, and returns its directory. BuildKit asks the client
-/// for credentials through the session, so they never reach the builder node:
+/// authenticate the push, and returns its directory. The file stays on the
+/// controller, but buildkitd asks buildctl for the credentials through the
+/// session when it pushes, so the push account does reach buildkitd, in
+/// memory, on the builder node:
 /// <https://github.com/moby/buildkit/blob/v0.35.2/README.md#imageregistry>.
 fn write_docker_config(build: &Path) -> Result<PathBuf> {
     let credentials = Credentials::load(build)?;

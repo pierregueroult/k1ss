@@ -23,6 +23,11 @@ describe("buildSchema", () => {
     expect(buildSchema.parse(build).phase).toBe("queued");
   });
 
+  it("reads a build listed without its error, as members see it", () => {
+    const { error: _error, ...listed } = { ...build, phase: "failed" };
+    expect(buildSchema.parse(listed).error).toBeNull();
+  });
+
   it("rejects an unknown phase", () => {
     expect(buildSchema.safeParse({ ...build, phase: "paused" }).success).toBe(false);
   });

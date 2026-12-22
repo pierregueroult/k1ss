@@ -285,8 +285,16 @@ fn validate_image(value: Option<&str>) -> Result<(), Error> {
 }
 
 fn validate_namespace(environment: &mut Environment) -> Result<(), Error> {
+    let default = format!("k1ss-{}", environment.id.simple());
     if environment.namespace.is_empty() {
-        environment.namespace = format!("k1ss-{}", environment.id.simple());
+        environment.namespace.clone_from(&default);
+    }
+    // `k1ss-system` holds the builder and `k1ss-<id>` the default namespace of
+    // each environment: only an environment's own default may use the prefix.
+    if environment.namespace.starts_with("k1ss-") && environment.namespace != default {
+        return Err(Error::Invalid(
+            "Namespaces starting with k1ss- are reserved for k1ss",
+        ));
     }
     let namespace = environment.namespace.as_bytes();
     if namespace.len() > 63
@@ -363,6 +371,32 @@ mod tests {
 
     fn rejected(config: anyhow::Result<Configuration>) -> anyhow::Result<bool> {
         Ok(matches!(config?.validate(), Err(Error::Invalid(_))))
+    }
+
+    #[test]
+    fn controller_namespaces_are_reserved() -> anyhow::Result<()> {
+        let own = format!("k1ss-{}", Uuid::parse_str(ENVIRONMENT)?.simple());
+        let other = format!("k1ss-{}", Uuid::new_v4().simple());
+        for namespace in ["k1ss-system", "k1ss-apps", other.as_str()] {
+            let mut config = configuration(serde_json::json!([]), serde_json::json!([]))?;
+            config.environments[0].namespace = namespace.to_owned();
+            assert!(
+                matches!(
+                    config.validate(),
+                    Err(Error::Invalid(message)) if message.contains("k1ss-")
+                ),
+                "{namespace}"
+            );
+        }
+        for namespace in ["", own.as_str(), "k1ss", "marnegrise-k1ss-web"] {
+            let mut config = configuration(serde_json::json!([]), serde_json::json!([]))?;
+            config.environments[0].namespace = namespace.to_owned();
+            config.validate()?;
+            if namespace.is_empty() {
+                assert_eq!(config.environments[0].namespace, own);
+            }
+        }
+        Ok(())
     }
 
     #[test]

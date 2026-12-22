@@ -439,14 +439,20 @@ pub(crate) struct BuildSummary {
     commit: String,
     phase: String,
     image: Option<String>,
+    /// Omitted when the build has no error or the reader may not see build
+    /// output (members): an error can quote a Dockerfile or BuildKit line.
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     started_at: Option<DateTimeUtc>,
     finished_at: Option<DateTimeUtc>,
 }
 
+/// The latest builds of `app`; `errors` says whether the reader may see
+/// their error messages, which follow the build log permission.
 pub(crate) async fn history(
     db: &DatabaseConnection,
     app: Uuid,
+    errors: bool,
 ) -> Result<Vec<BuildSummary>, Error> {
     Ok(build::Entity::find()
         .filter(build::Column::ApplicationId.eq(app))
@@ -462,7 +468,7 @@ pub(crate) async fn history(
             commit: build.commit_hash,
             phase: build.phase,
             image: build.image,
-            error: build.error,
+            error: build.error.filter(|_| errors),
             started_at: build.started_at,
             finished_at: build.finished_at,
         })

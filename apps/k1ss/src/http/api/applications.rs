@@ -339,8 +339,11 @@ async fn builds(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<applications::git::BuildSummary>>, ApiError> {
-    state.require_identity(&headers).await?;
-    Ok(Json(applications::git::history(&state.database, id).await?))
+    let identity = state.require_identity(&headers).await?;
+    let errors = Role::require_admin(&identity.user.role).is_ok();
+    Ok(Json(
+        applications::git::history(&state.database, id, errors).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -356,7 +359,8 @@ async fn build_log(
     Path((id, build)): Path<(Uuid, String)>,
     Query(LogOffset { offset }): Query<LogOffset>,
 ) -> Result<Json<queue::LogPage>, ApiError> {
-    state.require_identity(&headers).await?;
+    let identity = state.require_identity(&headers).await?;
+    Role::require_admin(&identity.user.role)?;
     Ok(Json(
         queue::log_page(
             &state.database,

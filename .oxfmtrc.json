@@ -17,7 +17,8 @@
     "**/dist/**",
     "**/*.toml",
     "**/*.yaml",
-    "**/*.yml"
+    "**/*.yml",
+    "**/testdata/**"
   ],
   "sortTailwindcss": true,
   "sortImports": true,

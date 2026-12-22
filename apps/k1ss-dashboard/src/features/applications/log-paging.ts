@@ -1,3 +1,4 @@
+import { ApiError } from "../auth/api";
 import type { LogPage } from "./schemas";
 
 /** How often a running build log is read again. */
@@ -24,4 +25,14 @@ export function appendLog(buffer: LogBuffer, text: string, limit = LOG_MEMORY_LI
   const joined = buffer.text + text;
   if (joined.length <= limit) return { text: joined, trimmed: buffer.trimmed };
   return { text: joined.slice(joined.length - limit), trimmed: true };
+}
+
+/**
+ * Whether a failed log read is worth another try after the poll interval: a
+ * lost connection, a log the controller cannot read right now (409) or a
+ * server failure (5xx). A refusal (403) or a missing build (404) is final.
+ */
+export function retriesLogRead(cause: unknown) {
+  if (cause instanceof TypeError) return true;
+  return cause instanceof ApiError && (cause.status === 409 || cause.status >= 500);
 }

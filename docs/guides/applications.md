@@ -8,7 +8,7 @@ From **Delivery → Applications**, create an application and describe its workl
 2. Configure replicas, CPU and memory, and an HTTP readiness check as needed.
 3. Attach a persistent volume to a Stateful component where required. Available storage depends on the target cluster. Keep data when retiring a workload.
 4. Add an internal endpoint and a directed network connection if another component needs access. k1ss generates Services and NetworkPolicies for the declared topology.
-5. Create an environment, choose its cluster and namespace, and configure image or replica overrides as needed. Save the configuration, then track the release and deployment in the application view.
+5. Create an environment, choose its cluster and namespace, and configure image or replica overrides as needed. An empty namespace becomes `k1ss-<environment-id>`. Other names starting with `k1ss-` or `kube-`, and `default`, are reserved. Save the configuration, then track the release and deployment in the application view.
 
 The React Flow editor visualizes components, volumes, endpoints, and connections. It uses the application configuration and persists positions separately. Moving a node does not create a deployment. Use the configuration panels to edit runtime settings and save them for backend validation.
 

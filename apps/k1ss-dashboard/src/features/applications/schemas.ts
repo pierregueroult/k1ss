@@ -223,7 +223,8 @@ export const buildSchema = z.object({
   commit: z.string(),
   phase: buildPhaseSchema,
   image: z.string().nullable(),
-  error: z.string().nullable(),
+  // Absent when the build has no error or the reader is a member.
+  error: z.string().nullable().default(null),
   startedAt: z.iso.datetime({ offset: true }).nullable(),
   finishedAt: z.iso.datetime({ offset: true }).nullable(),
 });

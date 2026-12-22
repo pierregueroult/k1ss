@@ -2,7 +2,13 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { RequestError } from "../../auth/components/forms";
 import { buildsApi } from "../api";
-import { LOG_POLL_MS, appendLog, nextLogRequest, type LogBuffer } from "../log-paging";
+import {
+  LOG_POLL_MS,
+  appendLog,
+  nextLogRequest,
+  retriesLogRead,
+  type LogBuffer,
+} from "../log-paging";
 
 type Props = { applicationId: string; buildId: string };
 
@@ -38,8 +44,7 @@ export function BuildLog({ applicationId, buildId }: Props) {
         if (controller.signal.aborted) return;
         const failure = cause instanceof Error ? cause : new Error("The build log is unavailable");
         setError(failure);
-        // Only a lost connection is worth another try; the server refused otherwise.
-        if (failure instanceof TypeError) timer = setTimeout(() => void read(offset), LOG_POLL_MS);
+        if (retriesLogRead(cause)) timer = setTimeout(() => void read(offset), LOG_POLL_MS);
       }
     }
 

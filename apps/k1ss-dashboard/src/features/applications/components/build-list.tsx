@@ -43,7 +43,9 @@ export function BuildList({ applicationId, components, builds, canManage }: Prop
   const client = useQueryClient();
   const checkSession = useCheckSession();
   const [openId, setOpenId] = useState<string | null>(null);
-  const opened = builds.find(({ id }) => id === openId);
+  // Build errors and logs can quote the Dockerfile: the controller shows them
+  // to owners and admins only.
+  const opened = canManage ? builds.find(({ id }) => id === openId) : undefined;
   const now = useNow(builds.some(({ phase }) => phase === "building"));
   const retry = useMutation({
     mutationFn: (buildId: string) => buildsApi.retry(applicationId, buildId),
@@ -64,8 +66,8 @@ export function BuildList({ applicationId, components, builds, canManage }: Prop
             <TableHead>Commit</TableHead>
             <TableHead>Component</TableHead>
             <TableHead>Duration</TableHead>
-            <TableHead>Error</TableHead>
-            <TableHead className="text-end">Actions</TableHead>
+            {canManage && <TableHead>Error</TableHead>}
+            {canManage && <TableHead className="text-end">Actions</TableHead>}
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -82,35 +84,39 @@ export function BuildList({ applicationId, components, builds, canManage }: Prop
                 </TableCell>
                 <TableCell>{component?.name ?? build.repository}</TableCell>
                 <TableCell>{formatDuration(build, now)}</TableCell>
-                <TableCell className="max-w-xs">
-                  {build.error && (
-                    <p className="text-destructive line-clamp-3 break-words whitespace-pre-wrap">
-                      {build.error}
-                    </p>
-                  )}
-                </TableCell>
-                <TableCell>
-                  <div className="flex justify-end gap-2">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      aria-expanded={open}
-                      onClick={() => setOpenId(open ? null : build.id)}
-                    >
-                      {open ? "Hide log" : "Log"}
-                    </Button>
-                    {canManage && build.phase === "failed" && (
+                {canManage && (
+                  <TableCell className="max-w-xs">
+                    {build.error && (
+                      <p className="text-destructive line-clamp-3 break-words whitespace-pre-wrap">
+                        {build.error}
+                      </p>
+                    )}
+                  </TableCell>
+                )}
+                {canManage && (
+                  <TableCell>
+                    <div className="flex justify-end gap-2">
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={retry.isPending}
-                        onClick={() => retry.mutate(build.id)}
+                        aria-expanded={open}
+                        onClick={() => setOpenId(open ? null : build.id)}
                       >
-                        Retry
+                        {open ? "Hide log" : "Log"}
                       </Button>
-                    )}
-                  </div>
-                </TableCell>
+                      {build.phase === "failed" && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={retry.isPending}
+                          onClick={() => retry.mutate(build.id)}
+                        >
+                          Retry
+                        </Button>
+                      )}
+                    </div>
+                  </TableCell>
+                )}
               </TableRow>
             );
           })}

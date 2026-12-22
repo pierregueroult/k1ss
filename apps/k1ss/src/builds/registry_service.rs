@@ -12,6 +12,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
+    sync::Mutex,
     time::Duration,
 };
 
@@ -34,6 +35,9 @@ const UNIT_NAME: &str = "k1ss-registry.service";
 const UNIT_HEADER: &str = "[Unit]\nDescription=k1ss private image registry\n";
 const BINARY: &str = "/usr/local/libexec/k1ss/registry";
 const RETRY: Duration = Duration::from_secs(60);
+// A successful pass runs again after this pause, so that `ensure` renews the
+// registry certificate long before it reaches `RENEW_BEFORE`.
+const RECHECK: Duration = Duration::from_secs(24 * 60 * 60);
 // A certificate closer than this to its expiry is replaced at the next start.
 const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
@@ -103,29 +107,70 @@ pub(crate) fn ensure(data: &Path) -> Result<()> {
     changed |= ensure_htpasswd(&credentials, &directory.join("htpasswd"))?;
     let unit_changed = ensure_unit()?;
 
-    let was_active = systemctl(&["is-active", "--quiet", UNIT_NAME]).is_ok();
-    if unit_changed {
-        systemctl(&["daemon-reload"])?;
-    }
-    systemctl(&["enable", "--now", UNIT_NAME])?;
-    if was_active && (changed || unit_changed) {
-        systemctl(&["restart", UNIT_NAME])?;
-    }
-    Ok(())
+    // A poisoned lock only means an earlier attempt panicked: its pending
+    // work is still valid.
+    let mut pending = PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pending.apply(changed, unit_changed, systemctl)
 }
 
-/// Runs `work` on the blocking pool until it succeeds, logging one line per
-/// failure and retrying every minute.
+/// The systemd work that a changed file requires, kept until it succeeds so
+/// that an attempt failing after the files were written does not lose it:
+/// the next attempt finds the files unchanged.
+static PENDING: Mutex<Pending> = Mutex::new(Pending {
+    reload: false,
+    restart: false,
+});
+
+#[derive(Debug, Default)]
+struct Pending {
+    reload: bool,
+    restart: bool,
+}
+
+impl Pending {
+    fn apply(
+        &mut self,
+        changed: bool,
+        unit_changed: bool,
+        mut systemctl: impl FnMut(&[&str]) -> Result<()>,
+    ) -> Result<()> {
+        self.reload |= unit_changed;
+        self.restart |= changed || unit_changed;
+        let was_active = systemctl(&["is-active", "--quiet", UNIT_NAME]).is_ok();
+        if self.reload {
+            systemctl(&["daemon-reload"])?;
+            self.reload = false;
+        }
+        systemctl(&["enable", "--now", UNIT_NAME])?;
+        // A registry that was not running has just started with the new files.
+        if self.restart && was_active {
+            systemctl(&["restart", UNIT_NAME])?;
+        }
+        self.restart = false;
+        Ok(())
+    }
+}
+
+/// Runs `work` on the blocking pool for the life of the process: every minute
+/// while it fails, logging one line per failure, then once a day.
 pub(crate) async fn keep_trying(task: &'static str, work: fn(&Path) -> Result<()>) {
     loop {
         let result =
             tokio::task::spawn_blocking(move || work(Path::new(crate::path::DATA_DIR))).await;
-        match result {
-            Ok(Ok(())) => return,
-            Ok(Err(error)) => eprintln!("Failed to {task}, retrying in 60 s: {error:#}"),
-            Err(error) => eprintln!("Failed to {task}, retrying in 60 s: {error}"),
-        }
-        tokio::time::sleep(RETRY).await;
+        let pause = match result {
+            Ok(Ok(())) => RECHECK,
+            Ok(Err(error)) => {
+                eprintln!("Failed to {task}, retrying in 60 s: {error:#}");
+                RETRY
+            }
+            Err(error) => {
+                eprintln!("Failed to {task}, retrying in 60 s: {error}");
+                RETRY
+            }
+        };
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -278,8 +323,6 @@ fn htpasswd_matches(existing: &str, credentials: &Credentials) -> bool {
         })
 }
 
-/// Atomically replaces `path` when its content differs and enforces `mode`.
-/// Returns whether the content changed.
 /// Writes `contents` unless the file already holds them, enforces `mode` either
 /// way, and tells whether the contents changed.
 pub(crate) fn write_if_changed(path: &Path, contents: &[u8], mode: u32) -> Result<bool> {
@@ -334,6 +377,74 @@ mod tests {
         assert_eq!(access.password, credentials.pull_password);
         assert!(access.ca_pem.starts_with("-----BEGIN CERTIFICATE-----"));
         Ok(())
+    }
+
+    /// Runs [`Pending::apply`] against a fake systemctl that fails the
+    /// commands in `failing` and records every command it receives.
+    fn apply(
+        pending: &mut Pending,
+        changed: bool,
+        unit_changed: bool,
+        active: bool,
+        failing: &[&str],
+    ) -> (Result<()>, Vec<String>) {
+        let mut calls = Vec::new();
+        let result = pending.apply(changed, unit_changed, |args| {
+            calls.push(args.join(" "));
+            match args[0] {
+                "is-active" if !active => bail!("inactive"),
+                command if failing.contains(&command) => bail!("{command} failed"),
+                _ => Ok(()),
+            }
+        });
+        (result, calls)
+    }
+
+    fn restarted(calls: &[String]) -> bool {
+        calls.contains(&format!("restart {UNIT_NAME}"))
+    }
+
+    #[test]
+    fn a_failed_restart_is_retried_by_the_next_attempt() {
+        let mut pending = Pending::default();
+        let (result, calls) = apply(&mut pending, true, false, true, &["restart"]);
+        assert!(result.is_err());
+        assert!(restarted(&calls), "{calls:?}");
+        let (result, calls) = apply(&mut pending, false, false, true, &[]);
+        assert!(result.is_ok());
+        assert!(restarted(&calls), "{calls:?}");
+        let (result, calls) = apply(&mut pending, false, false, true, &[]);
+        assert!(result.is_ok());
+        assert!(!restarted(&calls), "{calls:?}");
+    }
+
+    #[test]
+    fn a_failed_reload_is_retried_before_the_restart() {
+        let mut pending = Pending::default();
+        let (result, calls) = apply(&mut pending, false, true, true, &["daemon-reload"]);
+        assert!(result.is_err());
+        assert!(!restarted(&calls), "{calls:?}");
+        let (result, calls) = apply(&mut pending, false, false, true, &[]);
+        assert!(result.is_ok());
+        assert_eq!(
+            calls,
+            [
+                format!("is-active --quiet {UNIT_NAME}"),
+                "daemon-reload".to_owned(),
+                format!("enable --now {UNIT_NAME}"),
+                format!("restart {UNIT_NAME}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stopped_registry_starts_with_the_new_files_without_restart() {
+        let mut pending = Pending::default();
+        let (result, calls) = apply(&mut pending, true, false, false, &[]);
+        assert!(result.is_ok());
+        assert!(!restarted(&calls), "{calls:?}");
+        let (_, calls) = apply(&mut pending, false, false, true, &[]);
+        assert!(!restarted(&calls), "{calls:?}");
     }
 
     #[test]

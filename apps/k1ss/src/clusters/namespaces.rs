@@ -56,7 +56,7 @@ pub(crate) async fn enqueue(
     super::deletion::active(db, id).await?;
     if !valid_name(&request.name) {
         return Err(CreateError::Invalid(
-            "Use a non-system namespace name with up to 63 lowercase letters, digits or hyphens",
+            "Use a namespace name with up to 63 lowercase letters, digits or hyphens, not default and not starting with kube- or k1ss-",
         ));
     }
     use crate::database::entity::application_environment;
@@ -238,9 +238,33 @@ fn valid_name(name: &str) -> bool {
         && name.len() <= 63
         && name != "default"
         && !name.starts_with("kube-")
+        && !name.starts_with("k1ss-")
         && !name.starts_with('-')
         && !name.ends_with('-')
         && name
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controller_and_system_namespaces_are_refused() {
+        for name in [
+            "k1ss-system",
+            "k1ss-apps",
+            "kube-system",
+            "default",
+            "",
+            "-web",
+            "Web",
+        ] {
+            assert!(!valid_name(name), "{name}");
+        }
+        for name in ["marnegrise", "k1ss", "brumelonde-k1ss-staging"] {
+            assert!(valid_name(name), "{name}");
+        }
+    }
 }
