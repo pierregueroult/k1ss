@@ -1,4 +1,5 @@
 mod api;
+mod build;
 mod demo;
 mod kubernetes;
 mod network;
@@ -42,6 +43,7 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
         Commands::K3sUp => kubernetes::up(&lima, &paths),
         Commands::K3sTest => kubernetes::check(&lima, &paths),
         Commands::TlsTest { acme_down } => tls::run(&lima, &paths, acme_down),
+        Commands::BuildTest { keep } => build::run(&lima, &paths, keep),
         Commands::Destroy => lifecycle(&lima, "delete"),
     }
 }

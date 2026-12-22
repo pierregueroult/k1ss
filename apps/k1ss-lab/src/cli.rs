@@ -47,6 +47,16 @@ pub(crate) enum Commands {
         )]
         acme_down: bool,
     },
+    #[command(
+        about = "Build an image from Git through the private registry and check the deployment"
+    )]
+    BuildTest {
+        #[arg(
+            long,
+            help = "Leave the application running for a manual check in the dashboard"
+        )]
+        keep: bool,
+    },
     #[command(about = "Delete both VMs and their data")]
     Destroy,
 }

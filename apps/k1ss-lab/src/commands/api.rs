@@ -86,6 +86,18 @@ impl Api {
             .send_json(body)?;
         decode(path, response)
     }
+
+    pub(super) fn delete<T: DeserializeOwned>(&self, path: &str, body: Option<Value>) -> Result<T> {
+        let request = self
+            .agent
+            .delete(format!("{BASE}{path}"))
+            .header("Cookie", &self.cookie);
+        let response = match body {
+            Some(body) => request.force_send_body().send_json(body)?,
+            None => request.call()?,
+        };
+        decode(path, response)
+    }
 }
 
 fn decode<T: DeserializeOwned>(

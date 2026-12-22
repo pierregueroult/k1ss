@@ -113,6 +113,28 @@ impl<'home> Lima<'home> {
         Ok(())
     }
 
+    /// Like [`Lima::send`], and returns the standard output.
+    pub(crate) fn input(command: &mut Command, input: &[u8], action: &str) -> Result<String> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("Failed to launch limactl to {action}"))?;
+        let sent = child
+            .stdin
+            .take()
+            .context("Missing Lima input pipe")?
+            .write_all(input);
+        let output = child.wait_with_output()?;
+        sent?;
+        ensure!(
+            output.status.success(),
+            "Failed to {action} ({})",
+            output.status
+        );
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
     pub(crate) fn run(command: &mut Command, action: &str) -> Result<()> {
         let status = command
             .status()

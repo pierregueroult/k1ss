@@ -19,6 +19,7 @@ use crate::{
 };
 
 const NAME: &str = "Lab demo";
+const WAIT_LIMIT: Duration = Duration::from_secs(300);
 const SECRET: &str = "Demo message";
 
 #[derive(Deserialize, Serialize)]
@@ -179,6 +180,33 @@ fn cluster_for(api: &Api, controller: Uuid) -> Result<Option<Cluster>> {
         }))
 }
 
+/// The ready cluster whose K3s server is the lab controller, if the controller
+/// manages one.
+pub(super) fn lab_cluster(api: &Api) -> Result<Option<Uuid>> {
+    let fleet: Fleet = api.get("/fleet")?;
+    let Some(controller) = fleet
+        .nodes
+        .iter()
+        .find(|node| node.address == Some([10, 77, 0, 1].into()))
+    else {
+        return Ok(None);
+    };
+    let Some(cluster) = cluster_for(api, controller.id)? else {
+        return Ok(None);
+    };
+    ensure!(
+        cluster.deletion_mode.is_none(),
+        "The lab K3s cluster is being deleted"
+    );
+    ensure!(
+        cluster.inventory_fresh
+            && cluster.inventory.is_some_and(|snapshot| snapshot.api_ready)
+            && cluster.nodes.iter().all(|node| node.ready),
+        "The lab K3s cluster is not ready: check Infrastructure > Clusters"
+    );
+    Ok(Some(cluster.id))
+}
+
 fn ready_cluster(api: &Api) -> Result<Uuid> {
     let fleet: Fleet = api.get("/fleet")?;
     let controller = fleet
@@ -203,7 +231,7 @@ fn ready_cluster(api: &Api) -> Result<Uuid> {
         )?
         .id
     };
-    wait_for("the lab K3s cluster", || {
+    wait_for("the lab K3s cluster", WAIT_LIMIT, || {
         let Some(cluster) = cluster_for(api, controller.id)? else {
             return Ok(None);
         };
@@ -352,7 +380,7 @@ pub(super) fn run(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
             .id
         }
     };
-    wait_for("the demo deployment", || {
+    wait_for("the demo deployment", WAIT_LIMIT, || {
         let Some(operation) = api
             .get::<Vec<Operation>>(&deployments)?
             .into_iter()
@@ -380,8 +408,14 @@ pub(super) fn run(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-fn wait_for<T>(description: &str, mut check: impl FnMut() -> Result<Option<T>>) -> Result<T> {
-    let deadline = Instant::now() + Duration::from_secs(300);
+/// Calls `check` every 3 seconds until it returns a value, for at most
+/// `limit`. A gateway error from the controller counts as a pending answer.
+pub(super) fn wait_for<T>(
+    description: &str,
+    limit: Duration,
+    mut check: impl FnMut() -> Result<Option<T>>,
+) -> Result<T> {
+    let deadline = Instant::now() + limit;
     while Instant::now() < deadline {
         match check() {
             Ok(Some(value)) => return Ok(value),
