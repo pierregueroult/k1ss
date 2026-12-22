@@ -947,7 +947,7 @@ fn remove_gateways(lima: &Lima<'_>, paths: &Paths, api: &Api) -> Result<()> {
         let left = kube(
             lima,
             paths,
-            r#"kube get nodes -l k1ss.dev/gateway=true -o name
+            r#"kube get nodes -l node-restriction.kubernetes.io/k1ss-gateway=true -o name
 kube -n kube-system get pods -l app.kubernetes.io/name=traefik -o name"#,
             &[],
         )?;
@@ -970,7 +970,7 @@ fn restart_controller(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
                 lima,
                 paths,
                 r#"for path in /readyz "/api/v1/nodes/$1/proxy/healthz" "/api/v1/nodes/$2/proxy/healthz"; do
-    if [ "$(kube get --raw "$path" 2> /dev/null)" != ok ]; then
+    if [ "$(kube get --request-timeout=10s --raw "$path" 2> /dev/null)" != ok ]; then
         echo "$path is not ready" >&2
         exit 1
     fi
@@ -1094,7 +1094,7 @@ fn traefik_ready(lima: &Lima<'_>, paths: &Paths, node: &str) -> Result<Option<St
         lima,
         paths,
         r#"node=$1
-if [ "$(kube get node "$node" -o jsonpath='{.metadata.labels.k1ss\.dev/gateway}')" != true ]; then
+if [ "$(kube get node "$node" -o jsonpath='{.metadata.labels.node-restriction\.kubernetes\.io/k1ss-gateway}')" != true ]; then
     exit 0
 fi
 kube -n kube-system get pods -l app.kubernetes.io/name=traefik --field-selector "spec.nodeName=$node" -o json |
@@ -1152,8 +1152,8 @@ printf '%s|%s|%s\n' "$address:$port" "$(fetch http://traefik.kube-system.svc.clu
         "the probe pod cannot reach Traefik's Service: {control}"
     );
     ensure!(
-        !target.contains("HTTP/") && !target.ends_with("exit=0"),
-        "a pod of {namespace} reached {service} at {address}: {target}"
+        blocked(target),
+        "a pod of {namespace} reached {service} at {address}, or the fetch did not run: {target}"
     );
     let answer = target
         .rsplit_once(" exit=")
@@ -1383,6 +1383,17 @@ fn check<T>(number: usize, title: &str, run: impl FnOnce() -> Result<(String, T)
     }
 }
 
+/// Whether a fetch shows the target unreachable: `wget` ran, got no HTTP
+/// answer and exited with an error. A failed `kubectl exec` proves nothing.
+fn blocked(target: &str) -> bool {
+    !target.contains("HTTP/")
+        && target
+            .rsplit_once("exit=")
+            .map_or(target.strip_prefix("exit="), |(_, code)| Some(code))
+            .and_then(|code| code.trim().parse::<u32>().ok())
+            .is_some_and(|code| code != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1434,6 +1445,19 @@ mod tests {
             Some(true)
         );
         Ok(())
+    }
+
+    #[test]
+    fn only_a_failed_fetch_proves_the_isolation() {
+        assert!(blocked("wget: download timed out exit=1"));
+        assert!(blocked("exit=143"));
+        assert!(!blocked("exit=0"));
+        assert!(!blocked("HTTP/1.1 200 OK exit=1"));
+        // The exec itself failed: wget never ran, nothing is proven.
+        assert!(!blocked(
+            "error: unable to upgrade connection: pod not found"
+        ));
+        assert!(!blocked(""));
     }
 
     #[test]
