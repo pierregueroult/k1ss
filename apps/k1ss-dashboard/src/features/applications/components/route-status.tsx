@@ -8,6 +8,7 @@ import {
   TableRow,
 } from "@k1ss/components/table";
 import { useQuery } from "@tanstack/react-query";
+import { useId, type ReactNode } from "react";
 
 import { RequestError } from "../../auth/components/forms";
 import { domainStatusLabels } from "../../domains/schemas";
@@ -54,42 +55,55 @@ export function RouteStatus({
       {routes.data
         ?.filter((environment) => environment.routes.length > 0)
         .map((environment) => (
-          <div key={environment.environmentId} className="flex min-w-0 flex-col gap-1">
-            <h3 className="text-muted-foreground">
-              {configuration.environments.find(({ id }) => id === environment.environmentId)
-                ?.name ?? environment.environmentId}
-            </h3>
-            <Table aria-label="Public routes">
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Address</TableHead>
-                  <TableHead>Endpoint</TableHead>
-                  <TableHead>State</TableHead>
+          <EnvironmentRoutes
+            key={environment.environmentId}
+            name={
+              configuration.environments.find(({ id }) => id === environment.environmentId)?.name ??
+              environment.environmentId
+            }
+          >
+            <TableHeader>
+              <TableRow>
+                <TableHead>Address</TableHead>
+                <TableHead>Endpoint</TableHead>
+                <TableHead>State</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {environment.routes.map((route) => (
+                <TableRow key={route.id}>
+                  <TableCell className="align-top">
+                    <span className="font-mono text-xs wrap-anywhere">
+                      https://{route.hostname}
+                      {route.path === "/" ? "" : route.path}
+                    </span>
+                  </TableCell>
+                  <TableCell className="align-top">
+                    {configuration.network.endpoints.find(({ id }) => id === route.endpointId)
+                      ?.name ?? route.endpointId}
+                  </TableCell>
+                  <TableCell className="whitespace-normal">
+                    <RouteBadges route={route} />
+                  </TableCell>
                 </TableRow>
-              </TableHeader>
-              <TableBody>
-                {environment.routes.map((route) => (
-                  <TableRow key={route.id}>
-                    <TableCell className="align-top">
-                      <span className="font-mono text-xs wrap-anywhere">
-                        https://{route.hostname}
-                        {route.path === "/" ? "" : route.path}
-                      </span>
-                    </TableCell>
-                    <TableCell className="align-top">
-                      {configuration.network.endpoints.find(({ id }) => id === route.endpointId)
-                        ?.name ?? route.endpointId}
-                    </TableCell>
-                    <TableCell className="whitespace-normal">
-                      <RouteBadges route={route} />
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
+              ))}
+            </TableBody>
+          </EnvironmentRoutes>
         ))}
     </section>
+  );
+}
+
+/** The routes table of one environment, named after it. */
+function EnvironmentRoutes({ name, children }: { name: string; children: ReactNode }) {
+  const id = useId();
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <h3 id={id} className="text-muted-foreground">
+        {name}
+      </h3>
+      <Table aria-labelledby={id}>{children}</Table>
+    </div>
   );
 }
 

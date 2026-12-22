@@ -14,6 +14,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@k1ss/components/card"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 
+import { isRoutesQuery } from "../../applications/api";
 import { RequestError } from "../../auth/components/forms";
 import { useCheckSession, useIdentity } from "../../auth/hooks/identity";
 import { clustersQuery } from "../../clusters/api";
@@ -96,7 +97,14 @@ function DomainCard({
   const check = useMutation({
     mutationFn: () => domainsApi.check(domain.id),
     onError: checkSession,
-    onSuccess: refresh,
+    // A check can activate or withdraw the routes of the domain's applications.
+    onSuccess: () =>
+      Promise.all([
+        refresh(),
+        client.invalidateQueries({
+          predicate: ({ queryKey }) => isRoutesQuery(session.id, queryKey),
+        }),
+      ]),
   });
 
   return (

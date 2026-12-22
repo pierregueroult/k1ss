@@ -106,6 +106,14 @@ export const environmentStatesQuery = (sessionId: string, id: string) =>
     refetchInterval: 3000,
   });
 
+/** Whether `queryKey` is the routes query of an application of the session. */
+export function isRoutesQuery(sessionId: string, queryKey: readonly unknown[]) {
+  const [scope, session, , kind] = queryKey;
+  return (
+    scope === applicationsQuery(sessionId).queryKey[0] && session === sessionId && kind === "routes"
+  );
+}
+
 /**
  * Polls every 15 s while a route is not active and reachable: DNS checks,
  * certificates and probes move on their own.

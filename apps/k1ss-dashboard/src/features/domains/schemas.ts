@@ -90,9 +90,10 @@ export const domainStatusSchema = z.enum(["pending", "verified", "error"]);
 
 export type DomainStatus = z.output<typeof domainStatusSchema>;
 
+/** Only A records: the public entries answer on their IPv4 address. */
 export const dnsRecordSchema = z.object({
   name: z.string(),
-  kind: z.enum(["A", "AAAA"]),
+  kind: z.enum(["A"]),
   value: z.string(),
   optional: z.boolean(),
 });

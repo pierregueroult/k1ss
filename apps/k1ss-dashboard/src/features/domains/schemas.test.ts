@@ -22,7 +22,6 @@ const domain = {
   createdAt: "2026-12-22T10:00:00.123456Z",
   instructions: [
     { name: "*.hotel-vaulnaire.test", kind: "A", value: "203.0.113.7", optional: false },
-    { name: "*.hotel-vaulnaire.test", kind: "AAAA", value: "2001:db8::7", optional: true },
     { name: "hotel-vaulnaire.test", kind: "A", value: "203.0.113.7", optional: true },
   ],
 };
@@ -30,8 +29,8 @@ const domain = {
 describe("domainSchema", () => {
   it("reads a domain with its DNS records", () => {
     const parsed = domainSchema.parse(domain);
-    expect(parsed.instructions).toHaveLength(3);
-    expect(parsed.instructions[1]).toMatchObject({ kind: "AAAA", optional: true });
+    expect(parsed.instructions).toHaveLength(2);
+    expect(parsed.instructions[1]).toMatchObject({ kind: "A", optional: true });
   });
 
   it("reads a checked domain in error with its message", () => {
@@ -48,8 +47,10 @@ describe("domainSchema", () => {
 
   it("rejects an unknown status or record kind", () => {
     expect(domainSchema.safeParse({ ...domain, status: "active" }).success).toBe(false);
-    const instructions = [{ ...domain.instructions[0], kind: "CNAME" }];
-    expect(domainSchema.safeParse({ ...domain, instructions }).success).toBe(false);
+    for (const kind of ["CNAME", "AAAA"]) {
+      const instructions = [{ ...domain.instructions[0], kind }];
+      expect(domainSchema.safeParse({ ...domain, instructions }).success).toBe(false);
+    }
   });
 });
 

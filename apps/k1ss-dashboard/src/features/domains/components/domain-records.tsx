@@ -28,8 +28,8 @@ export function DomainRecords({ domain, records }: { domain: string; records: Dn
   if (records.length === 0) {
     return (
       <p className="text-muted-foreground text-sm">
-        This cluster has no public entry. Give one of its machines the Public entry role to get the
-        records to publish.
+        No records to publish yet: turn on Public entry for one of the cluster's machines, in the
+        Network menu of the node.
       </p>
     );
   }

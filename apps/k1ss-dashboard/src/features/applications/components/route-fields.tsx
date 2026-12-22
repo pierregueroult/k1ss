@@ -178,6 +178,7 @@ function RouteRow({
                 placeholder="www"
                 autoComplete="off"
                 spellCheck={false}
+                aria-describedby={`${id}-suffix`}
                 aria-invalid={Boolean(nameError)}
                 value={subdomain}
                 onChange={(event) =>
@@ -185,7 +186,7 @@ function RouteRow({
                 }
               />
               <InputGroupAddon align="inline-end">
-                <InputGroupText>.{domain}</InputGroupText>
+                <InputGroupText id={`${id}-suffix`}>.{domain}</InputGroupText>
               </InputGroupAddon>
             </InputGroup>
           ) : (
@@ -223,7 +224,12 @@ function RouteRow({
         </Field>
       </div>
       <div className="flex justify-end">
-        <Button type="button" variant="outline" onClick={onRemove}>
+        <Button
+          type="button"
+          variant="outline"
+          aria-label={route.hostname ? `Remove the route of ${route.hostname}` : undefined}
+          onClick={onRemove}
+        >
           Remove route
         </Button>
       </div>
