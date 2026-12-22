@@ -161,19 +161,24 @@ pub(in crate::applications) fn effective(config: &Configuration, target: Uuid) -
         .map(|item| (item.id, json!({"size":item.size_mib,"mount":item.mount})))
         .collect::<BTreeMap<_, _>>();
     let bindings = environment
-        .secret_bindings
-        .iter()
+        .runtime_bindings()
         .map(|item| ((item.component_id, &item.variable), item.secret_id))
         .collect::<BTreeMap<_, _>>()
         .into_iter()
         .collect::<Vec<_>>();
-    Some(json!([
-        workloads,
-        endpoints,
-        connections,
-        volumes,
-        bindings
-    ]))
+    let mut identity = json!([workloads, endpoints, connections, volumes, bindings]);
+    let variables = environment
+        .runtime_variables()
+        .map(|item| ((item.component_id, &item.name), &item.value))
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if !variables.is_empty()
+        && let Some(items) = identity.as_array_mut()
+    {
+        items.push(json!(variables));
+    }
+    Some(identity)
 }
 
 async fn latest(db: &DatabaseTransaction, id: Uuid) -> Result<Option<operation::Model>, Error> {

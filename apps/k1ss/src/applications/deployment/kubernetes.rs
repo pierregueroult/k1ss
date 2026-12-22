@@ -345,6 +345,8 @@ fn matches_release(current: &Value, plan: &Plan, workload: &Workload) -> bool {
     image_matches
         && template["metadata"]["annotations"]["k1ss.dev/secret-versions"]
             == json!(super::runtime_secrets::version(plan, workload.id))
+        && template["metadata"]["annotations"]["k1ss.dev/variables"]
+            == json!(super::runtime_secrets::variable_names(plan, workload.id))
 }
 
 fn pods_terminated(address: Ipv4Addr, plan: &Plan, user: &str) -> bool {
@@ -433,4 +435,95 @@ pub(super) fn drifted(address: Ipv4Addr, plan: &Plan) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PRE_LOT2_PLAN: &str = include_str!("../testdata/pre-lot2-plan.json");
+    const PRE_LOT2_MANIFESTS: &str = include_str!("../testdata/pre-lot2-manifests.json");
+
+    #[test]
+    fn pre_lot2_plan_renders_the_same_manifests() -> anyhow::Result<()> {
+        let plan: Plan = serde_json::from_str(PRE_LOT2_PLAN)?;
+        assert_eq!(serde_json::to_string(&plan)?, PRE_LOT2_PLAN.trim_end());
+        let manifests = plan
+            .workloads
+            .iter()
+            .map(|workload| {
+                json!({
+                    "resource": workload_resource(&plan, workload),
+                    "secretVersions": super::super::runtime_secrets::version(&plan, workload.id),
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            serde_json::to_string(&manifests)?,
+            PRE_LOT2_MANIFESTS.trim_end()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_env_contains_plain_values_and_skips_build_only_entries() -> anyhow::Result<()> {
+        let component = uuid::Uuid::new_v4();
+        let runtime_secret = uuid::Uuid::new_v4();
+        let build_secret = uuid::Uuid::new_v4();
+        let environment: crate::applications::configuration::Environment = serde_json::from_value(
+            json!({
+                "id": uuid::Uuid::new_v4(), "name": "Production", "clusterId": uuid::Uuid::new_v4(),
+                "namespace": "vaulnaire", "overrides": {},
+                "variables": [
+                    {"componentId":component,"name":"GREETING","value":"hello","build":true,"runtime":false},
+                    {"componentId":component,"name":"MODE","value":"production","build":true,"runtime":true}
+                ],
+                "secretBindings": [
+                    {"componentId":component,"variable":"DATABASE_URL","secretId":runtime_secret},
+                    {"componentId":component,"variable":"NPM_TOKEN","secretId":build_secret,"build":true,"runtime":false}
+                ]
+            }),
+        )?;
+        let bindings = environment
+            .runtime_bindings()
+            .map(|binding| crate::applications::secrets::Resolved {
+                component: binding.component_id,
+                variable: binding.variable.clone(),
+                secret: binding.secret_id,
+                version: 1,
+            })
+            .collect::<Vec<_>>();
+        let plan: Plan = serde_json::from_value(json!({
+            "environment": environment.id, "namespace": "vaulnaire",
+            "workloads": [{"id":component,"kind":"service","image":"docker.io/library/nginx@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                "replicas":1,"cpu_millis":null,"memory_mib":null,"readiness":null,"resolved":true}],
+            "bindings": bindings,
+            "variables": super::super::runtime_variables(&environment),
+        }))?;
+        let resource = workload_resource(&plan, &plan.workloads[0]);
+        let env = resource["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(!env.iter().any(|item| item["name"] == "GREETING"));
+        assert!(!env.iter().any(|item| item["name"] == "NPM_TOKEN"));
+        assert!(env.contains(&json!({"name":"MODE","value":"production"})));
+        assert!(env.iter().any(|item| item["name"] == "DATABASE_URL"
+            && item["valueFrom"]["secretKeyRef"]["name"]
+                == format!("secret-{}", runtime_secret.simple())));
+        assert_eq!(env.len(), 2);
+        assert_eq!(plan.bindings.len(), 1);
+        assert!(
+            plan.bindings
+                .iter()
+                .all(|binding| binding.secret != build_secret)
+        );
+        let annotations = &resource["spec"]["template"]["metadata"]["annotations"];
+        assert_eq!(annotations["k1ss.dev/variables"], "MODE");
+        assert_eq!(
+            annotations["k1ss.dev/secret-versions"],
+            format!("{runtime_secret}:1")
+        );
+        Ok(())
+    }
 }

@@ -105,6 +105,7 @@ pub(super) fn provision(address: Ipv4Addr, plan: &Plan, values: &[Material]) -> 
 }
 
 const ANNOTATION: &str = "k1ss.dev/secret-versions";
+const VARIABLES: &str = "k1ss.dev/variables";
 
 pub(super) fn version(plan: &Plan, component: Uuid) -> Option<String> {
     let version = plan
@@ -117,25 +118,50 @@ pub(super) fn version(plan: &Plan, component: Uuid) -> Option<String> {
     (!version.is_empty()).then_some(version)
 }
 
+pub(super) fn variable_names(plan: &Plan, component: Uuid) -> Option<String> {
+    let names = plan
+        .variables
+        .iter()
+        .filter(|variable| variable.component == component)
+        .map(|variable| variable.name.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    (!names.is_empty()).then_some(names)
+}
+
 pub(super) fn inject(plan: &Plan, component: Uuid, template: &mut Value) {
     let bindings = plan
         .bindings
         .iter()
         .filter(|binding| binding.component == component)
-        .collect::<Vec<_>>();
-    if bindings.is_empty() {
-        return;
-    }
-    template["metadata"]["annotations"][ANNOTATION] = json!(version(plan, component));
-    template["spec"]["containers"][0]["env"] = json!(
-        bindings
-            .iter()
-            .map(|binding| json!({
+        .map(|binding| {
+            json!({
                 "name":binding.variable,
                 "valueFrom":{"secretKeyRef":{"name":name(binding.secret),"key":"value"}}
-            }))
-            .collect::<Vec<_>>()
-    );
+            })
+        });
+    let variables = plan
+        .variables
+        .iter()
+        .filter(|variable| variable.component == component)
+        .map(|variable| {
+            if variable.value.is_empty() {
+                json!({"name":variable.name})
+            } else {
+                json!({"name":variable.name,"value":variable.value})
+            }
+        });
+    let env = bindings.chain(variables).collect::<Vec<_>>();
+    if env.is_empty() {
+        return;
+    }
+    if let Some(version) = version(plan, component) {
+        template["metadata"]["annotations"][ANNOTATION] = json!(version);
+    }
+    if let Some(names) = variable_names(plan, component) {
+        template["metadata"]["annotations"][VARIABLES] = json!(names);
+    }
+    template["spec"]["containers"][0]["env"] = json!(env);
 }
 
 pub(super) fn reconcile(
@@ -144,71 +170,9 @@ pub(super) fn reconcile(
     current: &Value,
     desired: &Value,
 ) -> Result<bool> {
-    let previous = &current["spec"]["template"];
-    let next = &desired["spec"]["template"];
-    let current_version = &previous["metadata"]["annotations"][ANNOTATION];
-    let next_version = &next["metadata"]["annotations"][ANNOTATION];
-    if current_version.is_null() && next_version.is_null() {
+    let Some(patch) = patch(current, desired)? else {
         return Ok(false);
-    }
-
-    let containers = previous["spec"]["containers"]
-        .as_array()
-        .context("Missing workload containers")?;
-    let (index, container) = containers
-        .iter()
-        .enumerate()
-        .find(|(_, container)| container["name"] == "application")
-        .context("Missing application container")?;
-    let existing = container["env"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let desired_vars = next["spec"]["containers"][0]["env"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let managed = |item: &Value| {
-        item["valueFrom"]["secretKeyRef"]["name"]
-            .as_str()
-            .and_then(|name| name.strip_prefix("secret-"))
-            .is_some_and(|id| id.len() == 32 && Uuid::parse_str(id).is_ok())
-            && item["valueFrom"]["secretKeyRef"]["key"] == "value"
     };
-
-    let mut patch = vec![json!({
-        "op":"test","path":"/metadata/resourceVersion","value":current["metadata"]["resourceVersion"]
-    })];
-    if current_version != next_version {
-        let path = "/spec/template/metadata/annotations/k1ss.dev~1secret-versions";
-        patch.push(if next_version.is_null() {
-            json!({"op":"remove","path":path})
-        } else if previous["metadata"]["annotations"].is_null() {
-            json!({"op":"add","path":"/spec/template/metadata/annotations","value":{ (ANNOTATION):next_version }})
-        } else {
-            json!({"op":"add","path":path,"value":next_version})
-        });
-    }
-    if !existing
-        .iter()
-        .filter(|item| managed(item))
-        .eq(desired_vars)
-    {
-        let unrelated = existing.iter().filter(|item| !managed(item));
-        ensure!(
-            !unrelated.clone().any(|item| desired_vars
-                .iter()
-                .any(|expected| item["name"] == expected["name"])),
-            "A secret binding conflicts with an externally managed environment variable"
-        );
-        let value = unrelated.chain(desired_vars).collect::<Vec<_>>();
-        let path = format!("/spec/template/spec/containers/{index}/env");
-        patch.push(json!({"op":"add","path":path,"value":value}));
-    }
-    if patch.len() == 1 {
-        return Ok(false);
-    }
-
     let kind = desired["kind"].as_str().context("Missing workload kind")?;
     let name = desired["metadata"]["name"]
         .as_str()
@@ -231,4 +195,148 @@ pub(super) fn reconcile(
     ]);
     super::kubernetes::run_with_json(command, &json!(patch))?;
     Ok(true)
+}
+
+fn patch(current: &Value, desired: &Value) -> Result<Option<Vec<Value>>> {
+    let previous = &current["spec"]["template"];
+    let next = &desired["spec"]["template"];
+    let keys = [ANNOTATION, VARIABLES];
+    if keys.iter().all(|key| {
+        previous["metadata"]["annotations"][key].is_null()
+            && next["metadata"]["annotations"][key].is_null()
+    }) {
+        return Ok(None);
+    }
+
+    let containers = previous["spec"]["containers"]
+        .as_array()
+        .context("Missing workload containers")?;
+    let (index, container) = containers
+        .iter()
+        .enumerate()
+        .find(|(_, container)| container["name"] == "application")
+        .context("Missing application container")?;
+    let existing = container["env"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let desired_vars = next["spec"]["containers"][0]["env"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let plain = previous["metadata"]["annotations"][VARIABLES]
+        .as_str()
+        .map(|names| names.split(',').collect::<Vec<_>>())
+        .unwrap_or_default();
+    let managed = |item: &Value| {
+        let secret = item["valueFrom"]["secretKeyRef"]["name"]
+            .as_str()
+            .and_then(|name| name.strip_prefix("secret-"))
+            .is_some_and(|id| id.len() == 32 && Uuid::parse_str(id).is_ok())
+            && item["valueFrom"]["secretKeyRef"]["key"] == "value";
+        secret
+            || item["valueFrom"].is_null()
+                && item["name"]
+                    .as_str()
+                    .is_some_and(|name| plain.contains(&name))
+    };
+
+    let mut patch = vec![json!({
+        "op":"test","path":"/metadata/resourceVersion","value":current["metadata"]["resourceVersion"]
+    })];
+    let mut annotations = !previous["metadata"]["annotations"].is_null();
+    for key in keys {
+        let current_value = &previous["metadata"]["annotations"][key];
+        let next_value = &next["metadata"]["annotations"][key];
+        if current_value == next_value {
+            continue;
+        }
+        let path = format!(
+            "/spec/template/metadata/annotations/{}",
+            key.replace('~', "~0").replace('/', "~1")
+        );
+        patch.push(if next_value.is_null() {
+            json!({"op":"remove","path":path})
+        } else if !annotations {
+            annotations = true;
+            json!({"op":"add","path":"/spec/template/metadata/annotations","value":{ (key):next_value }})
+        } else {
+            json!({"op":"add","path":path,"value":next_value})
+        });
+    }
+    if !existing
+        .iter()
+        .filter(|item| managed(item))
+        .eq(desired_vars)
+    {
+        let unrelated = existing.iter().filter(|item| !managed(item));
+        ensure!(
+            !unrelated.clone().any(|item| desired_vars
+                .iter()
+                .any(|expected| item["name"] == expected["name"])),
+            "A secret binding conflicts with an externally managed environment variable"
+        );
+        let value = unrelated.chain(desired_vars).collect::<Vec<_>>();
+        let path = format!("/spec/template/spec/containers/{index}/env");
+        patch.push(json!({"op":"add","path":path,"value":value}));
+    }
+    Ok((patch.len() > 1).then_some(patch))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workload(annotations: Value, env: Value) -> Value {
+        let mut template = json!({"spec":{"containers":[{"name":"application","env":env}]}});
+        if !annotations.is_null() {
+            template["metadata"]["annotations"] = annotations;
+        }
+        json!({"metadata":{"resourceVersion":"7"},"spec":{"template":template}})
+    }
+
+    #[test]
+    fn workload_without_managed_entries_needs_no_patch() -> Result<()> {
+        let current = workload(Value::Null, json!([{"name":"EXTERNAL","value":"kept"}]));
+        let desired = workload(Value::Null, Value::Null);
+        assert!(patch(&current, &desired)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn plain_variables_are_added_then_removed_without_touching_external_ones() -> Result<()> {
+        let external = json!({"name":"EXTERNAL","value":"kept"});
+        let mode = json!({"name":"MODE","value":"production"});
+        let before = workload(Value::Null, json!([external]));
+        let with_mode = workload(json!({"k1ss.dev/variables":"MODE"}), json!([mode]));
+        let added = patch(&before, &with_mode)?.context("Expected a patch")?;
+        assert!(added.contains(&json!({"op":"add","path":"/spec/template/metadata/annotations","value":{"k1ss.dev/variables":"MODE"}})));
+        assert!(added.contains(&json!({"op":"add","path":"/spec/template/spec/containers/0/env","value":[external, mode]})));
+
+        let deployed = workload(
+            json!({"k1ss.dev/variables":"MODE"}),
+            json!([external, mode]),
+        );
+        assert!(patch(&deployed, &with_mode)?.is_none());
+
+        let removed =
+            patch(&deployed, &workload(Value::Null, Value::Null))?.context("Expected a patch")?;
+        assert!(removed.contains(
+            &json!({"op":"remove","path":"/spec/template/metadata/annotations/k1ss.dev~1variables"})
+        ));
+        assert!(removed.contains(
+            &json!({"op":"add","path":"/spec/template/spec/containers/0/env","value":[external]})
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn plain_variable_cannot_take_over_an_external_one() {
+        let current = workload(Value::Null, json!([{"name":"MODE","value":"manual"}]));
+        let desired = workload(
+            json!({"k1ss.dev/variables":"MODE"}),
+            json!([{"name":"MODE","value":"production"}]),
+        );
+        assert!(patch(&current, &desired).is_err());
+    }
 }

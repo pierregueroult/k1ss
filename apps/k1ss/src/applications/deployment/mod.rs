@@ -87,10 +87,30 @@ struct Plan {
     volumes: Vec<super::volumes::Volume>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bindings: Vec<super::secrets::Resolved>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    variables: Vec<Variable>,
     #[serde(default)]
     action: Action,
     #[serde(default)]
     suspended: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Variable {
+    component: Uuid,
+    name: String,
+    value: String,
+}
+
+fn runtime_variables(environment: &super::configuration::Environment) -> Vec<Variable> {
+    environment
+        .runtime_variables()
+        .map(|variable| Variable {
+            component: variable.component_id,
+            name: variable.name.clone(),
+            value: variable.value.clone(),
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -313,6 +333,7 @@ pub(super) async fn enqueue_with_artifacts(
         network: configuration.network,
         volumes: configuration.volumes,
         bindings,
+        variables: runtime_variables(environment),
         action: Action::Deploy,
         suspended: false,
     };
@@ -451,6 +472,7 @@ pub(super) async fn queue_secret_rotation(
         .filter(environment::Column::ApplicationId.eq(app))
         .all(db)
         .await?;
+    let builds = build_bound(db, app, secret).await?;
     for target in targets {
         let latest = operation::Entity::find()
             .filter(operation::Column::EnvironmentId.eq(target.id))
@@ -478,7 +500,9 @@ pub(super) async fn queue_secret_rotation(
             healthy
         };
         let mut plan: Plan = serde_json::from_str(&healthy.plan)?;
-        if !plan.bindings.iter().any(|binding| binding.secret == secret) {
+        if !plan.bindings.iter().any(|binding| binding.secret == secret)
+            || builds.contains(&target.id)
+        {
             continue;
         }
         if latest.phase != "succeeded" {
@@ -515,6 +539,37 @@ pub(super) async fn queue_secret_rotation(
         .await?;
     }
     Ok(())
+}
+
+/// Environments of the current configuration that use `secret` at build time.
+/// The build loop rebuilds them with the new version and deploys the result,
+/// runtime copy included, so a rotation must not redeploy the previous image.
+async fn build_bound(
+    db: &DatabaseTransaction,
+    app: Uuid,
+    secret: Uuid,
+) -> Result<std::collections::HashSet<Uuid>, Error> {
+    let Some(application) = application::Entity::find_by_id(app).one(db).await? else {
+        return Ok(Default::default());
+    };
+    let Some(snapshot) = revision::Entity::find_by_id((app, application.generation))
+        .one(db)
+        .await?
+    else {
+        return Ok(Default::default());
+    };
+    let configuration: Configuration = serde_json::from_str(&snapshot.snapshot)?;
+    Ok(configuration
+        .environments
+        .iter()
+        .filter(|environment| {
+            environment
+                .secret_bindings
+                .iter()
+                .any(|binding| binding.build && binding.secret_id == secret)
+        })
+        .map(|environment| environment.id)
+        .collect())
 }
 
 pub(crate) async fn history(
@@ -724,5 +779,108 @@ pub(crate) fn execute(address: Ipv4Addr, job: Job) -> Report {
         id: job.id,
         phase: job.phase,
         outcome,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::{PaginatorTrait, TransactionTrait};
+
+    use super::*;
+    use crate::database::{self, entity::cluster};
+
+    #[tokio::test]
+    async fn rotation_of_a_build_secret_does_not_queue_a_reuse_redeploy() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db = database::open(&directory.path().join("k1ss.db")).await?;
+        let tx = db.begin().await?;
+        let app = Uuid::new_v4();
+        let cluster_id = Uuid::new_v4();
+        let component = Uuid::new_v4();
+        let secret = Uuid::new_v4();
+        let built = Uuid::new_v4();
+        let runtime_only = Uuid::new_v4();
+        let time = now();
+        application::ActiveModel {
+            id: Set(app),
+            generation: Set(1),
+            created_at: Set(time),
+            ..Default::default()
+        }
+        .insert(&tx)
+        .await?;
+        cluster::ActiveModel {
+            id: Set(cluster_id),
+            name: Set("Lab".into()),
+            network_slot: Set(0),
+            version: Set("test".into()),
+            created_at: Set(time),
+            ..Default::default()
+        }
+        .insert(&tx)
+        .await?;
+        let environments = [(built, true), (runtime_only, false)].map(|(id, build)| {
+            serde_json::json!({
+                "id":id,"name":"Production","clusterId":cluster_id,"namespace":format!("k1ss-{}", id.simple()),
+                "overrides":{},
+                "secretBindings":[{"componentId":component,"variable":"NPM_TOKEN","secretId":secret,"build":build}]
+            })
+        });
+        let snapshot = serde_json::json!({
+            "name":"Hôtel Vaulnaire","description":"",
+            "components":[{"id":component,"name":"api","kind":"service","image":null,"replicas":1,
+                "git":{"repository":"vaulnaire","branch":"main","context":".","dockerfile":"Dockerfile"}}],
+            "environments":environments
+        });
+        let _: Configuration = serde_json::from_value(snapshot.clone())?;
+        revision::ActiveModel {
+            application_id: Set(app),
+            number: Set(1),
+            snapshot: Set(snapshot.to_string()),
+            author_id: Set(None),
+            created_at: Set(time),
+        }
+        .insert(&tx)
+        .await?;
+        for target in [built, runtime_only] {
+            environment::ActiveModel {
+                id: Set(target),
+                application_id: Set(app),
+                cluster_id: Set(cluster_id),
+                namespace: Set(format!("k1ss-{}", target.simple())),
+                suspended: Set(false),
+            }
+            .insert(&tx)
+            .await?;
+            let plan = serde_json::json!({
+                "environment":target,"namespace":format!("k1ss-{}", target.simple()),"workloads":[],
+                "bindings":[{"component":component,"variable":"NPM_TOKEN","secret":secret,"version":1}]
+            });
+            operation::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                environment_id: Set(target),
+                application_id: Set(app),
+                revision: Set(1),
+                release_id: Set(None),
+                plan: Set(plan.to_string()),
+                phase: Set("succeeded".into()),
+                error: Set(None),
+                created_at: Set(time),
+                updated_at: Set(time),
+            }
+            .insert(&tx)
+            .await?;
+        }
+
+        queue_secret_rotation(&tx, app, secret, 2).await?;
+
+        let count = |target: Uuid| {
+            operation::Entity::find()
+                .filter(operation::Column::EnvironmentId.eq(target))
+                .count(&tx)
+        };
+        assert_eq!(count(built).await?, 1);
+        assert_eq!(count(runtime_only).await?, 2);
+        Ok(())
     }
 }

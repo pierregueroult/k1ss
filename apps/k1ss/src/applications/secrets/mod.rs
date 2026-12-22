@@ -21,6 +21,38 @@ pub(super) struct Binding {
     pub(super) component_id: Uuid,
     pub(super) variable: String,
     pub(super) secret_id: Uuid,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) build: bool,
+    #[serde(default = "enabled", skip_serializing_if = "is_true")]
+    pub(super) runtime: bool,
+    #[serde(default, skip_serializing_if = "BuildMode::is_secret")]
+    pub(super) build_mode: BuildMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum BuildMode {
+    #[default]
+    Secret,
+    Argument,
+}
+
+impl BuildMode {
+    fn is_secret(&self) -> bool {
+        *self == Self::Secret
+    }
+}
+
+fn enabled() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -63,10 +95,11 @@ impl From<secret::Model> for Metadata {
 pub(super) fn validate_bindings(
     bindings: &[Binding],
     components: &HashSet<Uuid>,
+    sources: &HashSet<Uuid>,
 ) -> Result<(), Error> {
-    if bindings.len() > 16 {
+    if bindings.len() > 64 {
         return Err(Error::Invalid(
-            "An environment can define at most 16 secret bindings",
+            "An environment can define at most 64 secret bindings",
         ));
     }
     let mut existing = HashSet::new();
@@ -80,11 +113,39 @@ pub(super) fn validate_bindings(
                 "Each secret binding needs a component, a secret and a unique environment variable",
             ));
         }
+        validate_usage(
+            binding.build,
+            binding.runtime,
+            binding.component_id,
+            sources,
+        )?;
+        if binding.build_mode == BuildMode::Argument && !binding.build {
+            return Err(Error::Invalid(
+                "Only a secret used at build time can be passed as a build argument",
+            ));
+        }
     }
     Ok(())
 }
 
-fn valid_variable(name: &str) -> bool {
+pub(super) fn validate_usage(
+    build: bool,
+    runtime: bool,
+    component: Uuid,
+    sources: &HashSet<Uuid>,
+) -> Result<(), Error> {
+    if !build && !runtime {
+        return Err(Error::Invalid(
+            "A variable must be used at build time, at run time or both",
+        ));
+    }
+    if build && !sources.contains(&component) {
+        return Err(Error::Invalid("Build variables need a Git source"));
+    }
+    Ok(())
+}
+
+pub(super) fn valid_variable(name: &str) -> bool {
     name.len() <= 128
         && name
             .bytes()
@@ -133,7 +194,7 @@ pub(super) async fn resolve(
     app: Uuid,
     target: &super::configuration::Environment,
 ) -> Result<Vec<Resolved>, Error> {
-    if !target.secret_bindings.is_empty() {
+    if target.runtime_bindings().next().is_some() {
         let local = db.query_one_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "SELECT 1 FROM cluster_nodes JOIN node_network USING (node_id)
@@ -147,7 +208,7 @@ pub(super) async fn resolve(
         }
     }
     let mut result = Vec::new();
-    for binding in &target.secret_bindings {
+    for binding in target.runtime_bindings() {
         let secret = scoped(db, app, target.id, binding.secret_id).await?;
         result.push(Resolved {
             component: binding.component_id,

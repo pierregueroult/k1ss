@@ -52,7 +52,61 @@ pub(super) struct Environment {
     pub(super) namespace: String,
     pub(super) overrides: BTreeMap<Uuid, Override>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) variables: Vec<Variable>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) secret_bindings: Vec<super::secrets::Binding>,
+}
+
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Variable {
+    pub(super) component_id: Uuid,
+    pub(super) name: String,
+    pub(super) value: String,
+    #[serde(default)]
+    pub(super) build: bool,
+    #[serde(default = "enabled")]
+    pub(super) runtime: bool,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the build queue consumes build inputs")
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BuildInput {
+    pub(super) name: String,
+    pub(super) kind: InputKind,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the build queue consumes build inputs")
+)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum InputKind {
+    Plain(String),
+    Secret {
+        id: Uuid,
+        version: i32,
+        mode: super::secrets::BuildMode,
+    },
+}
+
+fn enabled() -> bool {
+    true
+}
+
+impl Environment {
+    pub(super) fn runtime_bindings(&self) -> impl Iterator<Item = &super::secrets::Binding> {
+        self.secret_bindings
+            .iter()
+            .filter(|binding| binding.runtime)
+    }
+
+    pub(super) fn runtime_variables(&self) -> impl Iterator<Item = &Variable> {
+        self.variables.iter().filter(|variable| variable.runtime)
+    }
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -81,6 +135,12 @@ impl Configuration {
             ));
         }
         let mut components = HashSet::new();
+        let sources = self
+            .components
+            .iter()
+            .filter(|component| component.git.is_some())
+            .map(|component| component.id)
+            .collect::<HashSet<_>>();
         for component in &mut self.components {
             validate_name(&mut component.name)?;
             if component.id.is_nil() || !components.insert(component.id) {
@@ -112,7 +172,8 @@ impl Configuration {
                 ));
             }
             validate_namespace(environment)?;
-            super::secrets::validate_bindings(&environment.secret_bindings, &components)?;
+            super::secrets::validate_bindings(&environment.secret_bindings, &components, &sources)?;
+            validate_variables(environment, &components, &sources)?;
             for (&component, value) in &environment.overrides {
                 if !components.contains(&component) {
                     return Err(Error::Invalid("An override references a missing component"));
@@ -125,6 +186,91 @@ impl Configuration {
         }
         self.validate_volumes()
     }
+}
+
+fn validate_variables(
+    environment: &Environment,
+    components: &HashSet<Uuid>,
+    sources: &HashSet<Uuid>,
+) -> Result<(), Error> {
+    if environment.variables.len() > 128 {
+        return Err(Error::Invalid(
+            "An environment can define at most 128 variables",
+        ));
+    }
+    let mut names = environment
+        .secret_bindings
+        .iter()
+        .map(|binding| (binding.component_id, binding.variable.as_str()))
+        .collect::<HashSet<_>>();
+    for variable in &environment.variables {
+        if !components.contains(&variable.component_id)
+            || !super::secrets::valid_variable(&variable.name)
+            || !names.insert((variable.component_id, variable.name.as_str()))
+        {
+            return Err(Error::Invalid(
+                "Each variable needs a component and a unique environment variable name",
+            ));
+        }
+        if variable.value.len() > 4096 || variable.value.contains('\0') {
+            return Err(Error::Invalid(
+                "A variable value must contain at most 4096 bytes and no NUL",
+            ));
+        }
+        super::secrets::validate_usage(
+            variable.build,
+            variable.runtime,
+            variable.component_id,
+            sources,
+        )?;
+    }
+    Ok(())
+}
+
+/// Lists the build-time variables and secrets of a component in one environment,
+/// sorted by name. `versions` maps each secret ID to its current version; a
+/// missing secret gets version 0, which no stored secret has, so the build fails
+/// when it loads the material instead of silently dropping the input.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the build queue consumes build inputs")
+)]
+pub(super) fn build_inputs(
+    config: &Configuration,
+    environment: Uuid,
+    component: Uuid,
+    versions: &BTreeMap<Uuid, i32>,
+) -> Vec<BuildInput> {
+    let Some(environment) = config
+        .environments
+        .iter()
+        .find(|item| item.id == environment)
+    else {
+        return Vec::new();
+    };
+    let variables = environment
+        .variables
+        .iter()
+        .filter(|variable| variable.build && variable.component_id == component)
+        .map(|variable| BuildInput {
+            name: variable.name.clone(),
+            kind: InputKind::Plain(variable.value.clone()),
+        });
+    let secrets = environment
+        .secret_bindings
+        .iter()
+        .filter(|binding| binding.build && binding.component_id == component)
+        .map(|binding| BuildInput {
+            name: binding.variable.clone(),
+            kind: InputKind::Secret {
+                id: binding.secret_id,
+                version: versions.get(&binding.secret_id).copied().unwrap_or(0),
+                mode: binding.build_mode,
+            },
+        });
+    let mut inputs = variables.chain(secrets).collect::<Vec<_>>();
+    inputs.sort_by(|left, right| left.name.cmp(&right.name));
+    inputs
 }
 
 pub(super) fn validate_name(name: &mut String) -> Result<(), Error> {
@@ -168,4 +314,313 @@ fn validate_namespace(environment: &mut Environment) -> Result<(), Error> {
         return Err(Error::Invalid("Invalid or reserved Kubernetes namespace"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENVIRONMENT: &str = "3f1c7a52-8d4e-4b6a-9c21-5e7f0a1b2c3d";
+
+    const PRE_LOT2_SNAPSHOT: &str = include_str!("testdata/pre-lot2-snapshot.json");
+    const PRE_LOT2_EFFECTIVE: &str = include_str!("testdata/pre-lot2-effective.json");
+
+    #[test]
+    fn pre_lot2_snapshot_keeps_its_bytes_and_deployment_identity() -> anyhow::Result<()> {
+        let config: Configuration = serde_json::from_str(PRE_LOT2_SNAPSHOT)?;
+        assert_eq!(
+            serde_json::to_string(&config)?,
+            PRE_LOT2_SNAPSHOT.trim_end()
+        );
+        let effective =
+            super::super::deployment::reconciliation::effective(&config, ENVIRONMENT.parse()?);
+        assert_eq!(
+            serde_json::to_string(&effective)?,
+            PRE_LOT2_EFFECTIVE.trim_end()
+        );
+        Ok(())
+    }
+
+    const WEB: &str = "6a0e5d1c-2b3f-4c8d-9e7a-1f2b3c4d5e6f";
+    const API: &str = "7b1f6e2d-3c4a-4d9e-8f0b-2a3b4c5d6e7f";
+    const SECRET: &str = "8c2a7f3e-4d5b-4e0f-9a1c-3b4c5d6e7f80";
+
+    fn configuration(
+        variables: serde_json::Value,
+        bindings: serde_json::Value,
+    ) -> anyhow::Result<Configuration> {
+        Ok(serde_json::from_value(serde_json::json!({
+            "name":"Auberge de Marnegrise","description":"",
+            "components":[
+                {"id":WEB,"name":"web","kind":"service","image":"docker.io/library/nginx:1.27","replicas":1},
+                {"id":API,"name":"api","kind":"service","image":null,"replicas":1,
+                 "git":{"repository":"marnegrise","branch":"main","context":".","dockerfile":"Dockerfile"}}
+            ],
+            "environments":[{
+                "id":ENVIRONMENT,"name":"Production","clusterId":"1e2d3c4b-5a69-4788-9a0b-c1d2e3f4a5b6",
+                "namespace":"marnegrise","overrides":{},"variables":variables,"secretBindings":bindings
+            }]
+        }))?)
+    }
+
+    fn variable(
+        component: &str,
+        name: &str,
+        value: &str,
+        build: bool,
+        runtime: bool,
+    ) -> serde_json::Value {
+        serde_json::json!({"componentId":component,"name":name,"value":value,"build":build,"runtime":runtime})
+    }
+
+    fn rejected(config: anyhow::Result<Configuration>) -> anyhow::Result<bool> {
+        Ok(matches!(config?.validate(), Err(Error::Invalid(_))))
+    }
+
+    #[test]
+    fn pre_lot2_snapshot_loads_with_runtime_only_bindings() -> anyhow::Result<()> {
+        let config: Configuration = serde_json::from_str(PRE_LOT2_SNAPSHOT)?;
+        let environment = &config.environments[0];
+        assert!(environment.variables.is_empty());
+        assert_eq!(environment.secret_bindings.len(), 2);
+        for binding in &environment.secret_bindings {
+            assert!(binding.runtime && !binding.build);
+            assert!(binding.build_mode == super::super::secrets::BuildMode::Secret);
+        }
+        let serialized = serde_json::to_string(&config)?;
+        assert_eq!(serialized, PRE_LOT2_SNAPSHOT.trim_end());
+        for field in ["variables", "build", "runtime", "buildMode"] {
+            assert!(!serialized.contains(&format!("\"{field}\"")));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn variables_and_build_flags_round_trip_in_camel_case() -> anyhow::Result<()> {
+        let mut config = configuration(
+            serde_json::json!([variable(API, "MODE", "production", true, true)]),
+            serde_json::json!([{"componentId":API,"variable":"NPM_TOKEN","secretId":SECRET,
+                "build":true,"runtime":false,"buildMode":"argument"}]),
+        )?;
+        config.validate()?;
+        let value = serde_json::to_value(&config)?;
+        let environment = &value["environments"][0];
+        assert_eq!(
+            environment["variables"][0],
+            variable(API, "MODE", "production", true, true)
+        );
+        assert_eq!(environment["secretBindings"][0]["buildMode"], "argument");
+        assert_eq!(environment["secretBindings"][0]["runtime"], false);
+        let reloaded: Configuration = serde_json::from_value(value)?;
+        assert!(reloaded == config);
+        Ok(())
+    }
+
+    #[test]
+    fn variable_needs_build_or_runtime() -> anyhow::Result<()> {
+        assert!(rejected(configuration(
+            serde_json::json!([variable(API, "MODE", "x", false, false)]),
+            serde_json::json!([]),
+        ))?);
+        assert!(rejected(configuration(
+            serde_json::json!([]),
+            serde_json::json!([{"componentId":API,"variable":"TOKEN","secretId":SECRET,"runtime":false}]),
+        ))?);
+        Ok(())
+    }
+
+    #[test]
+    fn build_variable_needs_git_source() -> anyhow::Result<()> {
+        let mut config = configuration(
+            serde_json::json!([variable(WEB, "MODE", "x", true, true)]),
+            serde_json::json!([]),
+        )?;
+        assert!(matches!(
+            config.validate(),
+            Err(Error::Invalid("Build variables need a Git source"))
+        ));
+        let mut config = configuration(
+            serde_json::json!([]),
+            serde_json::json!([{"componentId":WEB,"variable":"TOKEN","secretId":SECRET,"build":true}]),
+        )?;
+        assert!(matches!(
+            config.validate(),
+            Err(Error::Invalid("Build variables need a Git source"))
+        ));
+        configuration(
+            serde_json::json!([variable(API, "MODE", "x", true, false)]),
+            serde_json::json!([]),
+        )?
+        .validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn argument_mode_needs_build() -> anyhow::Result<()> {
+        assert!(rejected(configuration(
+            serde_json::json!([]),
+            serde_json::json!([{"componentId":API,"variable":"TOKEN","secretId":SECRET,"buildMode":"argument"}]),
+        ))?);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_name_across_variables_and_bindings_is_rejected() -> anyhow::Result<()> {
+        assert!(rejected(configuration(
+            serde_json::json!([variable(API, "TOKEN", "x", false, true)]),
+            serde_json::json!([{"componentId":API,"variable":"TOKEN","secretId":SECRET}]),
+        ))?);
+        assert!(rejected(configuration(
+            serde_json::json!([
+                variable(API, "MODE", "x", false, true),
+                variable(API, "MODE", "y", true, false)
+            ]),
+            serde_json::json!([]),
+        ))?);
+        configuration(
+            serde_json::json!([variable(WEB, "TOKEN", "x", false, true)]),
+            serde_json::json!([{"componentId":API,"variable":"TOKEN","secretId":SECRET}]),
+        )?
+        .validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn variable_value_over_4096_bytes_is_rejected() -> anyhow::Result<()> {
+        configuration(
+            serde_json::json!([variable(API, "MODE", &"a".repeat(4096), false, true)]),
+            serde_json::json!([]),
+        )?
+        .validate()?;
+        assert!(rejected(configuration(
+            serde_json::json!([variable(API, "MODE", &"a".repeat(4097), false, true)]),
+            serde_json::json!([]),
+        ))?);
+        assert!(rejected(configuration(
+            serde_json::json!([variable(API, "MODE", "a\0b", false, true)]),
+            serde_json::json!([]),
+        ))?);
+        assert!(rejected(configuration(
+            serde_json::json!([variable(API, "1MODE", "x", false, true)]),
+            serde_json::json!([]),
+        ))?);
+        Ok(())
+    }
+
+    #[test]
+    fn more_than_128_variables_is_rejected() -> anyhow::Result<()> {
+        let variables = |count: usize| {
+            serde_json::Value::Array(
+                (0..count)
+                    .map(|index| variable(API, &format!("VARIABLE_{index}"), "x", false, true))
+                    .collect(),
+            )
+        };
+        configuration(variables(128), serde_json::json!([]))?.validate()?;
+        assert!(rejected(configuration(
+            variables(129),
+            serde_json::json!([])
+        ))?);
+        Ok(())
+    }
+
+    #[test]
+    fn more_than_64_secret_bindings_is_rejected() -> anyhow::Result<()> {
+        let bindings = |count: usize| {
+            serde_json::Value::Array(
+                (0..count)
+                    .map(|index| {
+                        serde_json::json!({"componentId":API,"variable":format!("SECRET_{index}"),"secretId":SECRET})
+                    })
+                    .collect(),
+            )
+        };
+        configuration(serde_json::json!([]), bindings(64))?.validate()?;
+        assert!(rejected(configuration(
+            serde_json::json!([]),
+            bindings(65)
+        ))?);
+        Ok(())
+    }
+
+    #[test]
+    fn build_inputs_change_only_with_build_values() -> anyhow::Result<()> {
+        let build_config = |mode: &str, greeting: &str| {
+            configuration(
+                serde_json::json!([
+                    variable(API, "MODE", mode, false, true),
+                    variable(API, "GREETING", greeting, true, false),
+                    variable(WEB, "OTHER", "x", false, true)
+                ]),
+                serde_json::json!([
+                    {"componentId":API,"variable":"NPM_TOKEN","secretId":SECRET,"build":true,"runtime":false},
+                    {"componentId":API,"variable":"DATABASE_URL","secretId":"9d3b8a4f-5e6c-4f1a-8b2d-4c5d6e7f8091"}
+                ]),
+            )
+        };
+        let environment: Uuid = ENVIRONMENT.parse()?;
+        let api: Uuid = API.parse()?;
+        let secret: Uuid = SECRET.parse()?;
+        let versions = BTreeMap::from([(secret, 2)]);
+        let base = build_inputs(
+            &build_config("production", "hello")?,
+            environment,
+            api,
+            &versions,
+        );
+        assert_eq!(
+            base,
+            vec![
+                BuildInput {
+                    name: "GREETING".into(),
+                    kind: InputKind::Plain("hello".into())
+                },
+                BuildInput {
+                    name: "NPM_TOKEN".into(),
+                    kind: InputKind::Secret {
+                        id: secret,
+                        version: 2,
+                        mode: super::super::secrets::BuildMode::Secret
+                    }
+                },
+            ]
+        );
+        assert_eq!(
+            build_inputs(
+                &build_config("staging", "hello")?,
+                environment,
+                api,
+                &versions
+            ),
+            base
+        );
+        assert_ne!(
+            build_inputs(
+                &build_config("production", "bonjour")?,
+                environment,
+                api,
+                &versions
+            ),
+            base
+        );
+        assert_ne!(
+            build_inputs(
+                &build_config("production", "hello")?,
+                environment,
+                api,
+                &BTreeMap::from([(secret, 3)])
+            ),
+            base
+        );
+        assert!(
+            build_inputs(
+                &build_config("production", "hello")?,
+                environment,
+                WEB.parse()?,
+                &versions
+            )
+            .is_empty()
+        );
+        Ok(())
+    }
 }
