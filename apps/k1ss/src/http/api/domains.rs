@@ -153,6 +153,7 @@ async fn create(
         status: Set(DomainStatus::Pending),
         message: Set(None),
         checked_at: Set(None),
+        verified_at: Set(None),
         created_at: Set(DateTimeUtc::from(std::time::SystemTime::now())),
     }
     .insert(&transaction)

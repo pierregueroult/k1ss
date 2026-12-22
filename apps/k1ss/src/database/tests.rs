@@ -130,7 +130,7 @@ async fn auth_migration_upgrades_and_rolls_back_an_existing_database() -> Result
         assert!(error.to_string().contains("constraint failed"), "{error}");
     }
 
-    Migrator::down(&database, Some(28)).await?;
+    Migrator::down(&database, Some(29)).await?;
     let settings: i64 = sqlx::query_scalar("SELECT count(*) FROM settings")
         .fetch_one(pool)
         .await?;
@@ -289,7 +289,7 @@ async fn role_migration_keeps_legacy_assignments_and_upgrades_controllers() -> R
             .await?;
     assert_eq!(legacy, ["control_plane", "worker"]);
 
-    Migrator::down(&database, Some(24)).await?;
+    Migrator::down(&database, Some(25)).await?;
     let restored: Vec<String> = sqlx::query_scalar("SELECT role FROM node_roles ORDER BY role")
         .fetch_all(pool)
         .await?;
@@ -349,7 +349,7 @@ async fn build_migrations_keep_existing_builds_and_seed_the_settings() -> Result
         .expect_err("concurrency above 8 must be refused");
     assert!(error.to_string().contains("constraint failed"), "{error}");
 
-    Migrator::down(&database, Some(5)).await?;
+    Migrator::down(&database, Some(6)).await?;
     let phase: String = sqlx::query_scalar("SELECT phase FROM application_builds WHERE id = 'old'")
         .fetch_one(pool)
         .await?;
@@ -419,7 +419,7 @@ async fn domain_migration_upgrades_a_database_from_before_the_domains() -> Resul
         .await?;
     assert_eq!(domains, 0);
 
-    Migrator::down(&database, Some(3)).await?;
+    Migrator::down(&database, Some(4)).await?;
     let tables: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sqlite_schema WHERE type = 'table'
          AND name IN ('domains', 'public_hostnames')",
@@ -534,13 +534,102 @@ async fn public_hostname_migration_reserves_a_hostname_for_one_environment() -> 
         .await?;
     assert_eq!(hostnames, 0);
 
-    Migrator::down(&database, Some(2)).await?;
+    Migrator::down(&database, Some(3)).await?;
     let tables: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'public_hostnames'",
     )
     .fetch_one(pool)
     .await?;
     assert_eq!(tables, 0);
+    database.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn route_state_migrations_upgrade_and_roll_back() -> Result<()> {
+    use crate::database::migration::Migrator;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("k1ss.db");
+    let existing = Database::connect(format!("sqlite://{}?mode=rwc", path.display())).await?;
+    Migrator::up(&existing, Some(29)).await?;
+    existing
+        .execute_unprepared(
+            "INSERT INTO clusters (id, name, network_slot, version, created_at)
+             VALUES (x'00000000000000000000000000000001', 'vaulnaire', 0, 'v1.35.11+k3s1',
+                CURRENT_TIMESTAMP);
+             INSERT INTO applications (id, generation, created_at)
+             VALUES (x'00000000000000000000000000000002', 1, CURRENT_TIMESTAMP);
+             INSERT INTO application_environments (id, application_id, cluster_id, namespace)
+             VALUES (x'00000000000000000000000000000003', x'00000000000000000000000000000002',
+                x'00000000000000000000000000000001', 'vaulnaire');
+             INSERT INTO domains (id, name, cluster_id, status, checked_at, created_at)
+             VALUES (x'00000000000000000000000000000004', 'hotel-vaulnaire.example',
+                x'00000000000000000000000000000001', 'verified', '2026-12-22T10:00:00Z',
+                CURRENT_TIMESTAMP),
+                (x'00000000000000000000000000000005', 'auberge-de-marnegrise.example',
+                x'00000000000000000000000000000001', 'error', '2026-12-22T10:00:00Z',
+                CURRENT_TIMESTAMP);
+             INSERT INTO public_hostnames
+                (hostname, application_id, environment_id, status, checked_at)
+             VALUES ('www.hotel-vaulnaire.example', x'00000000000000000000000000000002',
+                x'00000000000000000000000000000003', 'verified', '2026-12-22T10:00:00Z');",
+        )
+        .await?;
+    existing.close().await?;
+
+    let database = open(&path).await?;
+    let pool = database.get_sqlite_connection_pool();
+    // A name verified before the column existed counts from its last check.
+    let verified: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT verified_at FROM domains ORDER BY name")
+            .fetch_all(pool)
+            .await?;
+    assert_eq!(verified, [None, Some("2026-12-22T10:00:00Z".to_owned())]);
+    let verified: Option<String> = sqlx::query_scalar("SELECT verified_at FROM public_hostnames")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(verified.as_deref(), Some("2026-12-22T10:00:00Z"));
+    sqlx::query(
+        "INSERT INTO public_route_probes (route_id, environment_id, reachable, checked_at)
+         VALUES (randomblob(16), x'00000000000000000000000000000003', 1, CURRENT_TIMESTAMP)",
+    )
+    .execute(pool)
+    .await?;
+    for statement in [
+        "UPDATE clusters SET certificates = 'not json'",
+        "INSERT INTO public_route_probes (route_id, environment_id, reachable, checked_at)
+         VALUES (randomblob(16), x'00000000000000000000000000000003', 2, CURRENT_TIMESTAMP)",
+        "INSERT INTO public_route_probes (route_id, environment_id, reachable, checked_at)
+         VALUES (randomblob(16), randomblob(16), 1, CURRENT_TIMESTAMP)",
+    ] {
+        let error = sqlx::query(statement)
+            .execute(pool)
+            .await
+            .expect_err("Expected a route state constraint violation");
+        assert!(error.to_string().contains("constraint failed"), "{error}");
+    }
+    sqlx::query("DELETE FROM application_environments")
+        .execute(pool)
+        .await?;
+    let probes: i64 = sqlx::query_scalar("SELECT count(*) FROM public_route_probes")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(probes, 0, "probes go with their environment");
+
+    Migrator::down(&database, Some(2)).await?;
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM sqlite_schema WHERE name = 'public_route_probes')
+            + (SELECT count(*) FROM pragma_table_info('clusters') WHERE name = 'certificates')
+            + (SELECT count(*) FROM pragma_table_info('application_deployment_operations')
+                WHERE name = 'public_routes')
+            + (SELECT count(*) FROM pragma_table_info('domains') WHERE name = 'verified_at')
+            + (SELECT count(*) FROM pragma_table_info('public_hostnames')
+                WHERE name = 'verified_at')",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(left, 0);
     database.close().await?;
     Ok(())
 }

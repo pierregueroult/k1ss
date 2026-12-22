@@ -1,12 +1,14 @@
 //! The HTTPS probe of the active routes, run by the controller after the DNS
-//! checks: a route is reachable when its hostname, resolved by the
-//! configured resolver, answers a `HEAD` of its path over TLS with a
-//! certificate valid for the name, trusted by the public roots or by
-//! `[exposure] acme_root_certificate`.
+//! checks and right after a deployment serves a route: a route is reachable
+//! when a public entry of its cluster answers a `HEAD` of its path over TLS,
+//! with the hostname as SNI and `Host`, with a certificate valid for the name,
+//! trusted by the public roots or by `[exposure] acme_root_certificate`.
 //!
-//! The first IPv4 address is tried, an IPv6 one only without IPv4: K3s
-//! `hostPort` is not mapped for IPv6, so an AAAA record must not point at a
-//! gateway for now.
+//! The probe connects to the public entry the DNS check compared the name
+//! with, never to what the name resolves to at probe time, so that a DNS
+//! change cannot aim it at another address. The first IPv4 entry is asked,
+//! an IPv6 one only without IPv4: K3s `hostPort` is not mapped for IPv6, so an
+//! AAAA record must not point at a gateway for now.
 //!
 //! Roots: <https://docs.rs/webpki-roots/1.0.12/webpki_roots/>; client:
 //! <https://docs.rs/tokio-rustls/0.26.6/tokio_rustls/struct.TlsConnector.html>.
@@ -27,9 +29,9 @@ use tokio_rustls::{
     },
 };
 
-use super::dns::Lookup;
+use super::dns::Addresses;
 
-/// A probe gives up after this delay, the lookup included.
+/// A probe gives up after this delay.
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Asks a route over HTTPS, replaced in tests.
@@ -78,7 +80,7 @@ impl Prober for Https {
     async fn probe(&self, address: IpAddr, hostname: &str, path: &str) -> Result<()> {
         let stream = TcpStream::connect((address, self.port))
             .await
-            .with_context(|| format!("Cannot connect to {address}"))?;
+            .map_err(|_| anyhow::anyhow!("Cannot connect to the public entry"))?;
         let name = ServerName::try_from(hostname.to_owned())?;
         let mut tls = TlsConnector::from(self.config.clone())
             .connect(name, stream)
@@ -109,26 +111,37 @@ impl Prober for Https {
     }
 }
 
-/// Resolves `hostname`, then probes its first IPv4 address, or IPv6 when it
-/// has none, within [`TIMEOUT`].
+/// The public entry a route is asked on: the first IPv4 one, or the first
+/// IPv6 one without IPv4.
+pub(crate) fn entry(entries: &Addresses) -> Option<IpAddr> {
+    entries
+        .ipv4
+        .first()
+        .map(|ip| IpAddr::V4(*ip))
+        .or_else(|| entries.ipv6.first().map(|ip| IpAddr::V6(*ip)))
+}
+
+/// Probes `hostname` on a public entry of its cluster within [`TIMEOUT`].
 pub(crate) async fn reach(
-    resolver: &impl Lookup,
+    entries: &Addresses,
     prober: &impl Prober,
     hostname: &str,
     path: &str,
 ) -> Result<()> {
-    tokio::time::timeout(TIMEOUT, async {
-        let found = resolver.lookup(hostname).await?;
-        let address = found
-            .ipv4
-            .first()
-            .map(|ip| IpAddr::V4(*ip))
-            .or_else(|| found.ipv6.first().map(|ip| IpAddr::V6(*ip)))
-            .with_context(|| format!("No address found for {hostname}"))?;
-        prober.probe(address, hostname, path).await
-    })
-    .await
-    .with_context(|| format!("No answer within {} seconds", TIMEOUT.as_secs()))?
+    reach_within(TIMEOUT, entries, prober, hostname, path).await
+}
+
+async fn reach_within(
+    limit: Duration,
+    entries: &Addresses,
+    prober: &impl Prober,
+    hostname: &str,
+    path: &str,
+) -> Result<()> {
+    let address = entry(entries).context("This cluster has no public entry")?;
+    tokio::time::timeout(limit, prober.probe(address, hostname, path))
+        .await
+        .map_err(|_| anyhow::anyhow!("No answer within {} seconds", limit.as_secs()))?
 }
 
 #[cfg(test)]
@@ -215,6 +228,50 @@ mod tests {
             .await
             .expect_err("not HTTP");
         assert_eq!(error.to_string(), "The answer is not an HTTP response");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_does_not_name_the_address() -> Result<()> {
+        // A port that was just free: nothing listens on it.
+        let port = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
+        let error = prober(None, port)?
+            .probe(IpAddr::from([127, 0, 0, 1]), HOST, "/")
+            .await
+            .expect_err("closed");
+        assert_eq!(format!("{error:#}"), "Cannot connect to the public entry");
+        Ok(())
+    }
+
+    /// Never answers.
+    struct Silent;
+
+    impl Prober for Silent {
+        async fn probe(&self, _: IpAddr, _: &str, _: &str) -> Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn reach_asks_the_first_ipv4_entry_and_says_when_it_gives_up() -> Result<()> {
+        let entries = Addresses {
+            ipv4: ["203.0.113.11".parse()?, "203.0.113.10".parse()?].into(),
+            ipv6: ["2001:db8::1".parse()?].into(),
+        };
+        assert_eq!(entry(&entries), Some("203.0.113.10".parse()?));
+        let only_ipv6 = Addresses {
+            ipv6: entries.ipv6.clone(),
+            ..Addresses::default()
+        };
+        assert_eq!(entry(&only_ipv6), Some("2001:db8::1".parse()?));
+        let error = reach_within(Duration::from_millis(10), &entries, &Silent, HOST, "/")
+            .await
+            .expect_err("silent");
+        assert_eq!(format!("{error:#}"), "No answer within 0 seconds");
+        let error = reach(&Addresses::default(), &Silent, HOST, "/")
+            .await
+            .expect_err("no entry");
+        assert_eq!(format!("{error:#}"), "This cluster has no public entry");
         Ok(())
     }
 

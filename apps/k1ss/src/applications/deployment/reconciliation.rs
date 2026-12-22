@@ -235,12 +235,20 @@ pub(super) async fn observation(
     }))
 }
 
+/// A failed operation that was already sent the routes active now is not
+/// sent them again before this delay, so that an environment whose
+/// deployments keep failing is not redeployed at every check.
+const RETRY_DELAY_SECONDS: i64 = 30 * 60;
+
 /// Deploys the environment's current release again, as a drift repair does,
-/// when the routes active now that this release serves differ from those
-/// the last successful manifest apply was sent. Nothing is queued for a
-/// suspended or never deployed environment, while an operation runs, or when
-/// the last operation stopped before it had a release. A failed redeploy
-/// leaves the recorded routes as they were, so the next call queues it again.
+/// when the routes active now that this release serves may differ from those
+/// live in its namespace ([`super::exposure::may_differ`]). Nothing is queued
+/// for a never deployed environment, while an operation runs, or when the
+/// last operation stopped before it had a release. After a failed operation,
+/// the same routes are sent again only after 30 minutes, and a failed
+/// suspend or resume, which sends no route, waits for its retry. A suspended
+/// environment is deployed with its workloads kept at zero, so that a removed
+/// route goes offline while its hostname is free for another environment.
 pub(in crate::applications) async fn converge_routes(
     db: &DatabaseTransaction,
     target: Uuid,
@@ -253,27 +261,43 @@ pub(in crate::applications) async fn converge_routes(
         return Ok(());
     }
     let plan: Plan = serde_json::from_str(&applied.plan)?;
-    if super::exposure::select(active, &plan) == super::exposure::recorded(db, target).await? {
+    let desired = super::exposure::select(active, &plan);
+    if !super::exposure::may_differ(db, target, &desired).await? {
         return Ok(());
+    }
+    if applied.phase == "failed" {
+        if !plan.action.applies_manifest() {
+            return Ok(());
+        }
+        if super::exposure::sent_with(db, applied.id).await?.as_deref() == Some(&desired[..])
+            && (super::now() - applied.updated_at).num_seconds() < RETRY_DELAY_SECONDS
+        {
+            return Ok(());
+        }
     }
     repair(db, applied).await
 }
 
+/// Applies the manifests of `applied` again. A failed operation keeps its
+/// action, deploy or rollback; any other is applied as a deploy. The
+/// workloads keep the environment's suspension.
 pub(super) async fn repair(
     db: &DatabaseTransaction,
     applied: operation::Model,
 ) -> Result<(), Error> {
     let target =
         super::lifecycle::target(db, applied.application_id, applied.environment_id).await?;
-    if target.suspended
-        || latest(db, target.id)
-            .await?
-            .is_none_or(|current| current.id != applied.id)
+    if latest(db, target.id)
+        .await?
+        .is_none_or(|current| current.id != applied.id)
     {
         return Ok(());
     }
     let mut plan: Plan = serde_json::from_str(&applied.plan)?;
-    plan.action = super::Action::Deploy;
+    if applied.phase != "failed" || !plan.action.applies_manifest() {
+        plan.action = super::Action::Deploy;
+    }
+    plan.suspended = target.suspended;
     super::queue(
         db,
         applied.application_id,

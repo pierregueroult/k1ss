@@ -163,6 +163,7 @@ pub(super) async fn sync(
             status: Set(DomainStatus::Pending),
             message: Set(None),
             checked_at: Set(None),
+            verified_at: Set(None),
         }
         .insert(db)
         .await
@@ -189,9 +190,25 @@ fn owning_domain<'a>(domains: &'a [domain::Model], hostname: &str) -> Option<&'a
         .max_by_key(|domain| domain.name.len())
 }
 
-fn is_active(hostname: &public_hostname::Model, domain: Option<&domain::Model>) -> bool {
-    hostname.status == DomainStatus::Verified
-        && domain.is_none_or(|domain| domain.status == DomainStatus::Verified)
+/// How long a name that was verified keeps its routes once its DNS check
+/// fails, so that a transient DNS change neither takes the routes down nor
+/// costs their certificates, which Let's Encrypt issues at most 5 times a
+/// week for the same names.
+const GRACE_SECONDS: i64 = 60 * 60;
+
+/// Whether a name passed its DNS check, or did less than an hour ago.
+fn is_verified(status: &DomainStatus, verified_at: Option<DateTimeUtc>, now: DateTimeUtc) -> bool {
+    *status == DomainStatus::Verified
+        || verified_at.is_some_and(|at| (now - at).num_seconds() < GRACE_SECONDS)
+}
+
+fn is_active(
+    hostname: &public_hostname::Model,
+    domain: Option<&domain::Model>,
+    now: DateTimeUtc,
+) -> bool {
+    is_verified(&hostname.status, hostname.verified_at, now)
+        && domain.is_none_or(|domain| is_verified(&domain.status, domain.verified_at, now))
 }
 
 async fn current_configuration(
@@ -226,13 +243,14 @@ pub(crate) async fn active(
     let Some(configuration) = current_configuration(db, environment.application_id).await? else {
         return Ok(Vec::new());
     };
+    let now = super::deployment::now();
     let verified = public_hostname::Entity::find()
         .find_also_related(domain::Entity)
         .filter(public_hostname::Column::EnvironmentId.eq(environment_id))
         .all(db)
         .await?
         .into_iter()
-        .filter(|(hostname, domain)| is_active(hostname, domain.as_ref()))
+        .filter(|(hostname, domain)| is_active(hostname, domain.as_ref(), now))
         .map(|(hostname, _)| hostname.hostname)
         .collect::<HashSet<_>>();
     Ok(routes_of(&configuration, environment_id, &verified))
@@ -278,13 +296,14 @@ pub(crate) type ActiveSets = BTreeMap<Uuid, Vec<ActiveRoute>>;
 /// and their domains and one for the current configurations that have a
 /// verified hostname.
 pub(crate) async fn active_sets(db: &impl ConnectionTrait) -> Result<ActiveSets, Error> {
+    let now = super::deployment::now();
     let mut verified = BTreeMap::<Uuid, (Uuid, HashSet<String>)>::new();
     for (hostname, domain) in public_hostname::Entity::find()
         .find_also_related(domain::Entity)
         .all(db)
         .await?
     {
-        if is_active(&hostname, domain.as_ref()) {
+        if is_active(&hostname, domain.as_ref(), now) {
             verified
                 .entry(hostname.environment_id)
                 .or_insert_with(|| (hostname.application_id, HashSet::new()))
@@ -305,7 +324,8 @@ pub(crate) async fn active_sets(db: &impl ConnectionTrait) -> Result<ActiveSets,
                 ON application_revisions.application_id = applications.id
                 AND application_revisions.number = applications.generation
              WHERE applications.id IN (
-                SELECT application_id FROM public_hostnames WHERE status = 'verified')",
+                SELECT application_id FROM public_hostnames
+                WHERE status = 'verified' OR verified_at IS NOT NULL)",
         ))
         .await?
     {
@@ -321,6 +341,45 @@ pub(crate) async fn active_sets(db: &impl ConnectionTrait) -> Result<ActiveSets,
             (!routes.is_empty()).then_some((environment, routes))
         })
         .collect())
+}
+
+/// The active routes of an environment that its last successful deployment
+/// applied, the only ones worth probing, and when that deployment ended.
+pub(crate) struct Served {
+    pub(crate) environment: Uuid,
+    pub(crate) cluster: Uuid,
+    pub(crate) routes: Vec<ActiveRoute>,
+    pub(crate) since: DateTimeUtc,
+}
+
+/// The routes that are active and served now, by environment.
+pub(crate) async fn served(db: &impl ConnectionTrait) -> Result<Vec<Served>, Error> {
+    let mut all = Vec::new();
+    for (environment, active) in active_sets(db).await? {
+        let Some((applied, since)) = super::deployment::exposure::served(db, environment).await?
+        else {
+            continue;
+        };
+        let Some(target) = application_environment::Entity::find_by_id(environment)
+            .one(db)
+            .await?
+        else {
+            continue;
+        };
+        let routes = active
+            .into_iter()
+            .filter(|item| applied.iter().any(|sent| sent.route == item.route))
+            .collect::<Vec<_>>();
+        if !routes.is_empty() {
+            all.push(Served {
+                environment,
+                cluster: target.cluster_id,
+                routes,
+                since,
+            });
+        }
+    }
+    Ok(all)
 }
 
 /// Brings the public routes of every environment in line with its DNS
@@ -513,6 +572,7 @@ pub(crate) async fn statuses(
         })
         .collect::<HashMap<_, _>>();
     let observed = observations(db, application).await?;
+    let now = super::deployment::now();
     Ok(configuration
         .environments
         .into_iter()
@@ -535,7 +595,7 @@ pub(crate) async fn statuses(
                                             format!("The domain {} is not verified", domain.name)
                                         })
                                 };
-                                let state = if is_active(hostname, domain.as_ref()) {
+                                let state = if is_active(hostname, domain.as_ref(), now) {
                                     State::Active
                                 } else {
                                     State::WaitingDns
@@ -1019,6 +1079,69 @@ pub(crate) mod tests {
         .insert(db)
         .await?;
         Ok(())
+    }
+
+    #[test]
+    fn a_verified_name_in_error_stays_active_for_an_hour() {
+        let now = super::super::deployment::now();
+        let ago = |minutes: i64| Some(now - chrono_minutes(minutes));
+        let hostname = |status, verified_at| public_hostname::Model {
+            hostname: "booking.brumelonde.example".to_owned(),
+            application_id: Uuid::nil(),
+            environment_id: Uuid::nil(),
+            domain_id: None,
+            status,
+            message: None,
+            checked_at: None,
+            verified_at,
+        };
+        let domain = |status, verified_at| domain::Model {
+            id: Uuid::nil(),
+            name: "brumelonde.example".to_owned(),
+            cluster_id: Uuid::nil(),
+            status,
+            message: None,
+            checked_at: None,
+            verified_at,
+            created_at: now,
+        };
+        let verified = hostname(DomainStatus::Verified, ago(0));
+        assert!(is_active(&verified, None, now));
+        assert!(is_active(
+            &hostname(DomainStatus::Error, ago(59)),
+            None,
+            now
+        ));
+        assert!(!is_active(
+            &hostname(DomainStatus::Error, ago(61)),
+            None,
+            now
+        ));
+        assert!(!is_active(&hostname(DomainStatus::Error, None), None, now));
+        assert!(!is_active(
+            &hostname(DomainStatus::Pending, None),
+            None,
+            now
+        ));
+        assert!(is_active(
+            &verified,
+            Some(&domain(DomainStatus::Error, ago(30))),
+            now
+        ));
+        assert!(!is_active(
+            &verified,
+            Some(&domain(DomainStatus::Error, ago(90))),
+            now
+        ));
+        assert!(!is_active(
+            &verified,
+            Some(&domain(DomainStatus::Pending, None)),
+            now
+        ));
+    }
+
+    fn chrono_minutes(minutes: i64) -> std::time::Duration {
+        std::time::Duration::from_secs(minutes.unsigned_abs() * 60)
     }
 
     #[tokio::test]

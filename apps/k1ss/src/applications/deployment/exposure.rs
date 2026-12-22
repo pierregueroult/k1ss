@@ -28,7 +28,7 @@
 use std::{collections::BTreeSet, net::Ipv4Addr};
 
 use anyhow::{Context, Result, ensure};
-use sea_orm::{ConnectionTrait, DbBackend, Statement};
+use sea_orm::{ConnectionTrait, DbBackend, Statement, prelude::DateTimeUtc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -342,25 +342,93 @@ pub(super) async fn record(
     Ok(())
 }
 
-/// The routes the last successful operation that applied the manifests of
-/// the environment was sent with; none before public routes existed.
-pub(super) async fn recorded(
+/// Every distinct set of routes sent since the last successful operation
+/// that sent routes, that one included. Before any such success, nothing was
+/// served: the empty set stands for it, next to every set sent so far. The
+/// scan starts at the last success and uses the `(environment_id,
+/// created_at)` index.
+async fn sent_since_success(
     db: &impl ConnectionTrait,
     environment: Uuid,
-) -> Result<Vec<ActiveRoute>, Error> {
+) -> Result<Vec<Vec<ActiveRoute>>, Error> {
+    let rows = db
+        .query_all_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "WITH success AS (
+                SELECT created_at FROM application_deployment_operations
+                WHERE environment_id = ? AND public_routes IS NOT NULL AND phase = 'succeeded'
+                ORDER BY created_at DESC LIMIT 1
+             )
+             SELECT public_routes FROM application_deployment_operations
+             WHERE environment_id = ? AND public_routes IS NOT NULL
+                AND created_at >= COALESCE((SELECT created_at FROM success), '')
+             UNION
+             SELECT '[]' WHERE NOT EXISTS (SELECT 1 FROM success)",
+            [environment.into(), environment.into()],
+        ))
+        .await?;
+    rows.iter()
+        .map(|row| Ok(serde_json::from_str(&row.try_get_by_index::<String>(0)?)?))
+        .collect()
+}
+
+/// Whether the routes live in the namespace may differ from `desired`. An
+/// operation applies its routes before its workloads, so a failed one may
+/// have left its routes live, and a later failed one may have stopped before
+/// pruning them: the live routes are only known when the last success and
+/// every operation sent routes since then agree with `desired`.
+pub(super) async fn may_differ(
+    db: &impl ConnectionTrait,
+    environment: Uuid,
+    desired: &[ActiveRoute],
+) -> Result<bool, Error> {
+    Ok(sent_since_success(db, environment)
+        .await?
+        .iter()
+        .any(|routes| routes != desired))
+}
+
+/// The routes operation `id` was sent with, `None` when it was sent none.
+pub(super) async fn sent_with(
+    db: &impl ConnectionTrait,
+    id: Uuid,
+) -> Result<Option<Vec<ActiveRoute>>, Error> {
     let row = db
         .query_one_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
-            "SELECT public_routes FROM application_deployment_operations
+            "SELECT public_routes FROM application_deployment_operations WHERE id = ?",
+            [id.into()],
+        ))
+        .await?;
+    match row.map(|row| row.try_get_by_index::<Option<String>>(0)) {
+        Some(Ok(Some(routes))) => Ok(Some(serde_json::from_str(&routes)?)),
+        Some(Ok(None)) | None => Ok(None),
+        Some(Err(error)) => Err(error.into()),
+    }
+}
+
+/// The routes the last successful operation of the environment applied,
+/// with the time it ended; none when no successful operation sent routes.
+pub(in crate::applications) async fn served(
+    db: &impl ConnectionTrait,
+    environment: Uuid,
+) -> Result<Option<(Vec<ActiveRoute>, DateTimeUtc)>, Error> {
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "SELECT public_routes, updated_at FROM application_deployment_operations
              WHERE environment_id = ? AND public_routes IS NOT NULL AND phase = 'succeeded'
              ORDER BY created_at DESC LIMIT 1",
             [environment.into()],
         ))
         .await?;
-    match row {
-        Some(row) => Ok(serde_json::from_str(&row.try_get_by_index::<String>(0)?)?),
-        None => Ok(Vec::new()),
-    }
+    row.map(|row| {
+        Ok((
+            serde_json::from_str(&row.try_get_by_index::<String>(0)?)?,
+            row.try_get_by_index::<DateTimeUtc>(1)?,
+        ))
+    })
+    .transpose()
 }
 
 /// The environments that were ever sent a public route.

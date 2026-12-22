@@ -17,6 +17,8 @@ pub struct Model {
     /// Why the hostname is not verified, or why the last check failed.
     pub message: Option<String>,
     pub checked_at: Option<DateTimeUtc>,
+    /// When the name last passed its DNS check.
+    pub verified_at: Option<DateTimeUtc>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

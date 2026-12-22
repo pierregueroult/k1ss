@@ -56,11 +56,13 @@ pub(crate) async fn expected_addresses(
     Ok(addresses)
 }
 
+/// Only A records are asked for: K3s maps `hostPort` for IPv4 only, so an
+/// AAAA record toward a gateway would send IPv6 clients to whatever listens on
+/// the host itself (the controller on its own machine) instead of Traefik.
+/// The DNS check still accepts AAAA records that point at a gateway.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(crate) enum RecordKind {
     A,
-    #[serde(rename = "AAAA")]
-    Aaaa,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -71,26 +73,20 @@ pub(crate) struct DnsRecord {
     pub(crate) optional: bool,
 }
 
-/// The records to publish: `*.<domain>` toward every public entry, A
-/// records required and AAAA records optional, then the same records for the
-/// bare domain, all optional. No public entry means no record.
+/// The records to publish: `*.<domain>` toward every IPv4 public entry, then
+/// the same records for the bare domain, optional. No IPv4 public entry means
+/// no record.
 pub(crate) fn instructions(name: &str, addresses: &Addresses) -> Vec<DnsRecord> {
     let wildcard = format!("*.{name}");
-    let records = |owner: &str, bare: bool| {
-        let ipv4 = addresses
+    let records = |owner: &str, optional: bool| {
+        addresses
             .ipv4
             .iter()
-            .map(move |ip| (RecordKind::A, IpAddr::V4(*ip)));
-        let ipv6 = addresses
-            .ipv6
-            .iter()
-            .map(move |ip| (RecordKind::Aaaa, IpAddr::V6(*ip)));
-        ipv4.chain(ipv6)
-            .map(|(kind, value)| DnsRecord {
+            .map(|ip| DnsRecord {
                 name: owner.to_owned(),
-                kind,
-                value,
-                optional: bare || kind == RecordKind::Aaaa,
+                kind: RecordKind::A,
+                value: IpAddr::V4(*ip),
+                optional,
             })
             .collect::<Vec<_>>()
     };
@@ -232,27 +228,31 @@ pub(crate) mod tests {
             ipv4: ["203.0.113.10".parse().unwrap()].into(),
             ipv6: ["2001:db8::1".parse().unwrap()].into(),
         };
-        let record = |name: &str, kind, value: &str, optional| DnsRecord {
+        let record = |name: &str, value: &str, optional| DnsRecord {
             name: name.to_owned(),
-            kind,
+            kind: RecordKind::A,
             value: value.parse().unwrap(),
             optional,
         };
+        // No AAAA record: IPv6 traffic would not reach Traefik.
         assert_eq!(
             instructions("example.com", &addresses),
             [
-                record("*.example.com", RecordKind::A, "203.0.113.10", false),
-                record("*.example.com", RecordKind::Aaaa, "2001:db8::1", true),
-                record("example.com", RecordKind::A, "203.0.113.10", true),
-                record("example.com", RecordKind::Aaaa, "2001:db8::1", true),
+                record("*.example.com", "203.0.113.10", false),
+                record("example.com", "203.0.113.10", true),
             ]
         );
         assert_eq!(
             serde_json::to_value(&instructions("example.com", &addresses)[1]).unwrap(),
             serde_json::json!({
-                "name": "*.example.com", "kind": "AAAA", "value": "2001:db8::1", "optional": true
+                "name": "example.com", "kind": "A", "value": "203.0.113.10", "optional": true
             })
         );
         assert!(instructions("example.com", &Addresses::default()).is_empty());
+        let only_ipv6 = Addresses {
+            ipv6: addresses.ipv6.clone(),
+            ..Addresses::default()
+        };
+        assert!(instructions("example.com", &only_ipv6).is_empty());
     }
 }
