@@ -16,11 +16,9 @@
 use std::{
     collections::HashMap,
     fs::{self, DirBuilder},
-    io::Write,
     net::Ipv4Addr,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
@@ -30,7 +28,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::{sync::Notify, time::Instant};
 use uuid::Uuid;
@@ -350,7 +347,7 @@ pub(crate) fn manifests(
         }),
         deployment(node, hostname),
     ];
-    let hash = digest(&items);
+    let hash = kubernetes::digest(&items);
     let annotations = json!({ HASH_ANNOTATION: hash });
     let deployment = &mut items[3];
     deployment["metadata"]["annotations"] = annotations.clone();
@@ -424,15 +421,6 @@ fn deployment(node: Ipv4Addr, hostname: &str) -> Value {
             }
         }
     })
-}
-
-fn digest(items: &[Value]) -> String {
-    // serde_json maps are ordered by key, so equal objects hash equally.
-    let bytes = serde_json::to_vec(items).expect("serializing JSON values is infallible");
-    Sha256::digest(&bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 /// Renders the manifests with the persisted buildkitd certificate and returns
@@ -728,7 +716,7 @@ pub(crate) fn reconcile(address: Ipv4Addr, job: Option<Job>) -> Option<Observed>
         (Ok(current), Some(Job::Apply { hash, manifests }))
             if current.hash.as_deref() != Some(hash.as_str()) =>
         {
-            if let Err(error) = apply(address, &manifests) {
+            if let Err(error) = kubernetes::apply(address, &manifests) {
                 eprintln!("K3s Agent could not install the builder: {error:#}");
             }
             true
@@ -789,42 +777,6 @@ fn deployment_status(deployment: &Value) -> Observed {
             .as_str()
             .and_then(|address| address.parse().ok()),
     }
-}
-
-fn apply(address: Ipv4Addr, manifests: &[Value]) -> Result<()> {
-    let list = json!({"apiVersion": "v1", "kind": "List", "items": manifests});
-    let mut child = kubernetes::kubectl(
-        address,
-        &[
-            "apply",
-            "--server-side",
-            "--field-manager=k1ss",
-            "--force-conflicts",
-            "-f",
-            "-",
-        ],
-    )
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped())
-    .spawn()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .context("Missing Kubernetes request stdin")?;
-    stdin.write_all(&serde_json::to_vec(&list)?)?;
-    drop(stdin);
-    let output = child.wait_with_output()?;
-    ensure!(
-        output.status.success(),
-        "kubectl apply failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-            .trim()
-            .chars()
-            .take(512)
-            .collect::<String>()
-    );
-    Ok(())
 }
 
 fn remove(address: Ipv4Addr) -> Result<()> {

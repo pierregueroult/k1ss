@@ -1,7 +1,15 @@
-use std::{collections::BTreeMap, net::Ipv4Addr, path::Path, process::Command};
+use std::{
+    collections::BTreeMap,
+    io::Write,
+    net::Ipv4Addr,
+    path::Path,
+    process::{Command, Stdio},
+};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::{distribution, node::KUBECONFIG};
 
@@ -30,6 +38,9 @@ pub(crate) struct Node {
     pub(crate) unschedulable: bool,
     #[serde(default)]
     pub(crate) reserved: bool,
+    /// Carries the `k1ss.dev/gateway=true` label that Traefik selects.
+    #[serde(default)]
+    pub(crate) gateway: bool,
     capacity: Resources,
     allocatable: Resources,
     usage: Option<Usage>,
@@ -204,6 +215,11 @@ pub(super) fn observe(address: Ipv4Addr) -> Snapshot {
                 taint.key == super::reservation::TAINT_KEY
                     && taint.effect == super::reservation::TAINT_EFFECT
             }),
+            gateway: node
+                .metadata
+                .labels
+                .get(super::reservation::GATEWAY_LABEL_KEY)
+                == Some(&super::reservation::GATEWAY_LABEL_VALUE.to_owned()),
             capacity: node.status.capacity,
             allocatable: node.status.allocatable,
         })
@@ -274,6 +290,54 @@ pub(crate) fn kubectl(address: Ipv4Addr, args: &[&str]) -> Command {
     command
 }
 
+/// Applies `items` as one `v1/List` with server-side apply, owned by the
+/// `k1ss` field manager.
+pub(crate) fn apply(address: Ipv4Addr, items: &[Value]) -> Result<()> {
+    let list = json!({"apiVersion": "v1", "kind": "List", "items": items});
+    let mut child = kubectl(
+        address,
+        &[
+            "apply",
+            "--server-side",
+            "--field-manager=k1ss",
+            "--force-conflicts",
+            "-f",
+            "-",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("Missing Kubernetes request stdin")?;
+    stdin.write_all(&serde_json::to_vec(&list)?)?;
+    drop(stdin);
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success(),
+        "kubectl apply failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .chars()
+            .take(512)
+            .collect::<String>()
+    );
+    Ok(())
+}
+
+/// The SHA-256 of `items`, in hexadecimal. serde_json maps are ordered by
+/// key, so equal objects hash equally.
+pub(crate) fn digest(items: &[Value]) -> String {
+    let bytes = serde_json::to_vec(items).expect("serializing JSON values is infallible");
+    Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn get<T: DeserializeOwned>(address: Ipv4Addr, args: &[&str]) -> Result<T> {
     let output = kubectl(address, args).output()?;
     ensure!(output.status.success(), "Kubernetes API request failed");
@@ -290,6 +354,8 @@ struct Metadata {
     name: String,
     #[serde(default)]
     uid: String,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]

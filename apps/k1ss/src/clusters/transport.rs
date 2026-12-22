@@ -22,8 +22,8 @@ use super::{
     state::{self, Job, Report},
 };
 use crate::{
-    applications::observability, builds::builder::Builders, network::CONTROLLER_ADDRESS,
-    path::RUNTIME_DIR,
+    applications::observability, builds::builder::Builders, exposure::system::Applies,
+    network::CONTROLLER_ADDRESS, path::RUNTIME_DIR,
 };
 
 const ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(CONTROLLER_ADDRESS), 5479);
@@ -67,6 +67,7 @@ pub(crate) async fn controller(
     broker: Broker,
     observations: observability::Broker,
     builders: Builders,
+    exposures: Applies,
 ) {
     let mut connections = JoinSet::new();
     loop {
@@ -78,7 +79,7 @@ pub(crate) async fn controller(
                         let IpAddr::V4(address) = source.ip() else { continue };
                         let Some(slot) = state::address_slot(address).filter(|slot| *slot > 1) else { continue };
                         let database = database.clone();
-                        connections.spawn(serve(socket, database, slot, broker.clone(), observations.clone(), builders.clone()));
+                        connections.spawn(serve(socket, database, slot, broker.clone(), observations.clone(), builders.clone(), exposures.clone()));
                     }
                     Err(error) => {
                         eprintln!("Cluster listener failed: {error}");
@@ -89,7 +90,7 @@ pub(crate) async fn controller(
             accepted = unix.accept(), if connections.len() < MAX_CONNECTIONS => {
                 match accepted {
                     Ok((socket, _)) if socket.peer_cred().is_ok_and(|credentials| credentials.uid() == 0) => {
-                        connections.spawn(serve(socket, database.clone(), 1, broker.clone(), observations.clone(), builders.clone()));
+                        connections.spawn(serve(socket, database.clone(), 1, broker.clone(), observations.clone(), builders.clone(), exposures.clone()));
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -109,6 +110,7 @@ async fn serve(
     broker: Broker,
     observations: observability::Broker,
     builders: Builders,
+    exposures: Applies,
 ) {
     let _ = timeout(DEADLINE, async {
         let mut report = read::<Option<Report>>(&mut socket).await?;
@@ -124,6 +126,9 @@ async fn serve(
         let builder = report
             .as_mut()
             .and_then(|report| report.builder.take().map(|value| (report.cluster, value)));
+        let exposure = report
+            .as_mut()
+            .and_then(|report| report.exposure.take().map(|value| (report.cluster, value)));
         let mut job = state::poll(&database, slot, report)
             .await
             .map_err(|error| {
@@ -180,6 +185,13 @@ async fn serve(
                     .map(|(_, value)| value),
             )
             .await;
+            job.exposure = crate::exposure::system::plan(
+                &exposures,
+                job.cluster,
+                exposure
+                    .filter(|(cluster, _)| *cluster == job.cluster)
+                    .map(|(_, value)| value),
+            );
             job.export = broker
                 .pending(
                     job.cluster,
@@ -264,6 +276,7 @@ async fn agent(local: bool, wireguard_unit: Option<String>) {
                     deleted: None,
                     deployment: None,
                     builder: None,
+                    exposure: None,
                 });
             }
             Err(error) => eprintln!("K3s Agent worker failed: {error}"),
@@ -276,6 +289,17 @@ async fn agent(local: bool, wireguard_unit: Option<String>) {
 /// the cluster, so that convergence cannot provision a node again.
 fn converges(job: &Job, member: bool) -> bool {
     job.installed && member && job.retirement.is_none() && job.deletion.is_none()
+}
+
+/// The gateway list of a server job, `None` when the controller did not
+/// compute it: it does only for an installed server, and an empty list then
+/// means that no node may carry the label. A server being provisioned again
+/// must leave the live labels, and Traefik, alone.
+fn wanted_gateways(
+    installed: bool,
+    gateways: &[(std::net::Ipv4Addr, bool)],
+) -> Option<&[(std::net::Ipv4Addr, bool)]> {
+    installed.then_some(gateways)
 }
 
 fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
@@ -301,6 +325,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             deleted: Some(result.is_ok()),
             deployment: None,
             builder: None,
+            exposure: None,
         }));
     }
     let converging = converges(&job, node::member_of(job.cluster));
@@ -347,6 +372,7 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
             deleted: None,
             deployment: None,
             builder: None,
+            exposure: None,
         }));
     }
     let token =
@@ -365,8 +391,22 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
         .observation
         .map(|observation| observability::execute(job.address, observation));
     let builder = crate::builds::builder::reconcile(job.address, job.builder);
+    let exposure = crate::exposure::system::reconcile(job.address, job.exposure);
     let mut inventory = super::kubernetes::observe(job.address);
-    reserve(job.address, &job.reservations, &mut inventory.nodes);
+    converge_nodes(
+        job.address,
+        &job.reservations,
+        &mut inventory.nodes,
+        NodeMark::Reservation,
+    );
+    if let Some(gateways) = wanted_gateways(job.installed, &job.gateways) {
+        converge_nodes(
+            job.address,
+            gateways,
+            &mut inventory.nodes,
+            NodeMark::Gateway,
+        );
+    }
     let ready_addresses = inventory
         .nodes
         .iter()
@@ -386,34 +426,87 @@ fn execute(job: Job, wireguard_unit: Option<&str>) -> Result<Option<Report>> {
         deleted: None,
         deployment,
         builder,
+        exposure,
     }))
 }
 
-fn reserve(
+/// What the server Agent keeps in step on the nodes: the reservation taint
+/// or the gateway label.
+#[derive(Clone, Copy)]
+enum NodeMark {
+    Reservation,
+    Gateway,
+}
+
+impl NodeMark {
+    fn present(self, node: &super::kubernetes::Node) -> bool {
+        match self {
+            Self::Reservation => node.reserved,
+            Self::Gateway => node.gateway,
+        }
+    }
+
+    fn record(self, node: &mut super::kubernetes::Node, set: bool) {
+        match self {
+            Self::Reservation => node.reserved = set,
+            Self::Gateway => node.gateway = set,
+        }
+    }
+
+    fn args(self, change: &reservation::Change) -> Vec<String> {
+        match self {
+            Self::Reservation => reservation::command_args(change),
+            Self::Gateway => reservation::label_args(change),
+        }
+    }
+
+    fn changes(
+        self,
+        wanted: &[(std::net::Ipv4Addr, bool)],
+        observed: &[(String, Option<std::net::Ipv4Addr>, bool)],
+    ) -> Vec<reservation::Change> {
+        match self {
+            Self::Reservation => reservation::changes(wanted, observed),
+            Self::Gateway => reservation::label_changes(wanted, observed),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Reservation => "reservation",
+            Self::Gateway => "gateway label",
+        }
+    }
+}
+
+fn converge_nodes(
     address: std::net::Ipv4Addr,
     wanted: &[(std::net::Ipv4Addr, bool)],
     nodes: &mut [super::kubernetes::Node],
+    mark: NodeMark,
 ) {
     let observed = nodes
         .iter()
-        .map(|node| (node.name.clone(), node.address, node.reserved))
+        .map(|node| (node.name.clone(), node.address, mark.present(node)))
         .collect::<Vec<_>>();
-    for change in reservation::changes(wanted, &observed) {
-        let args = reservation::command_args(&change);
+    for change in mark.changes(wanted, &observed) {
+        let args = mark.args(&change);
         let args = args.iter().map(String::as_str).collect::<Vec<_>>();
         match super::kubernetes::kubectl(address, &args).output() {
             Ok(output) if output.status.success() => {
                 if let Some(node) = nodes.iter_mut().find(|node| node.name == change.node) {
-                    node.reserved = change.reserve;
+                    mark.record(node, change.set);
                 }
             }
             Ok(output) => eprintln!(
-                "K3s Agent could not update the reservation of node {}: {}",
+                "K3s Agent could not update the {} of node {}: {}",
+                mark.name(),
                 change.node,
                 String::from_utf8_lossy(&output.stderr).trim()
             ),
             Err(error) => eprintln!(
-                "K3s Agent could not update the reservation of node {}: {error}",
+                "K3s Agent could not update the {} of node {}: {error}",
+                mark.name(),
                 change.node
             ),
         }
@@ -485,6 +578,30 @@ mod tests {
             "allow_empty_dir": false
         }))?);
         assert!(!converges(&retiring, true));
+        Ok(())
+    }
+
+    #[test]
+    fn gateway_labels_converge_only_when_the_list_was_computed() -> Result<()> {
+        // A server queued, provisioning or failed gets no list: no label is
+        // touched, even though the field is empty.
+        let mut provisioning = installed_job()?;
+        provisioning.installed = false;
+        assert!(wanted_gateways(provisioning.installed, &provisioning.gateways).is_none());
+
+        // An installed cluster without any gateway strips every label.
+        let installed = installed_job()?;
+        assert_eq!(
+            wanted_gateways(installed.installed, &installed.gateways),
+            Some(&[][..])
+        );
+        let wanted = wanted_gateways(installed.installed, &installed.gateways).unwrap_or_default();
+        let observed = [(
+            "agent".to_owned(),
+            Some(std::net::Ipv4Addr::new(10, 77, 0, 2)),
+            true,
+        )];
+        assert_eq!(reservation::label_changes(wanted, &observed).len(), 1);
         Ok(())
     }
 }

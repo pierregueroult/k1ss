@@ -104,6 +104,9 @@ pub(super) struct Job {
     pub(super) deployment: Option<crate::applications::deployment::Job>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) reservations: Vec<(Ipv4Addr, bool)>,
+    /// Whether each installed member carries the gateway label.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) gateways: Vec<(Ipv4Addr, bool)>,
     /// Filled in by the transport, so that nodes installed before the
     /// registry existed converge too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +114,9 @@ pub(super) struct Job {
     /// Filled in by the transport for the server Agent of an installed cluster.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) builder: Option<crate::builds::builder::Job>,
+    /// Filled in by the transport for the server Agent of an installed cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) exposure: Option<crate::exposure::system::Job>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,6 +142,8 @@ pub(super) struct Report {
     pub(super) ready_addresses: Option<Vec<Ipv4Addr>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) builder: Option<crate::builds::builder::Observed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) exposure: Option<crate::exposure::system::Observed>,
 }
 
 #[derive(FromQueryResult)]
@@ -428,8 +436,10 @@ pub(super) async fn poll(
             deletion: Some(mode),
             deployment: None,
             reservations: Vec::new(),
+            gateways: Vec::new(),
             registry: None,
             builder: None,
+            exposure: None,
         }));
     }
     let mut phase = row.phase.as_str();
@@ -535,10 +545,14 @@ pub(super) async fn poll(
     } else {
         None
     };
-    let reservations = if is_server && phase == "installed" {
-        super::reservation::plan(&super::reservation::load(&transaction, row.cluster_id).await?)
+    let (reservations, gateways) = if is_server && phase == "installed" {
+        let members = super::reservation::load(&transaction, row.cluster_id).await?;
+        (
+            super::reservation::plan(&members),
+            super::reservation::gateways(&members),
+        )
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let retirement = super::retirement::reconcile(
         &transaction,
@@ -567,8 +581,10 @@ pub(super) async fn poll(
         deletion: None,
         deployment,
         reservations,
+        gateways,
         registry: None,
         builder: None,
+        exposure: None,
     }))
 }
 
@@ -705,6 +721,7 @@ mod tests {
                 deleted: None,
                 deployment: None,
                 builder: None,
+                exposure: None,
                 ready_addresses: Some(vec![address_for_slot(1)]),
             }),
         )
@@ -733,6 +750,7 @@ mod tests {
                 deleted: None,
                 deployment: None,
                 builder: None,
+                exposure: None,
                 ready_addresses: None,
             }),
         )
@@ -792,6 +810,7 @@ mod tests {
             deleted,
             deployment: None,
             builder: None,
+            exposure: None,
         };
         poll(&database, 2, Some(report(true, None))).await?;
         let transaction = database.begin().await?;
@@ -890,11 +909,15 @@ mod tests {
             deleted: None,
             deployment: None,
             builder: None,
+            exposure: None,
             ready_addresses: None,
         };
 
         let job = poll(&database, 1, None).await?.expect("server job");
         assert!(job.reservations.is_empty());
+        // Not installed yet: the gateway list is not computed, and the Agent
+        // reads `installed` to leave the live labels alone.
+        assert!(!job.installed && job.gateways.is_empty());
         let job = poll(&database, 1, Some(report()))
             .await?
             .expect("server job");
@@ -936,6 +959,11 @@ mod tests {
             job.reservations,
             vec![(address_for_slot(1), false), (address_for_slot(2), false)]
         );
+        // The gateway is labelled even though nothing is reserved.
+        assert_eq!(
+            job.gateways,
+            vec![(address_for_slot(1), false), (address_for_slot(2), true)]
+        );
         let json = serde_json::to_value(&overview(&database, true, None).await?)?;
         assert_eq!(
             json["clusters"][0]["reservation"],
@@ -944,8 +972,9 @@ mod tests {
         let job = poll(&database, 2, Some(report()))
             .await?
             .expect("worker job");
-        assert!(job.reservations.is_empty());
+        assert!(job.reservations.is_empty() && job.gateways.is_empty());
         assert!(!serde_json::to_string(&job)?.contains("reservations"));
+        assert!(!serde_json::to_string(&job)?.contains("gateways"));
         database.close().await?;
         Ok(())
     }

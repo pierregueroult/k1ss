@@ -9,6 +9,8 @@ pub(crate) mod domains;
     expect(dead_code, reason = "the route handlers validate hostnames and paths")
 )]
 pub(crate) mod names;
+pub(crate) mod system;
+pub(crate) mod traefik;
 
 /// Router extension present when the lab setting `[exposure]
 /// private_addresses` is on: private addresses are then accepted as public

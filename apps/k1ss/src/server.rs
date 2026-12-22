@@ -162,6 +162,7 @@ pub(crate) async fn run(
                     broker,
                     observations,
                     builders,
+                    crate::exposure::system::Applies::default(),
                 )));
             }
             Err(error) => eprintln!("Cluster provisioning is unavailable: {error:#}"),

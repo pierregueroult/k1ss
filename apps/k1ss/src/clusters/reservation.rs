@@ -9,6 +9,10 @@ use crate::network::address_for_slot;
 pub(crate) const TAINT: &str = "k1ss.dev/reserved=true:NoSchedule";
 pub(crate) const TAINT_KEY: &str = "k1ss.dev/reserved";
 pub(crate) const TAINT_EFFECT: &str = "NoSchedule";
+/// The label Traefik selects its nodes with, on every node that has the
+/// `gateway` role.
+pub(crate) const GATEWAY_LABEL_KEY: &str = "k1ss.dev/gateway";
+pub(crate) const GATEWAY_LABEL_VALUE: &str = "true";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Member {
@@ -34,6 +38,15 @@ pub(crate) fn plan(members: &[Member]) -> Vec<(Ipv4Addr, bool)> {
     members
         .iter()
         .map(|member| (member.address, worker_exists && member.candidate()))
+        .collect()
+}
+
+/// Whether each member must carry the gateway label: whenever it has the
+/// `gateway` role, reserved or not.
+pub(crate) fn gateways(members: &[Member]) -> Vec<(Ipv4Addr, bool)> {
+    members
+        .iter()
+        .map(|member| (member.address, member.gateway))
         .collect()
 }
 
@@ -84,32 +97,56 @@ pub(crate) async fn load(db: &impl ConnectionTrait, cluster: Uuid) -> Result<Vec
         .collect()
 }
 
+/// A node whose taint or label must be set (`set`) or removed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Change {
     pub(crate) node: String,
-    pub(crate) reserve: bool,
+    pub(crate) set: bool,
 }
 
+/// The changes that bring the `observed` nodes, as (name, address, carries
+/// the taint or label), to the `wanted` state. Unknown nodes are left alone.
 pub(crate) fn changes(
     wanted: &[(Ipv4Addr, bool)],
     observed: &[(String, Option<Ipv4Addr>, bool)],
 ) -> Vec<Change> {
     observed
         .iter()
-        .filter_map(|(node, address, reserved)| {
-            let (_, reserve) = wanted
+        .filter_map(|(node, address, present)| {
+            let (_, set) = wanted
                 .iter()
                 .find(|(candidate, _)| Some(*candidate) == *address)?;
-            (reserve != reserved).then(|| Change {
+            (set != present).then(|| Change {
                 node: node.clone(),
-                reserve: *reserve,
+                set: *set,
+            })
+        })
+        .collect()
+}
+
+/// Like [`changes`], but a node that is not wanted, such as a revoked
+/// machine still in Kubernetes, loses the gateway label: the label is owned
+/// by k1ss, unlike the nodes the taint leaves alone.
+pub(crate) fn label_changes(
+    wanted: &[(Ipv4Addr, bool)],
+    observed: &[(String, Option<Ipv4Addr>, bool)],
+) -> Vec<Change> {
+    observed
+        .iter()
+        .filter_map(|(node, address, present)| {
+            let set = wanted
+                .iter()
+                .any(|(candidate, set)| Some(*candidate) == *address && *set);
+            (set != *present).then(|| Change {
+                node: node.clone(),
+                set,
             })
         })
         .collect()
 }
 
 pub(crate) fn command_args(change: &Change) -> Vec<String> {
-    if change.reserve {
+    if change.set {
         vec![
             "taint".to_owned(),
             "nodes".to_owned(),
@@ -125,6 +162,24 @@ pub(crate) fn command_args(change: &Change) -> Vec<String> {
             format!("{TAINT_KEY}:{TAINT_EFFECT}-"),
         ]
     }
+}
+
+pub(crate) fn label_args(change: &Change) -> Vec<String> {
+    let label = if change.set {
+        format!("{GATEWAY_LABEL_KEY}={GATEWAY_LABEL_VALUE}")
+    } else {
+        format!("{GATEWAY_LABEL_KEY}-")
+    };
+    let mut args = vec![
+        "label".to_owned(),
+        "nodes".to_owned(),
+        change.node.clone(),
+        label,
+    ];
+    if change.set {
+        args.push("--overwrite".to_owned());
+    }
+    args
 }
 
 #[cfg(test)]
@@ -276,7 +331,7 @@ pub(super) mod tests {
             changes(&wanted, &observed),
             vec![Change {
                 node: "worker".to_owned(),
-                reserve: false
+                set: false
             }]
         );
         let observed = [("controller".to_owned(), Some(address_for_slot(1)), false)];
@@ -284,7 +339,7 @@ pub(super) mod tests {
             changes(&wanted, &observed),
             vec![Change {
                 node: "controller".to_owned(),
-                reserve: true
+                set: true
             }]
         );
     }
@@ -293,7 +348,7 @@ pub(super) mod tests {
     fn taint_effect_is_no_schedule_and_release_targets_our_key_only() {
         let reserve = command_args(&Change {
             node: "controller".to_owned(),
-            reserve: true,
+            set: true,
         });
         assert_eq!(
             reserve,
@@ -308,7 +363,7 @@ pub(super) mod tests {
         assert!(reserve.iter().all(|arg| !arg.contains("NoExecute")));
         let release = command_args(&Change {
             node: "controller".to_owned(),
-            reserve: false,
+            set: false,
         });
         assert_eq!(
             release,
@@ -320,6 +375,87 @@ pub(super) mod tests {
             ]
         );
         assert!(release[3].starts_with(&format!("{TAINT_KEY}:")));
+    }
+
+    #[test]
+    fn gateway_label_follows_the_role_whatever_the_reservation() {
+        // No worker: nothing is reserved, the gateway is still labelled.
+        let members = [member(1, true, false), member(2, false, true)];
+        assert!(plan(&members).iter().all(|(_, reserved)| !reserved));
+        let wanted = gateways(&members);
+        assert_eq!(
+            wanted,
+            vec![(address_for_slot(1), false), (address_for_slot(2), true)]
+        );
+        let observed = [
+            ("controller".to_owned(), Some(address_for_slot(1)), false),
+            ("agent".to_owned(), Some(address_for_slot(2)), false),
+        ];
+        let label = label_changes(&wanted, &observed);
+        assert_eq!(
+            label,
+            vec![Change {
+                node: "agent".to_owned(),
+                set: true
+            }]
+        );
+        assert_eq!(
+            label_args(&label[0]),
+            [
+                "label",
+                "nodes",
+                "agent",
+                "k1ss.dev/gateway=true",
+                "--overwrite"
+            ]
+        );
+
+        // The role goes away: the label is removed, and only ours.
+        let wanted = gateways(&[member(1, true, false), member(2, false, false)]);
+        let observed = [
+            ("controller".to_owned(), Some(address_for_slot(1)), false),
+            ("agent".to_owned(), Some(address_for_slot(2)), true),
+        ];
+        let unlabel = label_changes(&wanted, &observed);
+        assert_eq!(
+            unlabel,
+            vec![Change {
+                node: "agent".to_owned(),
+                set: false
+            }]
+        );
+        assert_eq!(
+            label_args(&unlabel[0]),
+            ["label", "nodes", "agent", "k1ss.dev/gateway-"]
+        );
+    }
+
+    #[test]
+    fn an_unwanted_node_loses_the_gateway_label() {
+        // A revoked gateway is no longer a member: `load` leaves it out.
+        let wanted = gateways(&[member(1, true, false)]);
+        let observed = [
+            ("controller".to_owned(), Some(address_for_slot(1)), false),
+            ("revoked".to_owned(), Some(address_for_slot(2)), true),
+            ("unaddressed".to_owned(), None, true),
+            ("plain".to_owned(), Some(address_for_slot(3)), false),
+        ];
+        assert_eq!(
+            label_changes(&wanted, &observed),
+            vec![
+                Change {
+                    node: "revoked".to_owned(),
+                    set: false
+                },
+                Change {
+                    node: "unaddressed".to_owned(),
+                    set: false
+                },
+            ]
+        );
+        // The reservation taint keeps leaving unknown nodes alone.
+        let reserved = [("revoked".to_owned(), Some(address_for_slot(2)), true)];
+        assert!(changes(&[(address_for_slot(1), true)], &reserved).is_empty());
     }
 
     #[tokio::test]
