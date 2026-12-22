@@ -9,6 +9,7 @@ pub(crate) mod application_secret;
 pub(crate) mod build_settings;
 pub(crate) mod cluster;
 pub(crate) mod cluster_node;
+pub(crate) mod domain;
 #[expect(dead_code)]
 pub(crate) mod fleet;
 pub(crate) mod metric_sample;

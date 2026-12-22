@@ -22,7 +22,10 @@ use crate::{
         site,
     },
     exposure::PrivateAddresses,
-    network::{address_for_slot, public::accepts},
+    network::{
+        address_for_slot,
+        public::{AddressSource, accepts, effective_address},
+    },
 };
 
 #[derive(FromQueryResult)]
@@ -42,36 +45,18 @@ struct NodeRow {
     application_placement: ApplicationPlacement,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum AddressSource {
-    Observed,
-    Override,
-}
-
 #[derive(Debug, Serialize)]
 pub(super) struct PublicAddress<T> {
     address: T,
     source: AddressSource,
 }
 
-/// The override wins over the observed address; unparsable stored values are ignored.
 fn public_address<T: std::str::FromStr>(
     observed: Option<String>,
     overridden: Option<String>,
 ) -> Option<PublicAddress<T>> {
-    let parse = |value: Option<String>| value.and_then(|value| value.parse().ok());
-    parse(overridden)
-        .map(|address| PublicAddress {
-            address,
-            source: AddressSource::Override,
-        })
-        .or_else(|| {
-            parse(observed).map(|address| PublicAddress {
-                address,
-                source: AddressSource::Observed,
-            })
-        })
+    effective_address(observed, overridden)
+        .map(|(address, source)| PublicAddress { address, source })
 }
 
 #[derive(Serialize)]

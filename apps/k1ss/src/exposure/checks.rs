@@ -1,0 +1,344 @@
+//! DNS checks of the domains: every 10 minutes, at creation and on demand.
+
+use std::time::{Duration, SystemTime};
+
+use anyhow::Result;
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::Set, DatabaseConnection, EntityTrait, IntoActiveModel,
+    QueryOrder, prelude::DateTimeUtc,
+};
+use tokio::{task::JoinHandle, time::MissedTickBehavior};
+use uuid::Uuid;
+
+use super::{
+    dns::{Lookup, Resolver, Verdict, judge},
+    domains,
+};
+use crate::database::entity::domain::{self, DomainStatus};
+
+const PERIOD: Duration = Duration::from_secs(10 * 60);
+
+/// Checks every domain now, then every 10 minutes.
+pub(crate) fn spawn(database: DatabaseConnection, resolver: Resolver) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(PERIOD);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            if let Err(error) = run_once(&database, &resolver).await {
+                eprintln!("Failed to check the domains: {error:#}");
+            }
+        }
+    })
+}
+
+/// Checks every domain one after the other; a failure on one does not stop
+/// the others.
+pub(crate) async fn run_once(database: &DatabaseConnection, resolver: &impl Lookup) -> Result<()> {
+    let all = domain::Entity::find()
+        .order_by_asc(domain::Column::Name)
+        .all(database)
+        .await?;
+    for domain in all {
+        let name = domain.name.clone();
+        if let Err(error) = check(database, resolver, domain).await {
+            eprintln!("Failed to check the domain {name}: {error:#}");
+        }
+    }
+    Ok(())
+}
+
+/// Checks one domain and returns it as saved, or `None` when it does not
+/// exist.
+pub(crate) async fn check_domain(
+    database: &DatabaseConnection,
+    resolver: &impl Lookup,
+    id: Uuid,
+) -> Result<Option<domain::Model>> {
+    match domain::Entity::find_by_id(id).one(database).await? {
+        Some(domain) => check(database, resolver, domain).await,
+        None => Ok(None),
+    }
+}
+
+enum Outcome {
+    Judged(Verdict),
+    /// The resolver failed (SERVFAIL, timeout, network): not a verdict.
+    Failed(String),
+}
+
+/// Resolves outside any transaction, then saves the outcome on the domain as
+/// it is now, unless it was deleted meanwhile.
+async fn check(
+    database: &DatabaseConnection,
+    resolver: &impl Lookup,
+    domain: domain::Model,
+) -> Result<Option<domain::Model>> {
+    let expected = domains::expected_addresses(database, domain.cluster_id).await?;
+    let outcome = if expected.ipv4.is_empty() && expected.ipv6.is_empty() {
+        Outcome::Judged(Verdict::NoPublicEntry)
+    } else {
+        match resolver.lookup(&domains::check_name(&domain.name)).await {
+            Ok(found) => Outcome::Judged(judge(&found, &expected)),
+            Err(error) => Outcome::Failed(format!("{error:#}")),
+        }
+    };
+
+    let transaction = crate::database::begin_write(database).await?;
+    let Some(current) = domain::Entity::find_by_id(domain.id)
+        .one(&transaction)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let (status, message) = match outcome {
+        Outcome::Judged(verdict) => judged(&current.name, verdict),
+        Outcome::Failed(_) if current.status == DomainStatus::Verified => {
+            (DomainStatus::Verified, current.message.clone())
+        }
+        Outcome::Failed(reason) => (
+            current.status.clone(),
+            Some(format!("DNS check failed: {reason}")),
+        ),
+    };
+    let mut model = current.into_active_model();
+    model.status = Set(status);
+    model.message = Set(message);
+    model.checked_at = Set(Some(DateTimeUtc::from(SystemTime::now())));
+    let saved = model.update(&transaction).await?;
+    transaction.commit().await?;
+    Ok(Some(saved))
+}
+
+fn judged(name: &str, verdict: Verdict) -> (DomainStatus, Option<String>) {
+    let message = match verdict {
+        Verdict::Verified => return (DomainStatus::Verified, None),
+        Verdict::Missing => format!("No address found for {}", domains::check_name(name)),
+        Verdict::Unexpected(addresses) => format!(
+            "{} is not a public entry of this cluster",
+            addresses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Verdict::NoPublicEntry => "This cluster has no public entry".to_owned(),
+    };
+    (DomainStatus::Error, Some(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    use super::*;
+    use crate::{
+        database,
+        exposure::{
+            dns::Addresses,
+            domains::tests::{insert_cluster, insert_node},
+        },
+    };
+
+    /// Answers every lookup with the configured addresses, or fails with the
+    /// configured reason, and records the names asked for.
+    #[derive(Default)]
+    struct FakeResolver {
+        answer: Mutex<Option<Result<Addresses, String>>>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl FakeResolver {
+        fn answer(&self, answer: Result<&[&str], &str>) {
+            let answer = answer
+                .map(|ips| Addresses {
+                    ipv4: ips.iter().filter_map(|ip| ip.parse().ok()).collect(),
+                    ipv6: ips.iter().filter_map(|ip| ip.parse().ok()).collect(),
+                })
+                .map_err(str::to_owned);
+            *self.answer.lock().unwrap() = Some(answer);
+        }
+    }
+
+    impl Lookup for FakeResolver {
+        async fn lookup(&self, name: &str) -> Result<Addresses> {
+            self.asked.lock().unwrap().push(name.to_owned());
+            self.answer
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("an answer is configured")
+                .map_err(anyhow::Error::msg)
+        }
+    }
+
+    async fn insert_domain(
+        database: &DatabaseConnection,
+        name: &str,
+        cluster: Uuid,
+    ) -> Result<Uuid> {
+        let id = Uuid::new_v4();
+        domain::ActiveModel {
+            id: Set(id),
+            name: Set(name.to_owned()),
+            cluster_id: Set(cluster),
+            status: Set(DomainStatus::Pending),
+            message: Set(None),
+            checked_at: Set(None),
+            created_at: Set(DateTimeUtc::from(SystemTime::now())),
+        }
+        .insert(database)
+        .await?;
+        Ok(id)
+    }
+
+    async fn state(
+        database: &DatabaseConnection,
+        id: Uuid,
+    ) -> Result<(DomainStatus, Option<String>)> {
+        let domain = domain::Entity::find_by_id(id)
+            .one(database)
+            .await?
+            .expect("domain exists");
+        Ok((domain.status, domain.message))
+    }
+
+    async fn age_the_check(database: &DatabaseConnection, id: Uuid) -> Result<()> {
+        database
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "UPDATE domains SET checked_at = '2000-01-01T00:00:00Z' WHERE id = ?",
+                [id.into()],
+            ))
+            .await?;
+        Ok(())
+    }
+
+    async fn checked_at(database: &DatabaseConnection, id: Uuid) -> Result<DateTimeUtc> {
+        Ok(domain::Entity::find_by_id(id)
+            .one(database)
+            .await?
+            .and_then(|domain| domain.checked_at)
+            .expect("checked"))
+    }
+
+    #[tokio::test]
+    async fn run_once_judges_the_check_name_against_the_gateways() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = database::open(&directory.path().join("k1ss.db")).await?;
+        let cluster = insert_cluster(&database).await?;
+        insert_node(&database, cluster, true, Some("203.0.113.10"), None).await?;
+        let domain = insert_domain(&database, "hotel-vaulnaire.example", cluster).await?;
+        let resolver = FakeResolver::default();
+
+        resolver.answer(Ok(&["203.0.113.10"]));
+        run_once(&database, &resolver).await?;
+        assert_eq!(
+            state(&database, domain).await?,
+            (DomainStatus::Verified, None)
+        );
+        assert_eq!(
+            *resolver.asked.lock().unwrap(),
+            ["k1ss-check.hotel-vaulnaire.example"]
+        );
+
+        resolver.answer(Ok(&["203.0.113.10", "198.51.100.7"]));
+        run_once(&database, &resolver).await?;
+        assert_eq!(
+            state(&database, domain).await?,
+            (
+                DomainStatus::Error,
+                Some("198.51.100.7 is not a public entry of this cluster".to_owned())
+            )
+        );
+
+        resolver.answer(Ok(&[]));
+        run_once(&database, &resolver).await?;
+        assert_eq!(
+            state(&database, domain).await?,
+            (
+                DomainStatus::Error,
+                Some("No address found for k1ss-check.hotel-vaulnaire.example".to_owned())
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_resolver_failure_is_not_a_verdict() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = database::open(&directory.path().join("k1ss.db")).await?;
+        let cluster = insert_cluster(&database).await?;
+        insert_node(&database, cluster, true, Some("203.0.113.10"), None).await?;
+        let domain = insert_domain(&database, "hotel-vaulnaire.example", cluster).await?;
+        let resolver = FakeResolver::default();
+
+        resolver.answer(Err("SERVFAIL"));
+        let saved = check_domain(&database, &resolver, domain)
+            .await?
+            .expect("domain exists");
+        assert_eq!(
+            (saved.status, saved.message),
+            (
+                DomainStatus::Pending,
+                Some("DNS check failed: SERVFAIL".to_owned())
+            )
+        );
+        assert!(saved.checked_at.is_some());
+
+        resolver.answer(Ok(&["203.0.113.10"]));
+        check_domain(&database, &resolver, domain).await?;
+        age_the_check(&database, domain).await?;
+        let before = checked_at(&database, domain).await?;
+        resolver.answer(Err("timed out"));
+        check_domain(&database, &resolver, domain).await?;
+        assert_eq!(
+            state(&database, domain).await?,
+            (DomainStatus::Verified, None)
+        );
+        assert!(checked_at(&database, domain).await? > before);
+
+        resolver.answer(Ok(&["198.51.100.7"]));
+        check_domain(&database, &resolver, domain).await?;
+        resolver.answer(Err("SERVFAIL"));
+        check_domain(&database, &resolver, domain).await?;
+        assert_eq!(
+            state(&database, domain).await?,
+            (
+                DomainStatus::Error,
+                Some("DNS check failed: SERVFAIL".to_owned())
+            )
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cluster_without_gateway_has_no_public_entry() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = database::open(&directory.path().join("k1ss.db")).await?;
+        let cluster = insert_cluster(&database).await?;
+        insert_node(&database, cluster, false, Some("203.0.113.10"), None).await?;
+        let domain = insert_domain(&database, "auberge-de-marnegrise.example", cluster).await?;
+        let resolver = FakeResolver::default();
+
+        let saved = check_domain(&database, &resolver, domain)
+            .await?
+            .expect("domain exists");
+        assert_eq!(
+            (saved.status, saved.message),
+            (
+                DomainStatus::Error,
+                Some("This cluster has no public entry".to_owned())
+            )
+        );
+        assert!(resolver.asked.lock().unwrap().is_empty());
+        assert!(
+            check_domain(&database, &resolver, Uuid::new_v4())
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+}

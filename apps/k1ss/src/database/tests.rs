@@ -130,7 +130,7 @@ async fn auth_migration_upgrades_and_rolls_back_an_existing_database() -> Result
         assert!(error.to_string().contains("constraint failed"), "{error}");
     }
 
-    Migrator::down(&database, Some(25)).await?;
+    Migrator::down(&database, Some(26)).await?;
     let settings: i64 = sqlx::query_scalar("SELECT count(*) FROM settings")
         .fetch_one(pool)
         .await?;
@@ -289,7 +289,7 @@ async fn role_migration_keeps_legacy_assignments_and_upgrades_controllers() -> R
             .await?;
     assert_eq!(legacy, ["control_plane", "worker"]);
 
-    Migrator::down(&database, Some(21)).await?;
+    Migrator::down(&database, Some(22)).await?;
     let restored: Vec<String> = sqlx::query_scalar("SELECT role FROM node_roles ORDER BY role")
         .fetch_all(pool)
         .await?;
@@ -349,11 +349,83 @@ async fn build_migrations_keep_existing_builds_and_seed_the_settings() -> Result
         .expect_err("concurrency above 8 must be refused");
     assert!(error.to_string().contains("constraint failed"), "{error}");
 
-    Migrator::down(&database, Some(2)).await?;
+    Migrator::down(&database, Some(3)).await?;
     let phase: String = sqlx::query_scalar("SELECT phase FROM application_builds WHERE id = 'old'")
         .fetch_one(pool)
         .await?;
     assert_eq!(phase, "failed");
+    database.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn domain_migration_upgrades_a_database_from_before_the_domains() -> Result<()> {
+    use crate::database::migration::Migrator;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("k1ss.db");
+    let existing = Database::connect(format!("sqlite://{}?mode=rwc", path.display())).await?;
+    Migrator::up(&existing, Some(27)).await?;
+    existing
+        .execute_unprepared(
+            "INSERT INTO clusters (id, name, network_slot, version, created_at)
+             VALUES (x'00000000000000000000000000000001', 'vaulnaire', 0, 'v1.35.11+k3s1',
+                CURRENT_TIMESTAMP);",
+        )
+        .await?;
+    existing.close().await?;
+
+    let database = open(&path).await?;
+    let pool = database.get_sqlite_connection_pool();
+    sqlx::query(
+        "INSERT INTO domains (id, name, cluster_id, created_at)
+         VALUES (x'00000000000000000000000000000002', 'hotel-vaulnaire.example',
+            x'00000000000000000000000000000001', CURRENT_TIMESTAMP)",
+    )
+    .execute(pool)
+    .await?;
+    let status: String = sqlx::query_scalar("SELECT status FROM domains")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(status, "pending");
+    for statement in [
+        // The name is unique.
+        "INSERT INTO domains (id, name, cluster_id, created_at)
+         VALUES (randomblob(16), 'hotel-vaulnaire.example', x'00000000000000000000000000000001',
+            CURRENT_TIMESTAMP)",
+        // The name is lowercase.
+        "INSERT INTO domains (id, name, cluster_id, created_at)
+         VALUES (randomblob(16), 'Auberge.example', x'00000000000000000000000000000001',
+            CURRENT_TIMESTAMP)",
+        "INSERT INTO domains (id, name, cluster_id, status, created_at)
+         VALUES (randomblob(16), 'auberge.example', x'00000000000000000000000000000001',
+            'unknown', CURRENT_TIMESTAMP)",
+        "INSERT INTO domains (id, name, cluster_id, created_at)
+         VALUES (randomblob(16), 'auberge.example', randomblob(16), CURRENT_TIMESTAMP)",
+        "INSERT INTO domains (id, name, cluster_id, created_at)
+         VALUES (x'01', 'auberge.example', x'00000000000000000000000000000001', CURRENT_TIMESTAMP)",
+    ] {
+        let error = sqlx::query(statement)
+            .execute(pool)
+            .await
+            .expect_err("Expected a domain constraint violation");
+        assert!(error.to_string().contains("constraint failed"), "{error}");
+    }
+    sqlx::query("DELETE FROM clusters WHERE id = x'00000000000000000000000000000001'")
+        .execute(pool)
+        .await?;
+    let domains: i64 = sqlx::query_scalar("SELECT count(*) FROM domains")
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(domains, 0);
+
+    Migrator::down(&database, Some(1)).await?;
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'domains'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(tables, 0);
     database.close().await?;
     Ok(())
 }

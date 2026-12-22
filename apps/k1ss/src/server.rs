@@ -102,6 +102,20 @@ pub(crate) async fn run(
     if exposure.private_addresses {
         routers = routers.extension(crate::exposure::PrivateAddresses);
     }
+    if let Some(config) = tls {
+        routers = routers.extension(crate::exposure::ControllerDomain(config.domain.clone()));
+    }
+    // One resolver serves the periodic checks and the checks on demand.
+    let domain_checks = match crate::exposure::dns::Resolver::new(exposure.nameserver) {
+        Ok(resolver) => {
+            routers = routers.extension(resolver.clone());
+            Some(crate::exposure::checks::spawn(database.clone(), resolver))
+        }
+        Err(error) => {
+            eprintln!("Domain checks are unavailable: {error:#}");
+            None
+        }
+    };
     let mut metrics = None;
     let mut clusters = None;
     let mut build_material = None;
@@ -195,6 +209,10 @@ pub(crate) async fn run(
         }
     };
     serve(listener, secure, routers, shutdown).await?;
+    if let Some(domain_checks) = domain_checks {
+        domain_checks.abort();
+        let _ = domain_checks.await;
+    }
     if let Some(clusters) = clusters {
         clusters.abort();
         let _ = clusters.await;

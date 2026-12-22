@@ -1,6 +1,26 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement};
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum AddressSource {
+    Observed,
+    Override,
+}
+
+/// The public address of a machine: the override wins over the observed
+/// address; unparsable stored values are ignored.
+pub(crate) fn effective_address<T: std::str::FromStr>(
+    observed: Option<String>,
+    overridden: Option<String>,
+) -> Option<(T, AddressSource)> {
+    let parse = |value: Option<String>| value.and_then(|value| value.parse().ok());
+    parse(overridden)
+        .map(|address| (address, AddressSource::Override))
+        .or_else(|| parse(observed).map(|address| (address, AddressSource::Observed)))
+}
 
 pub(crate) fn is_public(ip: IpAddr) -> bool {
     match ip.to_canonical() {

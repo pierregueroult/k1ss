@@ -1,14 +1,12 @@
 //! Public exposure of the applications: domains, route names and the DNS
 //! checks that prove a name points at the cluster's public entries.
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the domain checks call the resolver")
-)]
+pub(crate) mod checks;
 pub(crate) mod dns;
+pub(crate) mod domains;
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the domain and route handlers validate names")
+    expect(dead_code, reason = "the route handlers validate hostnames and paths")
 )]
 pub(crate) mod names;
 
@@ -17,3 +15,8 @@ pub(crate) mod names;
 /// machine addresses.
 #[derive(Clone, Copy)]
 pub(crate) struct PrivateAddresses;
+
+/// Router extension holding the controller's own HTTPS domain, `[server.tls]
+/// domain`, when one is configured: no domain or route may take it.
+#[derive(Clone)]
+pub(crate) struct ControllerDomain(pub(crate) String);

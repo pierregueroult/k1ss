@@ -2,6 +2,7 @@ mod applications;
 mod auth;
 mod builds;
 mod clusters;
+mod domains;
 mod fleet;
 mod monitoring;
 mod repositories;
@@ -31,6 +32,7 @@ pub(super) fn routes(
         .nest("/applications", applications::routes(auth_state.clone()))
         .nest("/builds", builds::routes(auth_state.clone()))
         .nest("/clusters", clusters::routes(auth_state.clone()))
+        .nest("/domains", domains::routes(auth_state.clone()))
         .nest("/fleet", fleet::routes(auth_state.clone()))
         .nest("/monitoring", monitoring::routes(auth_state.clone()))
         .nest("/repositories", repositories::routes(auth_state, store))

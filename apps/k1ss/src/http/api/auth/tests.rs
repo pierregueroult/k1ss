@@ -1120,3 +1120,199 @@ async fn member_cannot_change_build_settings() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn domains_are_read_by_members_and_written_by_admins() -> Result<()> {
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    use crate::exposure::{
+        ControllerDomain,
+        dns::Resolver,
+        domains::tests::{insert_cluster, insert_node},
+    };
+
+    let directory = tempfile::tempdir()?;
+    let (database, router) = owner_router(&directory).await?;
+    let (owner, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let member = member_cookie(&router, &owner).await?;
+    let without_resolver = router.clone();
+    // A cluster without gateway is judged without any lookup, so this name
+    // server is never asked.
+    let router = router
+        .layer(axum::Extension(ControllerDomain(
+            "dash.hotel-vaulnaire.example".to_owned(),
+        )))
+        .layer(axum::Extension(Resolver::new(Some(
+            "127.0.0.1:9".parse()?,
+        ))?));
+    let cluster = insert_cluster(&database).await?;
+    let create = |name: &str, cluster: uuid::Uuid| json!({"name": name, "clusterId": cluster});
+
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        "/api/domains",
+        Some(&member),
+        None,
+        Some(create("hotel-vaulnaire.example", cluster)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for (name, message) in [
+        (
+            "hotel_vaulnaire.example",
+            "Enter a domain such as example.com",
+        ),
+        (
+            "*.hotel-vaulnaire.example",
+            "Enter a domain such as example.com",
+        ),
+        (
+            "Dash.Hotel-Vaulnaire.example",
+            "This domain belongs to the controller",
+        ),
+    ] {
+        let (status, _, body) = send(
+            &router,
+            Method::POST,
+            "/api/domains",
+            Some(&owner),
+            None,
+            Some(create(name, cluster)),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{name}");
+        assert_eq!(body["message"], message);
+    }
+    let (status, _, body) = send(
+        &router,
+        Method::POST,
+        "/api/domains",
+        Some(&owner),
+        None,
+        Some(create("hotel-vaulnaire.example", uuid::Uuid::new_v4())),
+    )
+    .await?;
+    assert_eq!(
+        (status, body["message"].as_str()),
+        (StatusCode::NOT_FOUND, Some("Cluster not found"))
+    );
+    let (status, _, body) = send(
+        &router,
+        Method::POST,
+        "/api/domains",
+        Some(&owner),
+        None,
+        Some(json!({"name": "hotel-vaulnaire.example", "clusterId": cluster, "extra": 1})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, _, created) = send(
+        &router,
+        Method::POST,
+        "/api/domains",
+        Some(&owner),
+        None,
+        Some(create("Hotel-Vaulnaire.example", cluster)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().context("created id")?.to_owned();
+    let (status, _, body) = send(
+        &router,
+        Method::POST,
+        "/api/domains",
+        Some(&owner),
+        None,
+        Some(create("hotel-vaulnaire.EXAMPLE", cluster)),
+    )
+    .await?;
+    assert_eq!(
+        (status, body["message"].as_str()),
+        (StatusCode::CONFLICT, Some("This domain already exists"))
+    );
+
+    let check = format!("/api/domains/{id}/check");
+    let one = format!("/api/domains/{id}");
+    for (method, path) in [(Method::POST, &check), (Method::DELETE, &one)] {
+        let (status, _, _) = send(&router, method, path, Some(&member), None, None).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let (status, _, body) = send(
+        &without_resolver,
+        Method::POST,
+        &check,
+        Some(&owner),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let (status, _, checked) =
+        send(&router, Method::POST, &check, Some(&owner), None, None).await?;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["name"], "hotel-vaulnaire.example");
+    assert_eq!(checked["status"], "error");
+    assert_eq!(checked["message"], "This cluster has no public entry");
+    assert_eq!(checked["instructions"], json!([]));
+    assert!(checked["checkedAt"].is_string());
+
+    insert_node(&database, cluster, true, Some("203.0.113.10"), None).await?;
+    let (status, _, list) = send(
+        &router,
+        Method::GET,
+        "/api/domains",
+        Some(&member),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list[0]["id"], id.as_str());
+    assert_eq!(list[0]["clusterId"], cluster.to_string());
+    assert_eq!(
+        list[0]["instructions"],
+        json!([
+            {"name": "*.hotel-vaulnaire.example", "kind": "A", "value": "203.0.113.10", "optional": false},
+            {"name": "hotel-vaulnaire.example", "kind": "A", "value": "203.0.113.10", "optional": true},
+        ])
+    );
+    let (status, _, _) = send(&router, Method::GET, "/api/domains", None, None, None).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = send(&router, Method::DELETE, &one, Some(&owner), None, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    for (method, path) in [(Method::DELETE, &one), (Method::POST, &check)] {
+        let (status, _, _) = send(&router, method, path, Some(&owner), None, None).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    for index in 0..64 {
+        database
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "INSERT INTO domains (id, name, cluster_id, created_at)
+                 VALUES (randomblob(16), ?, ?, CURRENT_TIMESTAMP)",
+                [format!("site-{index}.example").into(), cluster.into()],
+            ))
+            .await?;
+    }
+    let (status, _, body) = send(
+        &router,
+        Method::POST,
+        "/api/domains",
+        Some(&owner),
+        None,
+        Some(create("auberge-de-marnegrise.example", cluster)),
+    )
+    .await?;
+    assert_eq!(
+        (status, body["message"].as_str()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("A fleet has at most 64 domains")
+        )
+    );
+    Ok(())
+}
