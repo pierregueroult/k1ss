@@ -74,9 +74,9 @@ pub(super) struct Variable {
     expect(dead_code, reason = "the build queue consumes build inputs")
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct BuildInput {
-    pub(super) name: String,
-    pub(super) kind: InputKind,
+pub(crate) struct BuildInput {
+    pub(crate) name: String,
+    pub(crate) kind: InputKind,
 }
 
 #[cfg_attr(
@@ -84,7 +84,7 @@ pub(super) struct BuildInput {
     expect(dead_code, reason = "the build queue consumes build inputs")
 )]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum InputKind {
+pub(crate) enum InputKind {
     Plain(String),
     Secret {
         id: Uuid,

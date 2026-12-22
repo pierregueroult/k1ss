@@ -1,13 +1,12 @@
 # Controller and dashboard
 
-| Workspace member         | Role                                                                   |
-| ------------------------ | ---------------------------------------------------------------------- |
-| `apps/k1ss`              | Rust CLI, Axum API, Tokio runtime, and Linux services                  |
-| `apps/k1ss-lab`          | Rust Lima orchestration, enrollment, and demo fixtures                 |
-| `apps/k1ss-dashboard`    | React dashboard, TanStack Router and Query, runtime payload validation |
-| `apps/k1ss-build-runner` | Rust HTTPS API in front of an isolated BuildKit daemon                 |
-| `packages/components`    | Shared components, inset sidebar, and Tabler icon exports              |
-| `configs`                | Shared frontend compiler and formatting configuration                  |
+| Workspace member      | Role                                                                   |
+| --------------------- | ---------------------------------------------------------------------- |
+| `apps/k1ss`           | Rust CLI, Axum API, Tokio runtime, and Linux services                  |
+| `apps/k1ss-lab`       | Rust Lima orchestration, enrollment, and demo fixtures                 |
+| `apps/k1ss-dashboard` | React dashboard, TanStack Router and Query, runtime payload validation |
+| `packages/components` | Shared components, inset sidebar, and Tabler icon exports              |
+| `configs`             | Shared frontend compiler and formatting configuration                  |
 
 Build the dashboard with `bun run --filter k1ss-dashboard build` before compiling the controller. The controller embeds the dashboard files. `apps/k1ss/build.rs` makes Cargo track the dashboard distribution directory so a rebuilt UI is picked up by subsequent builds.
 

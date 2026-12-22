@@ -7,7 +7,7 @@ pub(crate) mod observability;
 pub(crate) mod secrets;
 mod volumes;
 
-pub(crate) use configuration::Configuration;
+pub(crate) use configuration::{BuildInput, Configuration, InputKind};
 
 use std::collections::HashMap;
 

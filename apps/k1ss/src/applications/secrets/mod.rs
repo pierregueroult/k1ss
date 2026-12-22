@@ -31,7 +31,7 @@ pub(super) struct Binding {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum BuildMode {
+pub(crate) enum BuildMode {
     #[default]
     Secret,
     Argument,

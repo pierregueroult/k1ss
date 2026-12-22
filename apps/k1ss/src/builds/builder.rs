@@ -15,9 +15,10 @@
 
 use std::{
     collections::HashMap,
-    fs,
+    fs::{self, DirBuilder},
     io::Write,
     net::Ipv4Addr,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, PoisonError},
@@ -35,7 +36,7 @@ use tokio::{sync::Notify, time::Instant};
 use uuid::Uuid;
 
 use super::{
-    pki::{self, Authority, Issued, San},
+    pki::{self, Authority, Credentials, Issued, San},
     registry_service::{self, write_if_changed},
 };
 use crate::{
@@ -97,16 +98,20 @@ pub(crate) struct ClientPaths {
     pub(crate) ca: PathBuf,
     pub(crate) cert: PathBuf,
     pub(crate) key: PathBuf,
+    /// The `DOCKER_CONFIG` directory holding the push credentials.
+    pub(crate) docker_config: PathBuf,
 }
 
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "builds wait for the builder endpoint")
 )]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Endpoint {
     pub(crate) address: Ipv4Addr,
     pub(crate) port: u16,
+    /// The name buildctl expects in the buildkitd certificate.
+    pub(crate) server_name: String,
 }
 
 #[cfg_attr(
@@ -286,6 +291,7 @@ impl Builders {
                     return Ok(Endpoint {
                         address,
                         port: PORT,
+                        server_name: SERVER_NAME.to_owned(),
                     });
                 }
                 Some(Status {
@@ -458,7 +464,8 @@ fn render(data: &Path, node: Ipv4Addr, hostname: &str) -> Result<(String, Vec<Va
 }
 
 /// Issues the controller client certificate for buildctl once, into
-/// `DATA_DIR/build/client.{pem,key}`, and returns the paths to pass to buildctl.
+/// `DATA_DIR/build/client.{pem,key}`, writes the push credentials into
+/// `DATA_DIR/build/docker/config.json` and returns the paths to pass to buildctl.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "builds connect with the client certificate")
@@ -471,7 +478,33 @@ pub(crate) fn client_paths(data: &Path) -> Result<ClientPaths> {
         ca: build.join("ca.pem"),
         cert: build.join("client.pem"),
         key: build.join("client.key"),
+        docker_config: write_docker_config(&build)?,
     })
+}
+
+/// Writes the Docker configuration buildctl reads from `$DOCKER_CONFIG` to
+/// authenticate the push, and returns its directory. BuildKit asks the client
+/// for credentials through the session, so they never reach the builder node:
+/// <https://github.com/moby/buildkit/blob/v0.35.2/README.md#imageregistry>.
+fn write_docker_config(build: &Path) -> Result<PathBuf> {
+    let credentials = Credentials::load(build)?;
+    let directory = build.join("docker");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+    let auth = STANDARD.encode(format!(
+        "{}:{}",
+        credentials.push_user, credentials.push_password
+    ));
+    let config = json!({"auths": {registry_service::ADDRESS: {"auth": auth}}});
+    write_if_changed(
+        &directory.join("config.json"),
+        &serde_json::to_vec(&config)?,
+        0o600,
+    )?;
+    Ok(directory)
 }
 
 /// Returns the persisted `<stem>.{pem,key}` pair, issuing a new one when it is
@@ -1035,7 +1068,8 @@ mod tests {
             waiting.await.expect("waiter"),
             Ok(Endpoint {
                 address: address_for_slot(3),
-                port: 1234
+                port: 1234,
+                server_name: "buildkitd.k1ss.internal".to_owned(),
             })
         );
         assert_eq!(
@@ -1474,6 +1508,26 @@ mod tests {
         fs::remove_file(build.join("ca.key"))?;
         Authority::load_or_create(&build)?;
         assert_ne!(fs::read_to_string(&client_paths(data.path())?.cert)?, cert);
+        Ok(())
+    }
+
+    #[test]
+    fn client_paths_hold_the_push_credentials_for_buildctl() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        registry_service::prepare(data.path())?;
+        let paths = client_paths(data.path())?;
+        let build = registry_service::build_dir(data.path());
+        assert_eq!(paths.docker_config, build.join("docker"));
+        assert_eq!(fs::metadata(&paths.docker_config)?.mode() & 0o777, 0o700);
+        let file = paths.docker_config.join("config.json");
+        assert_eq!(fs::metadata(&file)?.mode() & 0o777, 0o600);
+        let config: Value = serde_json::from_slice(&fs::read(&file)?)?;
+        let credentials = Credentials::load(&build)?;
+        let expected = STANDARD.encode(format!(
+            "{}:{}",
+            credentials.push_user, credentials.push_password
+        ));
+        assert_eq!(config["auths"]["10.77.0.1:5000"]["auth"], expected);
         Ok(())
     }
 }

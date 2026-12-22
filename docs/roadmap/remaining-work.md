@@ -22,4 +22,4 @@ Use the [multi-machine Lima lab](../getting-started/lab.md) to create a topology
 
 Change resource limits and confirm a runtime-only update reuses build artifacts. Restart the controller during a deployment and verify persisted progress and convergence. Modify a managed field and a foreign Kubernetes resource, then verify drift correction preserves the foreign object. Verify unauthorized network traffic is rejected, and test that suspension, restoration and removal preserve the expected volume data. Exercise the full management workflow through the dashboard.
 
-The current lab has exercised two-node WireGuard, Standard K3s, and the OCI demo with a retained PVC, secret, and deployment record across lab reruns. The Rust build runner has passed HTTPS and BuildKit contract checks with a simulated builder. The full acceptance scenario remains open.
+The current lab has exercised two-node WireGuard, Standard K3s, and the OCI demo with a retained PVC, secret, and deployment record across lab reruns. The full acceptance scenario remains open.
