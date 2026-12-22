@@ -6,6 +6,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::{port, up};
 use crate::{
@@ -28,9 +29,14 @@ const PEBBLE_RELEASES: [PebbleRelease; 2] = [
         challtestsrv: "00b2c5ef525cd8ad56cda898a7cac6169a10b0fd3f2a7456fe0cec92e7b36cb6",
     },
 ];
-const PEBBLE_STATE: &str = "/run/k1ss-lab-pebble";
+pub(super) const PEBBLE_STATE: &str = "/run/k1ss-lab-pebble";
 const PEBBLE_UNITS: [&str; 2] = ["k1ss-lab-pebble.service", "k1ss-lab-challtestsrv.service"];
-const DOMAIN: &str = "controller.k1ss.test";
+/// The mock DNS server of the lab, on the Agent VM address so that the
+/// Controller and the cluster's CoreDNS can query it.
+pub(super) const DNS_PORT: u16 = 8053;
+/// The challtestsrv management API, reachable inside the Agent VM only.
+const DNS_MANAGEMENT: &str = "http://127.0.0.1:8055";
+pub(super) const DOMAIN: &str = "controller.k1ss.test";
 const DIRECTORY_ROOT: &str = "/etc/k1ss/lab-acme-directory.pem";
 const STATUS_URL: &str = "http://127.0.0.1:5477/api/status";
 const DASHBOARD_URL: &str = "http://127.0.0.1:5477/";
@@ -54,15 +60,53 @@ struct TlsStatus {
     message: Option<String>,
 }
 
+/// What a TLS check does with the lab ACME server and how it ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// tls-test: starts its own ACME server, expects a certificate, stops it.
+    Ready,
+    /// tls-test --acme-down: expects the ACME failure to be reported.
+    AcmeDown,
+    /// route-test: uses the ACME server it keeps running and leaves it so.
+    Shared,
+}
+
 pub(super) fn run(lima: &Lima<'_>, paths: &Paths, acme_down: bool) -> Result<()> {
+    let mode = if acme_down {
+        Mode::AcmeDown
+    } else {
+        Mode::Ready
+    };
+    exercise(lima, paths, mode, |_| Ok(String::new())).map(drop)
+}
+
+/// Runs the tls-test checks against the ACME server that [`ensure_pebble`]
+/// started, then `during` while the Controller serves its certificate, and
+/// restores the configuration. Returns what `during` reports.
+pub(super) fn run_shared(
+    lima: &Lima<'_>,
+    paths: &Paths,
+    during: impl FnOnce(Ipv4Addr) -> Result<String>,
+) -> Result<String> {
+    exercise(lima, paths, Mode::Shared, during)
+}
+
+fn exercise(
+    lima: &Lima<'_>,
+    paths: &Paths,
+    mode: Mode,
+    during: impl FnOnce(Ipv4Addr) -> Result<String>,
+) -> Result<String> {
     let (original, interrupted) = without_lab_tls(&up::read_config(lima, paths)?)?;
     if interrupted {
         println!("Removed the lab [server.tls] left by an interrupted tls-test run");
     }
-    let outcome = check(lima, paths, &original, acme_down);
-    let restored = restore(lima, paths, &original);
+    let outcome = check(lima, paths, &original, mode, during);
+    let restored = restore(lima, paths, &original, mode);
     match (outcome, restored) {
-        (Ok(()), restored) => restored.context("Failed to restore the Controller configuration"),
+        (Ok(report), restored) => restored
+            .context("Failed to restore the Controller configuration")
+            .map(|()| report),
         (Err(error), Ok(())) => Err(error),
         (Err(error), Err(restore)) => {
             eprintln!("Failed to restore the Controller configuration: {restore:#}");
@@ -71,34 +115,44 @@ pub(super) fn run(lima: &Lima<'_>, paths: &Paths, acme_down: bool) -> Result<()>
     }
 }
 
-fn check(lima: &Lima<'_>, paths: &Paths, original: &str, acme_down: bool) -> Result<()> {
+fn check(
+    lima: &Lima<'_>,
+    paths: &Paths,
+    original: &str,
+    mode: Mode,
+    during: impl FnOnce(Ipv4Addr) -> Result<String>,
+) -> Result<String> {
     let controller = up::controller_address(lima, paths)?;
     let agent = up::agent_address(lima, paths)?;
-    install_pebble(lima, paths)?;
-    start_pebble(lima, paths, controller, agent)?;
+    if mode != Mode::Shared {
+        install_pebble(lima, paths)?;
+        start_pebble(lima, paths, agent)?;
+    }
+    set_address(lima, paths, DOMAIN, &[controller])?;
     trust_directory(lima, paths)?;
-    if acme_down {
+    if mode == Mode::AcmeDown {
         stop_pebble(lima, paths)?;
     }
     let directory = format!("https://{agent}:14000/dir");
     up::write_config(lima, paths, &tls_config(original, &directory)?)?;
     restart_controller(lima, paths, true)?;
 
-    if acme_down {
+    if mode == Mode::AcmeDown {
         let message = wait_for_state("failed")?;
         println!("The Controller reports the ACME failure: {message}");
         check_dashboard()?;
         println!("TLS failure check passed");
-    } else {
-        wait_for_state("ready")?;
-        check_https(lima, paths, controller)?;
-        check_dashboard()?;
-        println!("TLS check passed");
+        return Ok(message);
     }
-    Ok(())
+    wait_for_state("ready")?;
+    check_https(lima, paths, controller)?;
+    check_dashboard()?;
+    let report = during(controller)?;
+    println!("TLS check passed");
+    Ok(report)
 }
 
-fn restore(lima: &Lima<'_>, paths: &Paths, original: &str) -> Result<()> {
+fn restore(lima: &Lima<'_>, paths: &Paths, original: &str, mode: Mode) -> Result<()> {
     println!("Restoring the Controller configuration ...");
     let written = up::write_config(lima, paths, original);
     let removed = Lima::run(
@@ -108,9 +162,96 @@ fn restore(lima: &Lima<'_>, paths: &Paths, original: &str) -> Result<()> {
     );
     let clear_cache = !has_tls(original)?;
     let restarted = restart_controller(lima, paths, clear_cache);
-    let stopped = stop_pebble(lima, paths);
-    written.and(removed).and(restarted).and(stopped)?;
+    let released = if mode == Mode::Shared {
+        set_address(lima, paths, DOMAIN, &[])
+    } else {
+        stop_pebble(lima, paths)
+    };
+    written.and(removed).and(restarted).and(released)?;
     port::check()
+}
+
+/// Starts the lab ACME server unless it already runs with the settings of
+/// this version, and turns off the default answer of the mock DNS server so
+/// that only the records set with [`set_address`] resolve. Returns whether it
+/// was started, which renews its certificate authorities.
+pub(super) fn ensure_pebble(lima: &Lima<'_>, paths: &Paths, agent: Ipv4Addr) -> Result<bool> {
+    let state = Lima::input(
+        lima.shell(AGENT, &paths.root).args([
+            "sudo",
+            "-n",
+            "bash",
+            "-ec",
+            r#"
+state=$1 dns=$2 pebble=$3 challtestsrv=$4
+for unit in "$pebble" "$challtestsrv"; do
+    if ! systemctl is-active --quiet "$unit"; then echo stopped; exit 0; fi
+done
+if ! jq -e '.pebble.httpPort == 80' "$state/config.json" > /dev/null 2>&1 ||
+    ! systemctl show -p ExecStart --value "$challtestsrv" | grep -qF -- "-dnsserver $dns "; then
+    echo outdated
+    exit 0
+fi
+echo running
+"#,
+            "k1ss-lab",
+            PEBBLE_STATE,
+            &format!("{agent}:{DNS_PORT}"),
+            PEBBLE_UNITS[0],
+            PEBBLE_UNITS[1],
+        ]),
+        b"",
+        "read the Pebble state in the Agent VM",
+    )?;
+    let started = state.trim() != "running";
+    if started {
+        install_pebble(lima, paths)?;
+        start_pebble(lima, paths, agent)?;
+    }
+    management(lima, paths, "set-default-ipv4", &json!({"ip":""}))?;
+    Ok(started)
+}
+
+/// Makes the mock DNS server answer `host` with `addresses`, or with no
+/// record when `addresses` is empty.
+pub(super) fn set_address(
+    lima: &Lima<'_>,
+    paths: &Paths,
+    host: &str,
+    addresses: &[Ipv4Addr],
+) -> Result<()> {
+    management(lima, paths, "clear-a", &json!({"host":host}))?;
+    if addresses.is_empty() {
+        return Ok(());
+    }
+    management(
+        lima,
+        paths,
+        "add-a",
+        &json!({"host":host,"addresses":addresses}),
+    )
+}
+
+fn management(lima: &Lima<'_>, paths: &Paths, path: &str, body: &Value) -> Result<()> {
+    Lima::run(
+        lima.shell(AGENT, &paths.root).args([
+            "curl",
+            "-fsS",
+            "--retry",
+            "5",
+            "--retry-connrefused",
+            "--retry-delay",
+            "1",
+            "--max-time",
+            "10",
+            "-o",
+            "/dev/null",
+            "-d",
+            &body.to_string(),
+            &format!("{DNS_MANAGEMENT}/{path}"),
+        ]),
+        &format!("call {path} on the lab DNS server"),
+    )
 }
 
 fn install_pebble(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
@@ -178,12 +319,7 @@ fn pebble_release(machine: &str) -> Result<&'static PebbleRelease> {
         .with_context(|| format!("No pinned Pebble release for {machine}"))
 }
 
-fn start_pebble(
-    lima: &Lima<'_>,
-    paths: &Paths,
-    controller: Ipv4Addr,
-    agent: Ipv4Addr,
-) -> Result<()> {
+fn start_pebble(lima: &Lima<'_>, paths: &Paths, agent: Ipv4Addr) -> Result<()> {
     println!("Starting Pebble {PEBBLE_VERSION} in the Agent VM ...");
     Lima::run(
         lima.shell(AGENT, &paths.root).args([
@@ -192,7 +328,7 @@ fn start_pebble(
             "bash",
             "-ec",
             r#"
-home=$1 state=$2 controller=$3 agent=$4 pebble=$5 challtestsrv=$6
+home=$1 state=$2 agent=$3 dns=$4 pebble=$5 challtestsrv=$6
 systemctl stop "$pebble" "$challtestsrv" 2>/dev/null || true
 systemctl reset-failed "$pebble" "$challtestsrv" 2>/dev/null || true
 rm -rf "$state"
@@ -218,7 +354,7 @@ cat > config.json <<JSON
     "managementListenAddress": "127.0.0.1:15000",
     "certificate": "$state/cert.pem",
     "privateKey": "$state/key.pem",
-    "httpPort": 5002,
+    "httpPort": 80,
     "tlsPort": 443,
     "ocspResponderURL": "",
     "externalAccountBindingRequired": false,
@@ -231,11 +367,11 @@ cat > config.json <<JSON
 }
 JSON
 systemd-run --quiet --unit="$challtestsrv" "$home/pebble-challtestsrv" \
-    -defaultIPv4 "$controller" -defaultIPv6 "" -dnsserver 127.0.0.1:8053 \
+    -defaultIPv4 "" -defaultIPv6 "" -dnsserver "$dns" \
     -management 127.0.0.1:8055 -http01 "" -https01 "" -tlsalpn01 "" -doh ""
 systemd-run --quiet --unit="$pebble" \
     --setenv=PEBBLE_VA_NOSLEEP=1 --setenv=PEBBLE_WFE_NONCEREJECT=0 \
-    "$home/pebble" -config "$state/config.json" -dnsserver 127.0.0.1:8053
+    "$home/pebble" -config "$state/config.json" -dnsserver "$dns"
 for attempt in {1..40}; do
     if curl -fsS --cacert ca.pem -o /dev/null "https://$agent:14000/dir" 2>/dev/null; then
         curl -fsS --cacert ca.pem -o issuer-root.pem https://127.0.0.1:15000/roots/0
@@ -250,8 +386,8 @@ exit 1
             "k1ss-lab",
             &pebble_home(),
             PEBBLE_STATE,
-            &controller.to_string(),
             &agent.to_string(),
+            &format!("{agent}:{DNS_PORT}"),
             PEBBLE_UNITS[0],
             PEBBLE_UNITS[1],
         ]),
@@ -321,7 +457,7 @@ fn tls_config(source: &str, directory: &str) -> Result<String> {
     Ok(config.to_string())
 }
 
-fn without_lab_tls(source: &str) -> Result<(String, bool)> {
+pub(super) fn without_lab_tls(source: &str) -> Result<(String, bool)> {
     let mut config: toml_edit::DocumentMut = source.parse().context("Invalid Controller TOML")?;
     let lab = config
         .get("server")
@@ -346,7 +482,7 @@ fn has_tls(source: &str) -> Result<bool> {
         .is_some())
 }
 
-fn restart_controller(lima: &Lima<'_>, paths: &Paths, clear_cache: bool) -> Result<()> {
+pub(super) fn restart_controller(lima: &Lima<'_>, paths: &Paths, clear_cache: bool) -> Result<()> {
     Lima::run(
         lima.shell(CONTROLLER, &paths.root).args([
             "sudo",

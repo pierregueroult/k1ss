@@ -78,6 +78,15 @@ impl Api {
         decode(path, response)
     }
 
+    pub(super) fn put<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let response = self
+            .agent
+            .put(format!("{BASE}{path}"))
+            .header("Cookie", &self.cookie)
+            .send_empty()?;
+        decode(path, response)
+    }
+
     pub(super) fn patch<T: DeserializeOwned>(&self, path: &str, body: Value) -> Result<T> {
         let response = self
             .agent

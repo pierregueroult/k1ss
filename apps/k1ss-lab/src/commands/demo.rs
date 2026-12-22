@@ -120,6 +120,30 @@ sync "$directory""#,
     }
 }
 
+/// The identities of the seeded demo that other lab checks work on.
+pub(super) struct Seeded {
+    pub(super) application: Uuid,
+    pub(super) environment: Uuid,
+    pub(super) web: Uuid,
+    pub(super) stateful: Uuid,
+    pub(super) endpoint: Uuid,
+}
+
+/// The demo seeded by `up --demo`, once its first deployment succeeded.
+pub(super) fn seeded(lima: &Lima<'_>, paths: &Paths) -> Result<Option<Seeded>> {
+    Ok(Demo::load(lima, paths)?
+        .filter(|demo| demo.initialized)
+        .and_then(|demo| {
+            Some(Seeded {
+                application: demo.application?,
+                environment: demo.environment,
+                web: demo.web,
+                stateful: demo.stateful,
+                endpoint: demo.endpoint,
+            })
+        }))
+}
+
 #[derive(Deserialize)]
 struct Fleet {
     nodes: Vec<FleetNode>,

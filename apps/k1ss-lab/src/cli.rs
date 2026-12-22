@@ -57,6 +57,16 @@ pub(crate) enum Commands {
         )]
         keep: bool,
     },
+    #[command(
+        about = "Expose the demo application over HTTPS through a public entry and check each step"
+    )]
+    RouteTest {
+        #[arg(
+            long,
+            help = "Leave the domain, the public entries and the DNS records for a manual check"
+        )]
+        keep: bool,
+    },
     #[command(about = "Delete both VMs and their data")]
     Destroy,
 }
