@@ -16,6 +16,7 @@ const DEFAULT_ACME_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/direc
 pub(crate) struct Config {
     pub(crate) server: ServerConfig,
     pub(crate) wireguard: Option<WireguardConfig>,
+    pub(crate) exposure: ExposureConfig,
 }
 
 impl Config {
@@ -29,6 +30,10 @@ impl Config {
             tls.validate()
                 .with_context(|| format!("Invalid [server.tls] in {}", path.display()))?;
         }
+        config
+            .exposure
+            .validate()
+            .with_context(|| format!("Invalid [exposure] in {}", path.display()))?;
 
         Ok(config)
     }
@@ -38,6 +43,44 @@ impl Config {
 #[serde(deny_unknown_fields)]
 pub(crate) struct WireguardConfig {
     pub(crate) endpoint: SocketAddr,
+}
+
+/// Public exposure of the applications: the ACME account of the clusters'
+/// certificates and the resolver that checks domains.
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ExposureConfig {
+    pub(crate) acme_directory: String,
+    pub(crate) acme_contact: Option<String>,
+    pub(crate) acme_root_certificate: Option<PathBuf>,
+    /// DNS server used to check domains, the system resolver when absent.
+    pub(crate) nameserver: Option<SocketAddr>,
+    /// Lab only: accept private addresses as public machine addresses.
+    pub(crate) private_addresses: bool,
+}
+
+impl Default for ExposureConfig {
+    fn default() -> Self {
+        Self {
+            acme_directory: default_acme_directory(),
+            acme_contact: None,
+            acme_root_certificate: None,
+            nameserver: None,
+            private_addresses: false,
+        }
+    }
+}
+
+impl ExposureConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        validate_acme_account(&self.acme_directory, self.acme_contact.as_deref())?;
+        if let Some(nameserver) = self.nameserver
+            && (nameserver.ip().is_unspecified() || nameserver.port() == 0)
+        {
+            bail!("nameserver must be an IP address and a port, such as 192.0.2.53:53");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -84,17 +127,20 @@ impl TlsConfig {
         {
             bail!("domain must be a lowercase fully qualified hostname");
         }
-        if !has_https_host(&self.acme_directory) {
-            bail!("acme_directory must be an https:// URL with a host");
-        }
-        if let Some(contact) = &self.acme_contact
-            && !contact.starts_with("mailto:")
-        {
-            bail!("acme_contact must start with mailto:");
-        }
-
-        Ok(())
+        validate_acme_account(&self.acme_directory, self.acme_contact.as_deref())
     }
+}
+
+fn validate_acme_account(directory: &str, contact: Option<&str>) -> Result<()> {
+    if !has_https_host(directory) {
+        bail!("acme_directory must be an https:// URL with a host");
+    }
+    if let Some(contact) = contact
+        && !contact.starts_with("mailto:")
+    {
+        bail!("acme_contact must start with mailto:");
+    }
+    Ok(())
 }
 
 fn has_https_host(url: &str) -> bool {
@@ -243,6 +289,56 @@ mod tests {
                 .validate()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn exposure_defaults_to_lets_encrypt_and_public_addresses_only() {
+        let config = load("").unwrap();
+        assert_eq!(config.exposure.acme_directory, LE);
+        assert!(config.exposure.acme_contact.is_none());
+        assert!(config.exposure.acme_root_certificate.is_none());
+        assert!(config.exposure.nameserver.is_none());
+        assert!(!config.exposure.private_addresses);
+    }
+
+    #[test]
+    fn exposure_reads_the_lab_settings() {
+        let config = load(
+            "[exposure]\n\
+             acme_directory = \"https://10.77.0.1:14000/dir\"\n\
+             acme_contact = \"mailto:ops@example.com\"\n\
+             acme_root_certificate = \"/etc/k1ss/pebble.pem\"\n\
+             nameserver = \"10.77.0.1:8053\"\n\
+             private_addresses = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.exposure.acme_directory,
+            "https://10.77.0.1:14000/dir"
+        );
+        assert_eq!(
+            config.exposure.acme_contact.as_deref(),
+            Some("mailto:ops@example.com")
+        );
+        assert_eq!(
+            config.exposure.acme_root_certificate,
+            Some(PathBuf::from("/etc/k1ss/pebble.pem"))
+        );
+        assert_eq!(
+            config.exposure.nameserver,
+            Some("10.77.0.1:8053".parse().unwrap())
+        );
+        assert!(config.exposure.private_addresses);
+    }
+
+    #[test]
+    fn exposure_is_validated_like_the_tls_table() {
+        assert!(load("[exposure]\nacme_directory = \"http://acme.example/dir\"\n").is_err());
+        assert!(load("[exposure]\nacme_contact = \"ops@example.com\"\n").is_err());
+        assert!(load("[exposure]\nnameserver = \"10.77.0.1\"\n").is_err());
+        assert!(load("[exposure]\nnameserver = \"0.0.0.0:53\"\n").is_err());
+        assert!(load("[exposure]\nnameserver = \"10.77.0.1:0\"\n").is_err());
+        assert!(load("[exposure]\nfoo = 1\n").is_err());
     }
 
     #[test]

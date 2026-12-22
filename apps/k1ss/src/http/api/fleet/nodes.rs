@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State, rejection::JsonRejection},
     http::HeaderMap,
 };
@@ -21,7 +21,8 @@ use crate::{
         node_role::{self, NodeRole},
         site,
     },
-    network::{address_for_slot, public::is_public},
+    exposure::PrivateAddresses,
+    network::{address_for_slot, public::accepts},
 };
 
 #[derive(FromQueryResult)]
@@ -215,11 +216,17 @@ pub(super) async fn set_public_addresses(
     State(state): State<AuthState>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
+    private_addresses: Option<Extension<PrivateAddresses>>,
     body: Result<Json<PublicAddresses>, JsonRejection>,
 ) -> Result<Json<Success>, FleetError> {
     let input = input(body)?;
-    if input.ipv4.is_some_and(|ip| !is_public(IpAddr::V4(ip)))
-        || input.ipv6.is_some_and(|ip| !is_public(IpAddr::V6(ip)))
+    let private_addresses = private_addresses.is_some();
+    if input
+        .ipv4
+        .is_some_and(|ip| !accepts(IpAddr::V4(ip), private_addresses))
+        || input
+            .ipv6
+            .is_some_and(|ip| !accepts(IpAddr::V6(ip), private_addresses))
     {
         return Err(AuthError::Invalid("Enter a public IP address").into());
     }
@@ -362,7 +369,7 @@ mod tests {
                 [id.into()],
             ))
             .await?;
-        record_observed(&database, &[(2, "1.2.3.4".parse()?)]).await?;
+        record_observed(&database, &[(2, "1.2.3.4".parse()?)], false).await?;
 
         let nodes = read(&database).await?;
         let observed = nodes[0].public_ipv4.as_ref().unwrap();

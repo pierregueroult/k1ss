@@ -19,6 +19,8 @@ mod database;
 mod download;
 #[cfg(target_os = "linux")]
 mod enrollment;
+#[cfg(target_os = "linux")]
+mod exposure;
 #[cfg(any(target_os = "linux", test))]
 mod hostname;
 #[cfg(target_os = "linux")]

@@ -31,6 +31,7 @@ pub(super) fn serve() -> Result<()> {
         config.server.secure_cookies(),
         config.server.tls(),
         config.wireguard,
+        &config.exposure,
     )?;
     Ok(())
 }

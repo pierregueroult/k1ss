@@ -26,6 +26,7 @@ pub(crate) struct ControllerPeer {
 pub(crate) struct Controller {
     interface: Interface,
     peers: Vec<(u16, Key)>,
+    private_addresses: bool,
 }
 
 impl Controller {
@@ -33,6 +34,7 @@ impl Controller {
         directory: &Path,
         endpoint: SocketAddr,
         database: &DatabaseConnection,
+        private_addresses: bool,
     ) -> Result<(Self, ControllerPeer)> {
         ensure!(
             !endpoint.ip().is_unspecified() && endpoint.port() != 0,
@@ -53,11 +55,12 @@ impl Controller {
         )
         .await?;
         register_controller(database, &public_key).await?;
-        public::record_observed(database, &[(1, endpoint.ip())]).await?;
+        public::record_observed(database, &[(1, endpoint.ip())], private_addresses).await?;
         Ok((
             Self {
                 interface,
                 peers: Vec::new(),
+                private_addresses,
             },
             peer,
         ))
@@ -87,7 +90,7 @@ impl Controller {
                 Some((*slot, endpoint.ip()))
             })
             .collect();
-        public::record_observed(database, &observations).await?;
+        public::record_observed(database, &observations, self.private_addresses).await?;
         Ok(())
     }
 

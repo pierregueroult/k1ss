@@ -674,6 +674,38 @@ async fn public_address_patch_rejects_private_address() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn public_address_patch_accepts_private_addresses_in_the_lab() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (database, router) = owner_router(&directory).await?;
+    let router = router.layer(axum::Extension(crate::exposure::PrivateAddresses));
+    let (cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let node_id = insert_node(&database, "Edge").await?;
+    let path = format!("/api/fleet/nodes/{node_id}/public-addresses");
+    let patch = |body| {
+        send(
+            &router,
+            Method::PATCH,
+            &path,
+            Some(&cookie),
+            None,
+            Some(body),
+        )
+    };
+
+    let (status, _, response) = patch(json!({"ipv4": "127.0.0.1", "ipv6": null})).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(response["message"], "Enter a public IP address");
+    let (status, _, _) = patch(json!({"ipv4": "192.168.104.3", "ipv6": "fd00::1"})).await?;
+    assert_eq!(status, StatusCode::OK);
+    let body = node_body(&router, &cookie, "Edge").await?;
+    assert_eq!(
+        body["publicIpv4"],
+        json!({"address": "192.168.104.3", "source": "override"})
+    );
+    Ok(())
+}
+
 async fn insert_node(database: &DatabaseConnection, name: &str) -> Result<uuid::Uuid> {
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
 

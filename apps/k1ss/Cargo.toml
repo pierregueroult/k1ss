@@ -17,6 +17,7 @@ base64 = "0.22.1"
 bcrypt = "0.19.3"
 futures-util = "0.3.32"
 getrandom = "0.4.3"
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
 rtnetlink = "0.24.0"
 rustls-acme = { version = "0.15.4", default-features = false, features = ["aws-lc-rs", "webpki-roots"] }
 rcgen = { version = "0.13.2", default-features = false, features = ["aws_lc_rs", "pem"] }

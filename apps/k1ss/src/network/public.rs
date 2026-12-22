@@ -9,9 +9,38 @@ pub(crate) fn is_public(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether a machine address may serve as its public address. The lab setting
+/// `private_addresses` also accepts private, CGNAT, ULA and documentation
+/// ranges, never loopback, unspecified, link-local, multicast or broadcast.
+pub(crate) fn accepts(ip: IpAddr, private_addresses: bool) -> bool {
+    let ip = ip.to_canonical();
+    is_public(ip) || (private_addresses && is_lab_private(ip))
+}
+
+fn is_lab_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || is_carrier_grade_nat(ip) || ip.is_documentation(),
+        IpAddr::V6(ip) => is_unique_local(ip) || is_documentation_v6(ip),
+    }
+}
+
+fn is_carrier_grade_nat(ip: Ipv4Addr) -> bool {
+    let [first, second, ..] = ip.octets();
+    first == 100 && second & 0b1100_0000 == 64
+}
+
+fn is_unique_local(ip: Ipv6Addr) -> bool {
+    ip.segments()[0] & 0xfe00 == 0xfc00
+}
+
+fn is_documentation_v6(ip: Ipv6Addr) -> bool {
+    let [first, second, ..] = ip.segments();
+    first == 0x2001 && second == 0x0db8
+}
+
 fn is_public_v4(ip: Ipv4Addr) -> bool {
     let [first, second, ..] = ip.octets();
-    let carrier_grade_nat = first == 100 && second & 0b1100_0000 == 64;
+    let carrier_grade_nat = is_carrier_grade_nat(ip);
     let benchmarking = first == 198 && second & 0b1111_1110 == 18;
     let reserved = first == 0 || first >= 240;
     !(ip.is_unspecified()
@@ -27,10 +56,9 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_public_v6(ip: Ipv6Addr) -> bool {
-    let [first, second, ..] = ip.segments();
-    let unique_local = first & 0xfe00 == 0xfc00;
-    let link_local = first & 0xffc0 == 0xfe80;
-    let documentation = first == 0x2001 && second == 0x0db8;
+    let unique_local = is_unique_local(ip);
+    let link_local = ip.segments()[0] & 0xffc0 == 0xfe80;
+    let documentation = is_documentation_v6(ip);
     !(ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
@@ -42,10 +70,11 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
 pub(crate) async fn record_observed(
     database: &impl ConnectionTrait,
     observations: &[(u16, IpAddr)],
+    private_addresses: bool,
 ) -> Result<(), DbErr> {
     for (slot, ip) in observations {
         let ip = ip.to_canonical();
-        if !is_public(ip) {
+        if !accepts(ip, private_addresses) {
             continue;
         }
         let column = match ip {
@@ -110,6 +139,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn accepts_private_addresses_only_when_the_lab_setting_is_on() {
+        let lab = [
+            "192.168.104.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "203.0.113.9",
+            "fd00::1",
+            "2001:db8::1",
+            "::ffff:192.168.104.3",
+        ];
+        for address in lab {
+            assert!(!accepts(address.parse().unwrap(), false), "{address}");
+            assert!(accepts(address.parse().unwrap(), true), "{address}");
+        }
+        for address in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fe80::1",
+            "ff02::1",
+        ] {
+            assert!(!accepts(address.parse().unwrap(), true), "{address}");
+        }
+        for address in ["1.1.1.1", "2606:4700::1111"] {
+            assert!(accepts(address.parse().unwrap(), false), "{address}");
+        }
+    }
+
     async fn seed(database: &impl ConnectionTrait) -> Result<()> {
         database
             .execute_unprepared(
@@ -140,12 +202,13 @@ mod tests {
         let database = database::open(&directory.path().join("k1ss.db")).await?;
         seed(&database).await?;
 
-        record_observed(&database, &[(2, "100.64.3.4".parse()?)]).await?;
+        record_observed(&database, &[(2, "100.64.3.4".parse()?)], false).await?;
         assert_eq!(observed(&database).await?, (None, None));
 
         record_observed(
             &database,
             &[(2, "1.2.3.4".parse()?), (2, "2606:4700::1111".parse()?)],
+            false,
         )
         .await?;
         assert_eq!(
@@ -159,9 +222,31 @@ mod tests {
         record_observed(
             &database,
             &[(2, "fe80::1".parse()?), (9, "1.1.1.1".parse()?)],
+            false,
         )
         .await?;
         assert_eq!(observed(&database).await?.0.as_deref(), Some("1.2.3.4"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lab_records_a_private_observed_endpoint() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = database::open(&directory.path().join("k1ss.db")).await?;
+        seed(&database).await?;
+
+        record_observed(&database, &[(2, "192.168.104.3".parse()?)], false).await?;
+        assert_eq!(observed(&database).await?, (None, None));
+        record_observed(&database, &[(2, "192.168.104.3".parse()?)], true).await?;
+        assert_eq!(
+            observed(&database).await?.0.as_deref(),
+            Some("192.168.104.3")
+        );
+        record_observed(&database, &[(2, "127.0.0.1".parse()?)], true).await?;
+        assert_eq!(
+            observed(&database).await?.0.as_deref(),
+            Some("192.168.104.3")
+        );
         Ok(())
     }
 }

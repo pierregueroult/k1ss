@@ -52,6 +52,7 @@ pub(crate) async fn run(
     secure_cookies: bool,
     tls: Option<&crate::config::TlsConfig>,
     wireguard: Option<crate::config::WireguardConfig>,
+    exposure: &crate::config::ExposureConfig,
 ) -> Result<(), ServerError> {
     let mut terminate = signal(SignalKind::terminate()).map_err(|source| ServerError::Signal {
         signal: "SIGTERM",
@@ -98,15 +99,22 @@ pub(crate) async fn run(
         secure: crate::http::router(database.clone(), store, true),
     }
     .extension(wake);
+    if exposure.private_addresses {
+        routers = routers.extension(crate::exposure::PrivateAddresses);
+    }
     let mut metrics = None;
     let mut clusters = None;
     let mut build_material = None;
     let network = if let Some(config) = wireguard {
         let directory = std::path::Path::new(crate::path::DATA_DIR);
-        let (mut controller, peer) =
-            crate::network::controller::Controller::start(directory, config.endpoint, &database)
-                .await
-                .map_err(ServerError::Network)?;
+        let (mut controller, peer) = crate::network::controller::Controller::start(
+            directory,
+            config.endpoint,
+            &database,
+            exposure.private_addresses,
+        )
+        .await
+        .map_err(ServerError::Network)?;
         controller
             .refresh(&database)
             .await
