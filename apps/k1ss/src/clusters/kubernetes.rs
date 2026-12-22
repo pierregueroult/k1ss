@@ -290,6 +290,23 @@ pub(crate) fn kubectl(address: Ipv4Addr, args: &[&str]) -> Command {
     command
 }
 
+/// The namespace of the k1ss system objects of a cluster: the builder and the
+/// controller passthrough route.
+pub(crate) const SYSTEM_NAMESPACE: &str = "k1ss-system";
+
+/// The `k1ss-system` Namespace. Every apply that lists it sends this same
+/// object, so that the shared `k1ss` field manager never drops a label set by
+/// another apply. The rootless builder needs the privileged profile.
+pub(crate) fn system_namespace() -> Value {
+    json!({
+        "apiVersion": "v1", "kind": "Namespace",
+        "metadata": {
+            "name": SYSTEM_NAMESPACE,
+            "labels": {"pod-security.kubernetes.io/enforce": "privileged"}
+        }
+    })
+}
+
 /// Applies `items` as one `v1/List` with server-side apply, owned by the
 /// `k1ss` field manager.
 pub(crate) fn apply(address: Ipv4Addr, items: &[Value]) -> Result<()> {

@@ -2,6 +2,7 @@
 //! checks that prove a name points at the cluster's public entries.
 
 pub(crate) mod checks;
+pub(crate) mod controller_route;
 pub(crate) mod dns;
 pub(crate) mod domains;
 #[cfg_attr(

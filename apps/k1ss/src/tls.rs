@@ -34,6 +34,15 @@ use crate::config::TlsConfig;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 const LISTEN_BACKLOG: i32 = 1024;
+/// The relay listener on the WireGuard address: Traefik passes the
+/// controller's TLS connections through to it when the controller machine is
+/// a public entry. Bound by address only, without `SO_BINDTODEVICE`, so that
+/// pods on the controller machine reach it through the host's local route.
+/// Port 5479 already serves the cluster Agents on the same address.
+pub(crate) const RELAY: SocketAddr = SocketAddr::new(
+    std::net::IpAddr::V4(crate::network::CONTROLLER_ADDRESS),
+    5480,
+);
 
 #[derive(Clone, Default, Serialize)]
 #[serde(
@@ -122,6 +131,8 @@ impl StartError {
 
 pub(crate) struct TlsListener {
     listener: TcpListener,
+    /// Absent when the relay address cannot be bound, without WireGuard.
+    relay: Option<TcpListener>,
     challenge: Arc<ServerConfig>,
     default: Arc<ServerConfig>,
     events: JoinHandle<()>,
@@ -138,7 +149,17 @@ pub(crate) async fn start(
     cache_dir: &Path,
     status: CertificateStatus,
 ) -> Option<TlsListener> {
-    match listen(config, cache_dir, &status) {
+    start_with_relay(config, cache_dir, status, Some(RELAY)).await
+}
+
+/// [`start`] with another relay address, or none.
+pub(crate) async fn start_with_relay(
+    config: &TlsConfig,
+    cache_dir: &Path,
+    status: CertificateStatus,
+    relay: Option<SocketAddr>,
+) -> Option<TlsListener> {
+    match listen(config, cache_dir, &status, relay) {
         Ok(listener) => Some(listener),
         Err(error) => {
             eprintln!("HTTPS is unavailable: {error}");
@@ -152,6 +173,7 @@ fn listen(
     config: &TlsConfig,
     cache_dir: &Path,
     status: &CertificateStatus,
+    relay: Option<SocketAddr>,
 ) -> Result<TlsListener, StartError> {
     prepare_cache(cache_dir).map_err(|error| StartError::Cache {
         path: cache_dir.to_owned(),
@@ -168,6 +190,13 @@ fn listen(
     }
     let port = config.port.get();
     let listener = bind(port).map_err(|error| StartError::Bind { port, error })?;
+    let relay = relay.and_then(|relay| match bind_to(relay) {
+        Ok(listener) => Some(listener),
+        Err(error) => {
+            eprintln!("HTTPS relay {relay} is unavailable: {error}");
+            None
+        }
+    });
 
     let state = acme.state();
     let challenge = state.challenge_rustls_config();
@@ -183,6 +212,7 @@ fn listen(
     ));
     Ok(TlsListener {
         listener,
+        relay,
         challenge,
         default: Arc::new(default),
         events,
@@ -307,9 +337,20 @@ fn public_event_message(error: &EventError<io::Error, io::Error>) -> &'static st
 }
 
 impl TlsListener {
+    /// The next connection of the public listener or of the relay, both
+    /// served by the same acceptor.
     pub(crate) async fn accept(&self) -> (Handshake, SocketAddr) {
         loop {
-            match self.listener.accept().await {
+            let accepted = tokio::select! {
+                accepted = self.listener.accept() => accepted,
+                accepted = async {
+                    match &self.relay {
+                        Some(relay) => relay.accept().await,
+                        None => std::future::pending().await,
+                    }
+                } => accepted,
+            };
+            match accepted {
                 Ok((stream, address)) => {
                     let handshake = Handshake {
                         stream,
@@ -414,10 +455,11 @@ g8x/iQ==
         let cache = tempfile::tempdir().unwrap();
         let status = CertificateStatus::default();
 
-        let listener = start(
+        let listener = start_with_relay(
             &config(port, "https://127.0.0.1:9/directory"),
             &cache.path().join("acme"),
             status.clone(),
+            None,
         )
         .await;
 
@@ -435,7 +477,7 @@ g8x/iQ==
         config.acme_root_certificate = Some(cache.path().join("missing.pem"));
 
         assert!(
-            start(&config, &cache.path().join("acme"), status.clone())
+            start_with_relay(&config, &cache.path().join("acme"), status.clone(), None)
                 .await
                 .is_none()
         );
@@ -450,10 +492,11 @@ g8x/iQ==
         let cache = parent.path().join("acme");
         let status = CertificateStatus::default();
 
-        let listener = start(
+        let listener = start_with_relay(
             &config(free_port(), "https://127.0.0.1:9/directory"),
             &cache,
             status.clone(),
+            None,
         )
         .await;
 
@@ -486,10 +529,11 @@ g8x/iQ==
     async fn plain_text_clients_never_reach_the_router() {
         let cache = tempfile::tempdir().unwrap();
         let port = free_port();
-        let listener = start(
+        let listener = start_with_relay(
             &config(port, "https://127.0.0.1:9/directory"),
             &cache.path().join("acme"),
             CertificateStatus::default(),
+            None,
         )
         .await
         .unwrap();
@@ -501,6 +545,48 @@ g8x/iQ==
         let (handshake, _) = listener.accept().await;
 
         assert!(handshake.complete().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_relay_serves_the_same_acceptor() {
+        let cache = tempfile::tempdir().unwrap();
+        let relay = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let listener = start_with_relay(
+            &config(free_port(), "https://127.0.0.1:9/directory"),
+            &cache.path().join("acme"),
+            CertificateStatus::default(),
+            Some(relay),
+        )
+        .await
+        .unwrap();
+        assert!(listener.relay.is_some());
+
+        let mut client = tokio::net::TcpStream::connect(relay).await.unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let (handshake, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("the relay connection is accepted");
+        assert!(handshake.complete().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn https_starts_without_the_relay() {
+        let cache = tempfile::tempdir().unwrap();
+        let status = CertificateStatus::default();
+        // TEST-NET-1 is never a local address: the bind fails.
+        let listener = start_with_relay(
+            &config(free_port(), "https://127.0.0.1:9/directory"),
+            &cache.path().join("acme"),
+            status.clone(),
+            Some("192.0.2.1:5480".parse().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(listener.relay.is_none());
+        assert!(matches!(status.get(), CertificateState::Pending));
     }
 
     #[test]

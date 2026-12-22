@@ -47,7 +47,7 @@ pub(crate) const HASH_ANNOTATION: &str = "k1ss.dev/builder-hash";
 pub(crate) const SERVER_NAME: &str = "buildkitd.k1ss.internal";
 pub(crate) const PORT: u16 = 1234;
 const CLIENT_NAME: &str = "k1ss-controller";
-const NAMESPACE: &str = "k1ss-system";
+const NAMESPACE: &str = kubernetes::SYSTEM_NAMESPACE;
 const NAME: &str = "buildkitd";
 // A certificate closer than this to its expiry is replaced.
 const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -327,10 +327,7 @@ pub(crate) fn manifests(
     server: &Issued,
 ) -> Vec<Value> {
     let mut items = vec![
-        json!({
-            "apiVersion": "v1", "kind": "Namespace",
-            "metadata": {"name": NAMESPACE, "labels": {"pod-security.kubernetes.io/enforce": "privileged"}}
-        }),
+        kubernetes::system_namespace(),
         json!({
             "apiVersion": "v1", "kind": "Secret", "type": "Opaque",
             "metadata": {"name": "buildkitd-tls", "namespace": NAMESPACE},

@@ -185,12 +185,18 @@ async fn serve(
                     .map(|(_, value)| value),
             )
             .await;
+            // `gateways` lists every installed member of the cluster.
+            let controller_member = job
+                .gateways
+                .iter()
+                .any(|(address, _)| *address == CONTROLLER_ADDRESS);
             job.exposure = crate::exposure::system::plan(
                 &exposures,
                 job.cluster,
                 exposure
                     .filter(|(cluster, _)| *cluster == job.cluster)
                     .map(|(_, value)| value),
+                controller_member,
             );
             job.export = broker
                 .pending(

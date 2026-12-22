@@ -162,7 +162,7 @@ pub(crate) async fn run(
                     broker,
                     observations,
                     builders,
-                    crate::exposure::system::Applies::default(),
+                    crate::exposure::system::Applies::new(tls.map(|config| config.domain.as_str())),
                 )));
             }
             Err(error) => eprintln!("Cluster provisioning is unavailable: {error:#}"),
@@ -333,7 +333,7 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tls::{CertificateStatus, start};
+    use crate::tls::{CertificateStatus, start_with_relay};
     use std::num::NonZeroU16;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -354,10 +354,11 @@ mod tests {
             acme_contact: None,
             acme_root_certificate: None,
         };
-        let secure = start(
+        let secure = start_with_relay(
             &config,
             &cache.path().join("acme"),
             CertificateStatus::default(),
+            None,
         )
         .await
         .unwrap();
