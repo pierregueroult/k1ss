@@ -24,6 +24,25 @@ The image creates the database and its user only on the first start, on an empty
 
 At run time k1ss sets `POSTGRES_USER`, `POSTGRES_DB`, `PGDATA` and `POSTGRES_PASSWORD`, the last one from the Kubernetes Secret, so environment variables and secret bindings may not use these names on the component. The pod runs as the image's `postgres` account (user and group 999) under the `restricted` Pod Security level and is ready once `pg_isready` accepts connections on `127.0.0.1`. Like every secret, the password requires a K3s server on the controller.
 
+### Connection variables
+
+A connection from a component to the endpoint of a database injects six variables into that source component, in every environment:
+
+| Key           | Default name   | Value                                                                          |
+| ------------- | -------------- | ------------------------------------------------------------------------------ |
+| `host`        | `PGHOST`       | `endpoint-<endpoint ID without dashes>`, the endpoint Service in the namespace |
+| `port`        | `PGPORT`       | `5432`                                                                         |
+| `user`        | `PGUSER`       | the database user                                                              |
+| `database`    | `PGDATABASE`   | the database name                                                              |
+| `password`    | `PGPASSWORD`   | a reference to the password Kubernetes Secret, never the value                 |
+| `databaseUrl` | `DATABASE_URL` | `postgresql://<user>:$(PGPASSWORD)@<host>:5432/<database>`                     |
+
+The pod spec never holds the password: `PGPASSWORD` comes from the Secret, and `DATABASE_URL` refers to it as `$(PGPASSWORD)`, which Kubernetes expands when the container starts because secret references come first in the container environment ([dependent environment variables](https://kubernetes.io/docs/tasks/inject-data-application/define-interdependent-environment-variables/)). The values are derived from the database and the endpoint at each deployment and are not stored in the configuration.
+
+Each variable is enabled and set at run time only by default. On the connection you may rename a variable, disable it, or make it **Available at build**. A disabled variable is set neither at build time nor at run time. `DATABASE_URL` needs the password variable enabled, and refers to it under its new name when you rename it, for example `$(DB_PASSWORD)`. A name must be free on the source component: a component connected to two databases needs the variables of one connection renamed, and a name already used by a variable or secret binding of the component, in any environment, is refused with _`<name>` is already defined for `<component>`_. Renaming or disabling a variable redeploys the source component without rebuilding it, unless the variable is available at build.
+
+Available at build follows the rules of [build variables](repositories.md#build-and-runtime-variables): the source component needs a Git source. `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE` become build arguments; `PGPASSWORD` is always a BuildKit secret; `DATABASE_URL` is built with the real password by the controller just before the build and passed as a BuildKit secret, never as a build argument. The builder runs outside the application namespace, where the short `PGHOST` name does not resolve and the network policies of the database admit only its connected components, so use these values to configure tools rather than to connect during the build.
+
 ## Public routes
 
 Expose a component on the internet with a public route in its environment: a TCP endpoint of the application, a hostname and an optional path, `/` by default. An environment holds at most 32 routes, and a hostname belongs to one environment of the fleet.

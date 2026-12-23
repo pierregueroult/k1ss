@@ -37,7 +37,9 @@ use super::{
     registry_service,
     tools::{self, Tool},
 };
-use crate::applications::{BuildInput, InputKind, secrets::BuildMode};
+use crate::applications::{
+    BuildInput, InputKind, connection_variables::url_password, secrets::BuildMode,
+};
 
 /// Lines of the log quoted in the error of a failed build.
 const ERROR_LINES: usize = 20;
@@ -150,7 +152,8 @@ pub(crate) fn command(
                 InputKind::Secret {
                     mode: BuildMode::Secret,
                     ..
-                },
+                }
+                | InputKind::DatabaseUrl { .. },
                 Some(value),
             ) => {
                 let variable = format!("K1SS_BUILD_SECRET_{index}");
@@ -159,7 +162,7 @@ pub(crate) fn command(
                 environment.push((variable, value.clone()));
             }
             // `run` refuses a secret without a value before building.
-            (InputKind::Secret { .. }, None) => {}
+            (InputKind::Secret { .. } | InputKind::DatabaseUrl { .. }, None) => {}
         }
     }
     (arguments, environment)
@@ -249,17 +252,7 @@ pub(crate) async fn run(
     limits: &Limits,
     sink: &mut LogSink,
 ) -> Result<String, BuildFailure> {
-    for (input, value) in &request.inputs {
-        if let InputKind::Secret { .. } = input.kind {
-            let Some(value) = value else {
-                return Err(BuildFailure::Setup(format!(
-                    "The secret bound to {} is unavailable",
-                    input.name
-                )));
-            };
-            sink.mask(value);
-        }
-    }
+    mask_secrets(request, sink)?;
     let (root, context, dockerfile) = (
         request.context_dir.clone(),
         request.context.clone(),
@@ -291,6 +284,34 @@ pub(crate) async fn run(
     finished
         .map_err(|error| BuildFailure::Setup(format!("Failed to write the build log: {error}")))?;
     Ok(digest)
+}
+
+/// Masks in `sink` the value of every secret input, and the password inside
+/// each database URL; refuses a secret input without a value.
+fn mask_secrets(request: &Request, sink: &mut LogSink) -> Result<(), BuildFailure> {
+    for (input, value) in &request.inputs {
+        if let InputKind::Plain(_) = input.kind {
+            continue;
+        }
+        let Some(value) = value else {
+            return Err(BuildFailure::Setup(format!(
+                "The secret bound to {} is unavailable",
+                input.name
+            )));
+        };
+        sink.mask(value);
+        if let InputKind::DatabaseUrl {
+            user,
+            host,
+            database,
+            ..
+        } = &input.kind
+            && let Some(password) = url_password(value, user, host, database)
+        {
+            sink.mask(password);
+        }
+    }
+    Ok(())
 }
 
 /// A line read from buildctl, `cut` when its end was dropped.
@@ -901,6 +922,71 @@ mod tests {
         assert!(!log.contains(SECRET), "{log}");
         assert!(log.contains("#5 ****"));
         assert!(log.contains("stdout ****"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_database_url_is_a_buildkit_secret_masked_with_its_password() -> anyhow::Result<()> {
+        const PASSWORD: &str = "Vaulnaire2026password";
+        let url = format!("postgresql://vaulnaire:{PASSWORD}@endpoint-0123:5432/vaulnaire");
+        let input = BuildInput {
+            name: "DATABASE_URL".into(),
+            kind: InputKind::DatabaseUrl {
+                id: Uuid::new_v4(),
+                version: 1,
+                user: "vaulnaire".into(),
+                host: "endpoint-0123".into(),
+                database: "vaulnaire".into(),
+            },
+        };
+        let request = request("Dockerfile", vec![(input, Some(url.clone()))]);
+        let (arguments, environment) = command(
+            &request,
+            &sources(&request),
+            &paths(),
+            Path::new("/tmp/metadata.json"),
+        );
+        let arguments = strings(&arguments);
+        assert!(
+            arguments
+                .iter()
+                .all(|argument| !argument.contains(PASSWORD))
+        );
+        assert!(arguments.contains(&"id=DATABASE_URL,env=K1SS_BUILD_SECRET_0".to_owned()));
+        assert!(
+            !arguments
+                .iter()
+                .any(|argument| argument.starts_with("build-arg:"))
+        );
+        assert!(environment.contains(&("K1SS_BUILD_SECRET_0".to_owned(), url.clone())));
+
+        let directory = tempfile::tempdir()?;
+        let digest = format!("sha256:{}", "cd".repeat(32));
+        let metadata = directory.path().join("metadata.json");
+        let binary = fake_buildctl(
+            directory.path(),
+            &format!(
+                "echo \"url $K1SS_BUILD_SECRET_0\"\necho \"password {PASSWORD}\" >&2\n\
+                 printf '{{\"containerimage.digest\": \"{digest}\"}}' > \"$2\""
+            ),
+        )?;
+        let mut sink = sink(directory.path())?;
+        mask_secrets(&request, &mut sink)?;
+        let outcome = execute(
+            &binary,
+            vec!["--metadata-file".into(), metadata.clone().into()],
+            vec![("K1SS_BUILD_SECRET_0".into(), url)],
+            &metadata,
+            Duration::from_secs(10),
+            &mut sink,
+        )
+        .await?;
+        assert_eq!(outcome, digest);
+        sink.finish()?;
+        let log = fs::read_to_string(directory.path().join("build.log"))?;
+        assert!(!log.contains(PASSWORD), "{log}");
+        assert!(log.contains("url ****"), "{log}");
+        assert!(log.contains("password ****"), "{log}");
         Ok(())
     }
 

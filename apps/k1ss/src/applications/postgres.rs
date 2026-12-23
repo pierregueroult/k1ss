@@ -29,7 +29,7 @@ pub(crate) const PGDATA: &str = "/var/lib/postgresql/data/pgdata";
 pub(crate) const UID: u32 = 999;
 const VERSIONS: std::ops::RangeInclusive<u8> = 15..=19;
 /// The variables the controller sets on a database container.
-const DERIVED: [&str; 4] = [
+pub(super) const DERIVED: [&str; 4] = [
     "POSTGRES_PASSWORD",
     "POSTGRES_USER",
     "POSTGRES_DB",
@@ -78,13 +78,6 @@ impl Postgres {
 
 /// The PostgreSQL settings of `component` and the ID of its password secret,
 /// when it is a saved database.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the connection variables of connected components use it"
-    )
-)]
 pub(crate) fn settings(
     configuration: &Configuration,
     component: Uuid,

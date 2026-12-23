@@ -37,13 +37,19 @@ pub(super) fn policies(plan: &Plan) -> Vec<Value> {
         .collect()
 }
 
-/// One ClusterIP Service per endpoint, named `endpoint-<id>`.
+/// The name of the ClusterIP Service of endpoint `id`, also the host name
+/// connected components reach it by within the namespace.
+pub(in crate::applications) fn endpoint_service(id: Uuid) -> String {
+    format!("endpoint-{}", id.simple())
+}
+
+/// One ClusterIP Service per endpoint, named by [`endpoint_service`].
 pub(super) fn endpoint_services(plan: &Plan) -> Vec<Value> {
     plan.network
         .endpoints
         .iter()
         .map(|endpoint| {
-            let name = format!("endpoint-{}", endpoint.id.simple());
+            let name = endpoint_service(endpoint.id);
             let mut meta = metadata(plan, &name);
             meta["labels"][RESOURCE] = json!(ENDPOINT);
             json!({

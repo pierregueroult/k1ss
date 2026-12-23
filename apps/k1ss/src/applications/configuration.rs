@@ -87,6 +87,16 @@ pub(crate) enum InputKind {
         version: i32,
         mode: super::secrets::BuildMode,
     },
+    /// The connection URL of a PostgreSQL database, built with the password
+    /// of secret `id` just before the build and always passed as a BuildKit
+    /// secret.
+    DatabaseUrl {
+        id: Uuid,
+        version: i32,
+        user: String,
+        host: String,
+        database: String,
+    },
 }
 
 fn enabled() -> bool {
@@ -189,6 +199,7 @@ impl Configuration {
         }
         super::routes::validate_hostnames(&self.environments)?;
         super::postgres::validate(self)?;
+        super::connection_variables::validate(self)?;
         self.validate_volumes()
     }
 }
@@ -269,7 +280,12 @@ pub(super) fn build_inputs(
                 mode: binding.build_mode,
             },
         });
-    let mut inputs = variables.chain(secrets).collect::<Vec<_>>();
+    let mut inputs = variables
+        .chain(secrets)
+        .chain(super::connection_variables::build_inputs(
+            config, component, versions,
+        ))
+        .collect::<Vec<_>>();
     inputs.sort_by(|left, right| left.name.cmp(&right.name));
     inputs
 }

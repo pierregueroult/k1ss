@@ -190,6 +190,20 @@ pub(in crate::applications) fn effective(config: &Configuration, target: Uuid) -
     {
         items.push(json!(variables));
     }
+    // Absent without connection variable overrides, so that older snapshots
+    // keep their identity: a renamed variable redeploys.
+    let overrides = config
+        .network
+        .connections
+        .iter()
+        .filter(|item| !item.variables.is_empty())
+        .map(|item| (item.id, &item.variables))
+        .collect::<BTreeMap<_, _>>();
+    if !overrides.is_empty()
+        && let Some(items) = identity.as_array_mut()
+    {
+        items.push(json!({ "connectionVariables": overrides }));
+    }
     // Absent before public routes existed, so that older snapshots keep their
     // identity.
     let routes = environment

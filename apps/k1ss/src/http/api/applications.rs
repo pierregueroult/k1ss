@@ -650,6 +650,13 @@ impl IntoResponse for ApiError {
             ),
             Self::Application(Error::NotFound) => (StatusCode::NOT_FOUND, "Application not found"),
             Self::Application(Error::Invalid(message)) => (StatusCode::BAD_REQUEST, message),
+            Self::Application(error @ Error::Defined { .. }) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "message": error.to_string() })),
+                )
+                    .into_response();
+            }
             Self::Application(Error::Conflict(message)) => (StatusCode::CONFLICT, message),
             Self::Application(Error::Database(ref error))
                 if error.to_string().contains("database is locked") =>

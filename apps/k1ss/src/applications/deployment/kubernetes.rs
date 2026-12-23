@@ -642,7 +642,7 @@ mod tests {
                 "postgres": {"version": 17, "database": "vaulnaire", "user": "reservations"}}],
             "volumes": config.volumes,
             "bindings": bindings,
-            "variables": super::super::plan_variables(&config, target),
+            "variables": super::super::plan_variables(&config, target, Vec::new()),
         }))?;
         let resource = workload_resource(&plan, &plan.workloads[0]);
         assert_eq!(resource["kind"], "StatefulSet");
@@ -681,6 +681,64 @@ mod tests {
             assert_eq!(text.matches("POSTGRES_PASSWORD").count(), 1);
             assert!(!text.contains("\"POSTGRES_PASSWORD\",\"value\""));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_connected_component_reads_the_password_before_its_url() -> anyhow::Result<()> {
+        let db = uuid::Uuid::new_v4();
+        let api = uuid::Uuid::new_v4();
+        let environment = uuid::Uuid::new_v4();
+        let secret = uuid::Uuid::new_v4();
+        let endpoint = uuid::Uuid::new_v4();
+        let mut config = serde_json::to_value(postgres_configuration(db, environment, secret)?)?;
+        if let Some(items) = config["components"].as_array_mut() {
+            items.push(json!({"id": api, "name": "api", "kind": "service",
+                "image": "docker.io/library/nginx:1.27", "replicas": 1}));
+        }
+        config["environments"][0]["variables"] =
+            json!([{"componentId": api, "name": "MODE", "value": "production"}]);
+        config["network"] = json!({
+            "endpoints": [{"id": endpoint, "name": "sql", "componentId": db, "port": 5432,
+                "protocol": "tcp"}],
+            "connections": [{"id": uuid::Uuid::new_v4(), "sourceId": api, "endpointId": endpoint}]
+        });
+        let config: crate::applications::Configuration = serde_json::from_value(config)?;
+        let (variables, passwords) = crate::applications::connection_variables::derive(&config);
+        let bindings = passwords
+            .into_iter()
+            .map(|binding| crate::applications::secrets::Resolved {
+                component: binding.component_id,
+                variable: binding.variable,
+                secret: binding.secret_id,
+                version: 1,
+            })
+            .collect::<Vec<_>>();
+        let plan: Plan = serde_json::from_value(json!({
+            "environment": environment, "namespace": "vaulnaire",
+            "workloads": [{"id": api, "kind": "service",
+                "image": "docker.io/library/nginx@sha256:0000000000000000000000000000000000000000000000000000000000000001",
+                "replicas": 1, "cpu_millis": null, "memory_mib": null, "readiness": null,
+                "resolved": true}],
+            "bindings": bindings,
+            "variables": super::super::plan_variables(&config, &config.environments[0], variables),
+        }))?;
+        let resource = workload_resource(&plan, &plan.workloads[0]);
+        let host = format!("endpoint-{}", endpoint.simple());
+        assert_eq!(
+            resource["spec"]["template"]["spec"]["containers"][0]["env"],
+            json!([
+                {"name": "PGPASSWORD", "valueFrom": {"secretKeyRef":
+                    {"name": format!("secret-{}", secret.simple()), "key": "value"}}},
+                {"name": "MODE", "value": "production"},
+                {"name": "PGHOST", "value": host},
+                {"name": "PGPORT", "value": "5432"},
+                {"name": "PGUSER", "value": "reservations"},
+                {"name": "PGDATABASE", "value": "vaulnaire"},
+                {"name": "DATABASE_URL",
+                    "value": format!("postgresql://reservations:$(PGPASSWORD)@{host}:5432/vaulnaire")}
+            ])
+        );
         Ok(())
     }
 

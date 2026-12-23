@@ -1,7 +1,7 @@
 pub(super) mod exposure;
 mod kubernetes;
 mod lifecycle;
-mod networking;
+pub(super) mod networking;
 pub(super) mod reconciliation;
 pub(super) mod registry;
 mod rollback;
@@ -120,10 +120,12 @@ fn runtime_variables(environment: &super::configuration::Environment) -> Vec<Var
 }
 
 /// The variables set at run time on each component: those of the environment,
-/// then those derived from PostgreSQL components.
+/// then those derived from PostgreSQL components, then `connections`, the
+/// plain variables of connections to them.
 fn plan_variables(
     configuration: &Configuration,
     environment: &super::configuration::Environment,
+    connections: Vec<super::configuration::Variable>,
 ) -> Vec<Variable> {
     let mut variables = runtime_variables(environment);
     variables.extend(
@@ -135,6 +137,11 @@ fn plan_variables(
                 value,
             }),
     );
+    variables.extend(connections.into_iter().map(|variable| Variable {
+        component: variable.component_id,
+        name: variable.name,
+        value: variable.value,
+    }));
     variables
 }
 
@@ -318,13 +325,17 @@ pub(super) async fn enqueue_with_artifacts(
         .iter()
         .map(|component| workload(component, environment, builds))
         .collect::<Result<Vec<_>, Error>>()?;
-    let passwords = super::postgres::password_bindings(&configuration)?;
+    // Secret references come first in the container environment, so that
+    // `DATABASE_URL` can expand `$(PGPASSWORD)`, a variable defined before it.
+    let (connections, connection_passwords) = super::connection_variables::derive(&configuration);
+    let mut passwords = super::postgres::password_bindings(&configuration)?;
+    passwords.extend(connection_passwords);
     let bindings = super::secrets::resolve(db, app, environment, &passwords).await?;
     let mut plan = Plan {
         environment: target,
         namespace: environment.namespace.clone(),
         workloads,
-        variables: plan_variables(&configuration, environment),
+        variables: plan_variables(&configuration, environment, connections),
         network: configuration.network,
         volumes: configuration.volumes,
         bindings,

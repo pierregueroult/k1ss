@@ -53,13 +53,15 @@ A build secret has a mode:
 | **BuildKit secret** default | `RUN --mount=type=secret,id=NAME ...` reads `/run/secrets/NAME` | Only the `RUN` step that mounts it. It is not written to a layer or to the image history        |
 | **Build argument**          | `ARG NAME`                                                      | The `buildctl` process arguments, the image config history and any layer the build writes it to |
 
+A `RUN` step reads a BuildKit secret as a file, or as an environment variable of that step only with the `env` option, for example `RUN --mount=type=secret,id=DATABASE_URL,env=DATABASE_URL npm run generate` ([Docker build secrets](https://docs.docker.com/build/building/secrets/)). The [connection variables](applications.md#connection-variables) of a database follow the same rules: `PGPASSWORD` and `DATABASE_URL` are always BuildKit secrets, the controller building `DATABASE_URL` with the real password just before the build, and the build identity counts the password secret by its ID and version, never by its value.
+
 Choose **Build argument** only for a tool that cannot read a secret file. The dashboard warns that the value stays readable in the image layers and history, and anyone who can pull the image can read it. A `RUN` step that ignores an error reading the secret, for example `cat /run/secrets/NAME || true`, still succeeds: the build does not check that a mounted secret was used. Do not write a secret into the image yourself, for example by echoing it into a file, and do not write it in the Dockerfile: each `RUN` command line is recorded in the image history.
 
 Build-only secrets are never provisioned at runtime. Rotating a secret bound at runtime redeploys the new value at once; when the same secret is also bound for builds, the rotation also queues a rebuild, which deploys again.
 
 ### Build logs and masking
 
-The log is written by the controller, masked before it reaches the disk, and read page by page from `GET /api/applications/<id>/builds/<build>/log?offset=<bytes>`. Only owners and admins can read it, and the dashboard shows the **Log** button to them only. The dashboard follows it while the build is queued or running, and retries every 2 s after a lost connection, a `409` or a server error. Masking replaces every value of the build secrets, in both modes, and the registry push password with `****`. It has limits:
+The log is written by the controller, masked before it reaches the disk, and read page by page from `GET /api/applications/<id>/builds/<build>/log?offset=<bytes>`. Only owners and admins can read it, and the dashboard shows the **Log** button to them only. The dashboard follows it while the build is queued or running, and retries every 2 s after a lost connection, a `409` or a server error. Masking replaces every value of the build secrets, in both modes, the password inside a `DATABASE_URL` built for a connection, and the registry push password with `****`. It has limits:
 
 - Values shorter than 4 bytes are not masked, because they would hide ordinary words.
 - It works line by line. A value split across two output lines is not recognized; a multi-line value is masked through each of its lines.

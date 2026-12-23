@@ -404,10 +404,28 @@ pub(super) async fn materialize(
 }
 
 /// The value of every secret build input, at the version the build was queued
-/// with, for buildctl only: it stays in memory. Errors name the variable,
-/// never the value.
+/// with, for buildctl only: it stays in memory. A database URL gets its full
+/// value, password included. Errors name the variable, never the value.
 pub(crate) async fn build_values(
     db: &impl ConnectionTrait,
+    app: Uuid,
+    environment: Uuid,
+    inputs: Vec<super::BuildInput>,
+) -> Result<Vec<(super::BuildInput, Option<String>)>, String> {
+    build_values_in(
+        db,
+        Path::new(crate::path::DATA_DIR),
+        app,
+        environment,
+        inputs,
+    )
+    .await
+}
+
+/// [`build_values`], with the key kept in `directory`.
+pub(super) async fn build_values_in(
+    db: &impl ConnectionTrait,
+    directory: &Path,
     app: Uuid,
     environment: Uuid,
     inputs: Vec<super::BuildInput>,
@@ -415,9 +433,13 @@ pub(crate) async fn build_values(
     let mut key = None;
     let mut values = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let super::InputKind::Secret { id, version, .. } = input.kind else {
-            values.push((input, None));
-            continue;
+        let (id, version) = match &input.kind {
+            super::InputKind::Plain(_) => {
+                values.push((input, None));
+                continue;
+            }
+            super::InputKind::Secret { id, version, .. }
+            | super::InputKind::DatabaseUrl { id, version, .. } => (*id, *version),
         };
         let name = &input.name;
         if version == 0 {
@@ -433,7 +455,7 @@ pub(crate) async fn build_values(
         }
         if key.is_none() {
             key = Some(
-                vault::key(Path::new(crate::path::DATA_DIR), false)
+                vault::key(directory, false)
                     .map_err(|_| "Application secret storage is unavailable".to_owned())?,
             );
         }
@@ -454,6 +476,15 @@ pub(crate) async fn build_values(
         .and_then(|encoded| STANDARD.decode(encoded).ok())
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .ok_or_else(|| format!("The secret bound to {name} cannot be decrypted"))?;
+        let value = match &input.kind {
+            super::InputKind::DatabaseUrl {
+                user,
+                host,
+                database,
+                ..
+            } => super::connection_variables::url(user, &value, host, database),
+            _ => value,
+        };
         values.push((input, Some(value)));
     }
     Ok(values)

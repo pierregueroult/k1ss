@@ -28,6 +28,32 @@ pub(super) struct Connection {
     pub(super) id: Uuid,
     pub(super) source_id: Uuid,
     pub(super) endpoint_id: Uuid,
+    /// Overrides of the variables a connection to a PostgreSQL component
+    /// injects into its source: a key left out keeps its default name, is
+    /// enabled and is set at run time only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) variables: Vec<ConnectionVariable>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ConnectionVariable {
+    pub(super) key: Key,
+    pub(super) name: String,
+    pub(super) enabled: bool,
+    pub(super) build: bool,
+}
+
+/// A variable a connection to a PostgreSQL component injects.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Key {
+    DatabaseUrl,
+    Host,
+    Port,
+    User,
+    Password,
+    Database,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]

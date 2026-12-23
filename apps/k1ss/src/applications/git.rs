@@ -81,8 +81,8 @@ pub(crate) struct BuildSpec {
     pub(crate) inputs: Vec<BuildInput>,
 }
 
-/// One build input as it enters the build identity: a secret counts by its
-/// ID, version and mode, never by its value.
+/// One build input as it enters the build identity: a secret, or a database
+/// URL that embeds one, counts by its ID and version, never by its value.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 enum IdentityInput<'a> {
@@ -95,6 +95,14 @@ enum IdentityInput<'a> {
         id: Uuid,
         version: i32,
         mode: BuildMode,
+    },
+    DatabaseUrl {
+        name: &'a str,
+        id: Uuid,
+        version: i32,
+        user: &'a str,
+        host: &'a str,
+        database: &'a str,
     },
 }
 
@@ -110,6 +118,20 @@ impl<'a> From<&'a BuildInput> for IdentityInput<'a> {
                 id: *id,
                 version: *version,
                 mode: *mode,
+            },
+            InputKind::DatabaseUrl {
+                id,
+                version,
+                user,
+                host,
+                database,
+            } => Self::DatabaseUrl {
+                name: &input.name,
+                id: *id,
+                version: *version,
+                user,
+                host,
+                database,
             },
         }
     }

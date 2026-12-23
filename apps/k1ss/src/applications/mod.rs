@@ -1,4 +1,5 @@
 mod configuration;
+pub(crate) mod connection_variables;
 pub(crate) mod deployment;
 pub(crate) mod detection;
 pub(crate) mod git;
@@ -33,6 +34,9 @@ pub(crate) enum Error {
     Invalid(&'static str),
     #[error("{0}")]
     Conflict(&'static str),
+    /// A variable name that a component would receive twice.
+    #[error("{name} is already defined for {component}")]
+    Defined { name: String, component: String },
     #[error("Application not found")]
     NotFound,
     #[error(transparent)]
