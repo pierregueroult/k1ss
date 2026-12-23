@@ -3,10 +3,13 @@
 //! so the rules are tested on plain values.
 //!
 //! Dockerfile syntax (instructions, escape directive, line continuation,
-//! `EXPOSE`, `COPY`, `ADD`, stages):
-//! <https://docs.docker.com/reference/dockerfile/>
+//! `EXPOSE`, `COPY`, `ADD`, stages, here-documents):
+//! <https://docs.docker.com/reference/dockerfile/>. The parser drops a
+//! byte-order mark, skips blank lines inside a continuation, and opens
+//! here-documents only in `RUN`, `COPY` and `ADD`:
+//! <https://github.com/moby/buildkit/blob/master/frontend/dockerfile/parser/parser.go>
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -57,13 +60,17 @@ pub(crate) fn propose(
         .map(|path| {
             let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
             let parsed = read(path).map(|text| parse(&text)).unwrap_or_default();
-            // A source missing next to the Dockerfile but present at the root
-            // means the image is built from the root.
-            let from_root = !directory.is_empty()
-                && parsed
-                    .sources
-                    .iter()
-                    .any(|source| !tree.contains(directory, source) && tree.contains("", source));
+            // A source missing next to the Dockerfile but present at the root,
+            // or a path naming the Dockerfile's own folder, means the image is
+            // built from the root.
+            let from_root =
+                !directory.is_empty()
+                    && (parsed.sources.iter().any(|source| {
+                        !tree.contains(directory, source) && tree.contains("", source)
+                    }) || parsed
+                        .paths
+                        .iter()
+                        .any(|path| names_folder(path, directory)));
             let context = if directory.is_empty() || from_root {
                 "."
             } else {
@@ -151,6 +158,8 @@ impl<'a> Tree<'a> {
 struct Parsed {
     port: Option<u16>,
     sources: Vec<String>,
+    /// Words holding a `/` in `COPY`, `ADD`, `RUN` and `WORKDIR`.
+    paths: Vec<String>,
 }
 
 fn parse(text: &str) -> Parsed {
@@ -164,23 +173,62 @@ fn parse(text: &str) -> Parsed {
             // Each stage starts without the ports of the previous one.
             "FROM" => parsed.port = None,
             "EXPOSE" => parsed.port = first_port(arguments),
-            "COPY" | "ADD" => parsed.sources.extend(copy_sources(arguments)),
+            "COPY" | "ADD" => {
+                parsed.sources.extend(copy_sources(arguments));
+                parsed.paths.extend(path_words(arguments));
+            }
+            "RUN" | "WORKDIR" => parsed.paths.extend(path_words(arguments)),
             _ => {}
         }
     }
     parsed
 }
 
-/// The logical instructions of a Dockerfile: comment lines dropped, lines
-/// ending with the escape character joined, here-document bodies skipped.
+/// Whether `path`, a word of the Dockerfile, names `folder`: a relative
+/// path that starts with it (`apps/web`, `./apps/web/src`), or an absolute
+/// path that holds it (`/app/apps/web`) when it has two segments or more, as
+/// a one-segment folder such as `/app` is too common a container path.
+fn names_folder(path: &str, folder: &str) -> bool {
+    if let Some(absolute) = path.strip_prefix('/') {
+        folder.contains('/') && format!("/{absolute}/").contains(&format!("/{folder}/"))
+    } else {
+        let relative = path.trim_start_matches("./");
+        relative == folder
+            || relative
+                .strip_prefix(folder)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+/// The words of an instruction that hold a `/`, split on whitespace, quotes
+/// and shell or JSON punctuation (`--filter=./apps/web`, `["apps/web", ...]`),
+/// then on `:` (`PATH=/bin:/app/apps/web/bin`). URLs and `git@` remotes are
+/// not paths.
+fn path_words(arguments: &str) -> impl Iterator<Item = String> + '_ {
+    arguments
+        .split(|c: char| c.is_whitespace() || "\"'=,;&|()[]{}<>".contains(c))
+        .filter(|word| !word.contains("://") && !word.starts_with("git@"))
+        .flat_map(|word| word.split(':'))
+        .filter(|word| word.contains('/'))
+        .map(str::to_owned)
+}
+
+/// The logical instructions of a Dockerfile: a leading byte-order mark
+/// dropped, comment and blank lines dropped (inside a continuation too),
+/// lines ending with the escape character joined, here-document bodies
+/// skipped.
 fn instructions(text: &str) -> Vec<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let escape = escape_character(text);
-    let mut lines = text.lines();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut index = 0;
     let mut instructions = Vec::new();
     let mut current = String::new();
-    while let Some(line) = lines.next() {
+    let mut ends: Option<HeredocEnds> = None;
+    while let Some(line) = lines.get(index) {
+        index += 1;
         let trimmed = line.trim();
-        if trimmed.starts_with('#') || current.is_empty() && trimmed.is_empty() {
+        if trimmed.starts_with('#') || trimmed.is_empty() {
             continue;
         }
         let body = line.trim_end();
@@ -190,17 +238,11 @@ fn instructions(text: &str) -> Vec<String> {
             continue;
         }
         current.push_str(body);
-        for (delimiter, tabs) in heredocs(&current) {
-            for line in lines.by_ref() {
-                let line = if tabs {
-                    line.trim_start_matches('\t')
-                } else {
-                    line
-                };
-                if line == delimiter {
-                    break;
-                }
-            }
+        let opened = heredocs(&current);
+        if !opened.is_empty() {
+            index = ends
+                .get_or_insert_with(|| HeredocEnds::new(&lines))
+                .skip(&opened, index);
         }
         instructions.push(std::mem::take(&mut current));
     }
@@ -226,25 +268,139 @@ fn escape_character(text: &str) -> char {
     '\\'
 }
 
-/// The delimiters of the here-documents an instruction opens (`<<EOF`,
-/// `<<-EOF`, `<<"EOF"`), with whether leading tabs are stripped.
-fn heredocs(instruction: &str) -> Vec<(String, bool)> {
-    instruction
-        .split_whitespace()
-        .filter_map(|word| word.strip_prefix("<<"))
+/// The lines of a Dockerfile that can end a here-document, indexed once so
+/// each opener finds its end in one lookup and the parse stays linear: by
+/// line as written, and without its leading tabs for `<<-`.
+struct HeredocEnds<'a> {
+    exact: HashMap<&'a str, Vec<usize>>,
+    tabbed: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> HeredocEnds<'a> {
+    fn new(lines: &[&'a str]) -> Self {
+        let mut exact: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut tabbed: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, line) in lines.iter().enumerate() {
+            exact.entry(line).or_default().push(index);
+            tabbed
+                .entry(line.trim_start_matches('\t'))
+                .or_default()
+                .push(index);
+        }
+        Self { exact, tabbed }
+    }
+
+    /// The index of the first line after the bodies of `opened`, read from
+    /// `index`. A delimiter never found is not a here-document: Docker
+    /// refuses the file, and the lines stay read as instructions.
+    fn skip(&self, opened: &[Heredoc], mut index: usize) -> usize {
+        for heredoc in opened {
+            let lines = if heredoc.tabs {
+                &self.tabbed
+            } else {
+                &self.exact
+            };
+            let end = lines
+                .get(heredoc.delimiter.as_str())
+                .and_then(|ends| ends.get(ends.partition_point(|end| *end < index)).copied());
+            match end {
+                Some(end) => index = end + 1,
+                None => break,
+            }
+        }
+        index
+    }
+}
+
+struct Heredoc {
+    delimiter: String,
+    /// `<<-`: leading tabs are stripped from the body and the end line.
+    tabs: bool,
+}
+
+/// The here-documents a `RUN`, `COPY` or `ADD` opens, read as BuildKit does:
+/// an unquoted word matching `^(\d*)<<(-?)([^<]*)$` (`<<EOF`, `<<-EOF`,
+/// `3<<EOF`, `<<"END-OF-FILE"`), its delimiter the rest of the word with
+/// quotes and escapes removed. A `<<` inside quotes or followed by another
+/// `<` opens none.
+fn heredocs(instruction: &str) -> Vec<Heredoc> {
+    let words = shell_words(instruction);
+    let opens = words.first().is_some_and(|keyword| {
+        ["RUN", "COPY", "ADD"]
+            .iter()
+            .any(|name| keyword.eq_ignore_ascii_case(name))
+    });
+    if !opens {
+        return Vec::new();
+    }
+    words
+        .iter()
+        .filter_map(|word| {
+            word.trim_start_matches(|c: char| c.is_ascii_digit())
+                .strip_prefix("<<")
+        })
+        .filter(|word| !word.contains('<'))
         .filter_map(|word| {
             let (word, tabs) = match word.strip_prefix('-') {
                 Some(word) => (word, true),
                 None => (word, false),
             };
-            let word = word.trim_matches(|c| c == '"' || c == '\'');
-            let delimiter: String = word
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            (!delimiter.is_empty()).then_some((delimiter, tabs))
+            let delimiter = unquote(word);
+            (!delimiter.is_empty()).then_some(Heredoc { delimiter, tabs })
         })
         .collect()
+}
+
+/// A shell word with its quotes and escapes removed: `"E"OF` is `EOF`.
+fn unquote(word: &str) -> String {
+    let mut text = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for character in word.chars() {
+        if escaped {
+            escaped = false;
+            text.push(character);
+        } else if quote == Some(character) {
+            quote = None;
+        } else if quote.is_none() && (character == '"' || character == '\'') {
+            quote = Some(character);
+        } else if character == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else {
+            text.push(character);
+        }
+    }
+    text
+}
+
+/// The words of a shell line, split on whitespace outside quotes, quotes and
+/// escapes kept as written.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for character in line.chars() {
+        if escaped {
+            escaped = false;
+        } else if quote == Some(character) {
+            quote = None;
+        } else if quote.is_none() && (character == '"' || character == '\'') {
+            quote = Some(character);
+        } else if character == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote.is_none() && character.is_whitespace() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            continue;
+        }
+        word.push(character);
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
 }
 
 /// The first numeric port of an `EXPOSE`: `8080/tcp` is 8080, a range gives
@@ -498,6 +654,225 @@ mod tests {
             context("FROM a\nCOPY \\\n  go.mod \\\n  main.go /src/\n", &[]),
             "."
         );
+    }
+
+    #[test]
+    fn a_dockerfile_naming_its_own_folder_is_built_from_the_root() {
+        let turbo = "FROM node:22-alpine AS base\n\n\
+            FROM base AS builder\n\
+            WORKDIR /app\n\
+            RUN npm install -g turbo@^2\n\
+            COPY . .\n\
+            RUN turbo prune web --docker\n\n\
+            FROM base AS installer\n\
+            WORKDIR /app\n\
+            COPY --from=builder /app/out/json/ .\n\
+            RUN npm ci\n\
+            COPY --from=builder /app/out/full/ .\n\
+            RUN npx turbo run build\n\n\
+            FROM base AS runner\n\
+            WORKDIR /app\n\
+            USER node\n\
+            COPY --from=installer --chown=node:node /app/apps/web/.next/standalone ./\n\
+            COPY --from=installer --chown=node:node /app/apps/web/.next/static ./apps/web/.next/static\n\
+            EXPOSE 3000\n\
+            CMD [\"node\", \"apps/web/server.js\"]\n";
+        let proposals = run(
+            &[
+                ("package.json", "{}"),
+                ("package-lock.json", "{}"),
+                ("turbo.json", "{}"),
+                ("apps/web/Dockerfile", turbo),
+                ("apps/web/package.json", "{}"),
+                (
+                    "apps/api/Dockerfile",
+                    "FROM node:22\nWORKDIR /app\nCOPY . .\nRUN npm ci\nEXPOSE 8080\n",
+                ),
+                ("apps/api/package.json", "{}"),
+            ],
+            "auberge-marnegrise",
+        );
+        assert_eq!(
+            proposals,
+            [
+                proposal("api", "apps/api", "apps/api/Dockerfile", Some(8080)),
+                proposal("web", ".", "apps/web/Dockerfile", Some(3000)),
+            ]
+        );
+
+        let context = |path: &str, text: &str| run(&[(path, text)], "app")[0].context.clone();
+        let web = "apps/web/Dockerfile";
+        assert_eq!(
+            context(web, "FROM a\nCOPY . .\nWORKDIR /repo/apps/web\n"),
+            "."
+        );
+        assert_eq!(
+            context(
+                web,
+                "FROM a\nCOPY . .\nRUN pnpm --filter=./apps/web build\n"
+            ),
+            "."
+        );
+        assert_eq!(
+            context(web, "FROM a\nCOPY . .\nRUN cd apps/web && make\n"),
+            "."
+        );
+        // A glob is never looked up at the root; only its path names the folder.
+        assert_eq!(context(web, "FROM a\nCOPY apps/web/*.json ./\n"), ".");
+        assert_eq!(
+            context(web, "FROM a\nADD [\"apps/web/x.json\", \"/srv/\"]\n"),
+            "."
+        );
+        assert_eq!(context(web, "FROM a\nRUN sh -c 'ls /app/apps/web'\n"), ".");
+        // Only a whole folder path in COPY, ADD, RUN or WORKDIR counts.
+        assert_eq!(
+            context(web, "FROM a\nCOPY . .\nRUN ls /srv/apps/website\n"),
+            "apps/web"
+        );
+        assert_eq!(
+            context(web, "FROM a\nCOPY . .\nRUN ls /srv/myapps/web\n"),
+            "apps/web"
+        );
+        assert_eq!(
+            context(web, "FROM a\nCOPY . .\nRUN ls ../apps/web\n"),
+            "apps/web"
+        );
+        assert_eq!(
+            context(web, "FROM a\nCOPY . .\nCMD node apps/web/server.js\n"),
+            "apps/web"
+        );
+        assert_eq!(
+            context(
+                web,
+                "FROM a\nCOPY . .\nRUN curl -o x https://host.test/apps/web/x\n"
+            ),
+            "apps/web"
+        );
+        assert_eq!(
+            context(web, "FROM a\nADD git@host.test:x/apps/web.git /src\n"),
+            "apps/web"
+        );
+        assert_eq!(
+            context(web, "FROM a\nENV PATH=/bin:/app/apps/web/bin\nRUN x\n"),
+            "apps/web"
+        );
+        assert_eq!(
+            context(web, "FROM a\nCOPY . .\nRUN PATH=/bin:/app/apps/web/bin x\n"),
+            "."
+        );
+        assert_eq!(
+            context(web, "FROM a\n# RUN cd apps/web\nCOPY . .\n"),
+            "apps/web"
+        );
+        assert_eq!(
+            context(web, "FROM a\nCOPY <<EOF /x\ncd apps/web\nEOF\n"),
+            "apps/web"
+        );
+        // A one-segment folder is too common a container path to count when
+        // absolute, and a bare word is not a path.
+        assert_eq!(
+            context("app/Dockerfile", "FROM a\nWORKDIR /app\nCOPY . /app\n"),
+            "app"
+        );
+        assert_eq!(
+            context(
+                "web/Dockerfile",
+                "FROM a\nCOPY . .\nRUN pnpm --filter web build\n"
+            ),
+            "web"
+        );
+        assert_eq!(
+            context("web/Dockerfile", "FROM a\nRUN cd web/src && make\n"),
+            "."
+        );
+    }
+
+    #[test]
+    fn odd_layouts_keep_the_port() {
+        let port = |text: &str| run(&[("Dockerfile", text)], "app")[0].port;
+        assert_eq!(port("\u{feff}FROM a\nEXPOSE 80\n"), Some(80));
+        assert_eq!(
+            port("\u{feff}# escape=`\nFROM a\nEXPOSE `\n  6100\n"),
+            Some(6100)
+        );
+        assert_eq!(port("FROM a\nEXPOSE \\\n\n  6000\n"), Some(6000));
+        assert_eq!(
+            port("FROM a\nEXPOSE \\\n   \n# note\n\n  6000\n"),
+            Some(6000)
+        );
+        assert_eq!(
+            port("FROM a\nRUN sh -c \"cat <<EOF > /x\"\nEXPOSE 4321\n"),
+            Some(4321)
+        );
+        assert_eq!(
+            port("FROM a\nRUN echo 'a <<EOF b'\nEXPOSE 4321\n"),
+            Some(4321)
+        );
+        assert_eq!(port("FROM a\nRUN cat <<<EOF\nEXPOSE 4321\n"), Some(4321));
+        assert_eq!(port("FROM a\nLABEL note <<EOF\nEXPOSE 4321\n"), Some(4321));
+        // Docker refuses an unterminated here-document; the lines stay read.
+        assert_eq!(port("FROM a\nRUN cat <<EOF\nEXPOSE 4321\n"), Some(4321));
+        // A delimiter is the whole word, quotes removed, as BuildKit reads it.
+        assert_eq!(
+            port("FROM a\nEXPOSE 4321\nRUN <<END-OF-FILE\nEXPOSE 1234\nEND-OF-FILE\n"),
+            Some(4321)
+        );
+        assert_eq!(
+            port("FROM a\nEXPOSE 4321\nRUN <<'my eof' sh\nEXPOSE 1234\nmy eof\n"),
+            Some(4321)
+        );
+        assert_eq!(
+            port("FROM a\nEXPOSE 4321\nRUN <<E\"O\"F\nEXPOSE 1234\nEOF\n"),
+            Some(4321)
+        );
+        // `<<-` strips leading tabs from the body and the delimiter line.
+        assert_eq!(
+            port("FROM a\nEXPOSE 4321\nRUN <<-EOF\n\tEXPOSE 1234\n\t\tEOF\n"),
+            Some(4321)
+        );
+        assert_eq!(
+            port("FROM a\nEXPOSE 4321\nRUN <<EOF\nx\n\tEOF\nEXPOSE 1234\nEOF\n"),
+            Some(4321)
+        );
+        assert_eq!(
+            port("FROM a\nEXPOSE 4321\nCOPY <<EOF /etc/x\nEXPOSE 1234\nEOF\n"),
+            Some(4321)
+        );
+        assert_eq!(
+            port("FROM a\nEXPOSE 4321\nADD <<EOF /etc/x\nEXPOSE 1234\nEOF\n"),
+            Some(4321)
+        );
+        assert_eq!(
+            port("FROM a\nEXPOSE 4321\nrun <<EOF\nEXPOSE 1234\nEOF\n"),
+            Some(4321)
+        );
+        // Real here-documents are still skipped.
+        assert_eq!(
+            port("FROM a\nRUN 3<<EOF cat <&3\nEXPOSE 1234\nEOF\nEXPOSE 4321\n"),
+            Some(4321)
+        );
+        assert_eq!(
+            port("FROM a\nRUN <<\"EOT\" bash\nEXPOSE 1234\nEOT\nEXPOSE 4321\n"),
+            Some(4321)
+        );
+    }
+
+    #[test]
+    fn many_unterminated_heredocs_are_read_in_linear_time() {
+        // Each opener looks its delimiter up once in a map of line positions,
+        // so the work grows with the file, not with openers times lines.
+        let mut same = String::from("FROM a\n");
+        let mut distinct = String::from("FROM a\n");
+        for index in 0..8000 {
+            same.push_str("RUN <<A\n");
+            distinct.push_str(&format!("RUN <<A{index}\n"));
+        }
+        same.push_str("EXPOSE 4321\n");
+        distinct.push_str("EXPOSE 4321\n");
+        let started = std::time::Instant::now();
+        assert_eq!(run(&[("Dockerfile", &same)], "app")[0].port, Some(4321));
+        assert_eq!(run(&[("Dockerfile", &distinct)], "app")[0].port, Some(4321));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

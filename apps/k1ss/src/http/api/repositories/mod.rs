@@ -13,6 +13,7 @@ use axum::{
 };
 use sea_orm::DatabaseTransaction;
 use serde::{Deserialize, Serialize};
+use tokio::sync::OwnedSemaphorePermit;
 use uuid::Uuid;
 
 use super::auth::{AuthState, input, protect};
@@ -126,21 +127,26 @@ async fn dockerfiles(
     if !valid_branch(&branch) {
         return Err(DetectionError::NotFound("Branch not found"));
     }
-    let Some(_slot) = store.detection() else {
+    let Some(slot) = store.detection() else {
         return Err(DetectionError::Unavailable(
             "Dockerfile detection is busy, please retry",
         ));
     };
-    tokio::time::timeout(DETECTION_DEADLINE, detect(&store, &name, &branch))
+    tokio::time::timeout(DETECTION_DEADLINE, detect(&store, &name, &branch, slot))
         .await
         .map_err(|_| DetectionError::Unavailable("Dockerfile detection took too long"))?
         .map(Json)
 }
 
+/// Reads the branch, then proposes on a blocking thread: building the tree of
+/// a large commit and parsing the Dockerfiles must not stall the runtime.
+/// The blocking task owns `slot`, so a detection cut by the deadline still
+/// counts against the limit until its parse ends.
 async fn detect(
     store: &Store,
     repository: &str,
     branch: &str,
+    slot: OwnedSemaphorePermit,
 ) -> Result<Vec<Proposal>, DetectionError> {
     let commit = tree::head(store, repository, branch)
         .await
@@ -159,14 +165,19 @@ async fn detect(
         if let Ok(Some(bytes)) =
             tree::blob(store, repository, &commit, path, detection::MAX_DOCKERFILE).await
         {
-            contents.insert(path, String::from_utf8_lossy(&bytes).into_owned());
+            contents.insert(
+                path.to_owned(),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            );
         }
     }
-    Ok(detection::propose(
-        &files,
-        |path| contents.get(path).cloned(),
-        repository,
-    ))
+    let repository = repository.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        detection::propose(&files, |path| contents.get(path).cloned(), &repository)
+    })
+    .await
+    .map_err(|error| DetectionError::Internal(error.into()))
 }
 
 async fn list_tokens(
