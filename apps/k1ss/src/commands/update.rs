@@ -34,6 +34,9 @@ struct Layout {
     command: PathBuf,
     /// The command running this update.
     running: PathBuf,
+    /// Where the `SHA256SUMS` of the installed releases are kept for the
+    /// service.
+    sums: PathBuf,
 }
 
 impl Layout {
@@ -117,6 +120,7 @@ pub(super) fn run(version: Option<String>, rollback: bool) -> Result<()> {
         database: crate::path::database_file(),
         command: PathBuf::from(COMMAND),
         running: env::current_exe().context("Failed to find the running k1ss command")?,
+        sums: PathBuf::from(release::VERIFIED_SUMS_DIR),
     };
     let outcome = if rollback {
         roll_back(&layout, &Systemd)?
@@ -206,8 +210,19 @@ fn target_version(requested: Option<String>, update: &UpdateConfig) -> Result<St
     Ok(version)
 }
 
-fn fetch(release: &Release, architecture: &str, staging: &Path) -> Result<PathBuf> {
-    Ok(release::fetch_binary(release, architecture, staging)?.path)
+/// A staged binary and the `SHA256SUMS` its archive was checked against.
+struct Fetched {
+    binary: PathBuf,
+    sums: String,
+}
+
+fn fetch(release: &Release, architecture: &str, staging: &Path) -> Result<Fetched> {
+    let sums = release::fetch_sums(release)?;
+    let staged = release::fetch_binary(release, architecture, staging, &sums)?;
+    Ok(Fetched {
+        binary: staged.path,
+        sums,
+    })
 }
 
 /// Runs `restart` from the staged binary, which installs itself and its units,
@@ -235,15 +250,16 @@ fn ensure_controller(service: &impl Service) -> Result<()> {
     Ok(())
 }
 
-/// Stages `release` with `fetch`, checks the version it reports, saves the
-/// database and hands the binary to `install`. The staged files are removed
+/// Stages `release` with `fetch`, checks the version it reports, keeps the
+/// `SHA256SUMS` it was checked against for the service, saves the database
+/// and hands the binary to `install`. The staged files are removed
 /// afterwards, whatever happened.
 fn update(
     layout: &Layout,
     service: &impl Service,
     release: &Release,
     architecture: &str,
-    fetch: impl FnOnce(&Release, &str, &Path) -> Result<PathBuf>,
+    fetch: impl FnOnce(&Release, &str, &Path) -> Result<Fetched>,
     install: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<Outcome> {
     release::validate_version(&release.version)?;
@@ -273,14 +289,19 @@ fn update(
     let directory = layout.staging.join(&to);
     let result = private_directory(&directory.join(architecture), 4)
         .and_then(|staging| fetch(release, architecture, &staging))
-        .and_then(|staged| {
-            let reported = binary_version(&staged)?;
+        .and_then(|fetched| {
+            let reported = binary_version(&fetched.binary)?;
             ensure!(
                 reported == to,
                 "The downloaded binary reports k1ss {reported}, not {to}"
             );
+            // Before the new binary starts: from then on, the service checks
+            // the release it hands to the Agents against this file, so that
+            // assets replaced on the release since never reach them.
+            release::keep_verified_sums(&layout.sums, &to, &fetched.sums)
+                .context("Failed to keep the SHA256SUMS of the release for the service")?;
             let backup = back_up(layout, &from)?;
-            install(&staged)?;
+            install(&fetched.binary)?;
             Ok(backup)
         });
     if let Err(error) = fs::remove_dir_all(&directory)
@@ -363,10 +384,7 @@ fn binary_version(binary: &Path) -> Result<String> {
         output.status
     );
     let reported = String::from_utf8_lossy(&output.stdout);
-    let version = reported
-        .strip_prefix("k1ss ")
-        .map(str::trim_end)
-        .unwrap_or_default();
+    let version = version::reported(&reported).unwrap_or_default();
     release::validate_version(version)
         .with_context(|| format!("{} reports no k1ss version", binary.display()))?;
     Ok(version.to_owned())
@@ -505,6 +523,7 @@ mod tests {
             database: root.path().join("k1ss.db"),
             command: root.path().join("bin/k1ss"),
             running: root.path().join("debug-k1ss"),
+            sums: root.path().join("etc/releases"),
         };
         fs::create_dir(&layout.binaries)?;
         if let Some(version) = installed {
@@ -557,16 +576,21 @@ mod tests {
         }
     }
 
+    const SUMS: &str = "0123  k1ss-0.3.0-x86_64-linux.tar.gz\n";
+
     /// A fetcher staging a binary that reports `reported`.
-    fn stages(reported: &str) -> impl FnOnce(&Release, &str, &Path) -> Result<PathBuf> {
+    fn stages(reported: &str) -> impl FnOnce(&Release, &str, &Path) -> Result<Fetched> {
         stages_script(script(reported))
     }
 
-    fn stages_script(contents: String) -> impl FnOnce(&Release, &str, &Path) -> Result<PathBuf> {
+    fn stages_script(contents: String) -> impl FnOnce(&Release, &str, &Path) -> Result<Fetched> {
         move |_, _, staging| {
-            let path = staging.join("k1ss");
-            write_executable(&path, &contents)?;
-            Ok(path)
+            let binary = staging.join("k1ss");
+            write_executable(&binary, &contents)?;
+            Ok(Fetched {
+                binary,
+                sums: SUMS.to_owned(),
+            })
         }
     }
 
@@ -592,6 +616,11 @@ mod tests {
                 stages("0.3.0")(release, architecture, staging)
             },
             |staged| {
+                // The service may hand the release to an Agent as soon as it
+                // starts: the sums are there before.
+                let kept = layout.sums.join("0.3.0.SHA256SUMS");
+                assert_eq!(fs::read_to_string(&kept)?, SUMS);
+                assert_eq!(fs::metadata(&kept)?.permissions().mode() & 0o7777, 0o644);
                 installed.replace(Some(fs::read_to_string(staged)?));
                 Ok(())
             },
@@ -798,6 +827,8 @@ mod tests {
         );
 
         assert_eq!(installs.get(), 0);
+        // No binary was vetted, so no sums are kept.
+        assert!(!layout.sums.exists());
         let staged: Vec<_> = fs::read_dir(&layout.staging)?
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<Result<_, _>>()?;

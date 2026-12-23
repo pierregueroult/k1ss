@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
     time::timeout,
 };
@@ -33,8 +33,12 @@ pub(crate) const STAGING_DIR: &str = "/var/lib/k1ss-update";
 const ATTEMPT_FILE: &str = "attempt";
 /// The unit `k1ss agent join` installs.
 pub(crate) const DEFAULT_UNIT: &str = "k1ss-agent.service";
-/// The whole fetch connection, as long as a release download.
-pub(super) const FETCH_DEADLINE: Duration = Duration::from_secs(180);
+/// A fetch stops once no byte of it moved for this long, on either side, so
+/// that a slow uplink still completes while a stalled peer is dropped.
+pub(super) const FETCH_IDLE: Duration = Duration::from_secs(30);
+/// The longest a whole fetch connection may last, however steadily it moves.
+pub(super) const FETCH_LIMIT: Duration = Duration::from_secs(30 * 60);
+const COPY_BUFFER: usize = 64 * 1024;
 const START_DEADLINE: Duration = Duration::from_secs(30);
 /// How long an install that did not restart the Agent is given before it is
 /// reported as failed.
@@ -263,13 +267,14 @@ async fn update(announced: &Announced, unit: &str, directory: &Path) -> Result<D
     announced.check()?;
     let staged = directory.join(format!("k1ss-{}", announced.version));
     let result = async {
-        let fetched = timeout(FETCH_DEADLINE, fetch(announced, directory))
+        let fetched = timeout(FETCH_LIMIT, fetch(announced, directory))
             .await
             .with_context(|| format!("Timed out fetching k1ss {}", announced.version))??;
         let Some(fetched) = fetched else {
             return Ok(Done::Busy);
         };
         let version = &announced.version;
+        ensure_reports(&fetched, version).await?;
         start_install(directory, version, install(&fetched, version, unit)).await?;
         Ok(Done::Installing)
     }
@@ -314,20 +319,50 @@ async fn fetch(announced: &Announced, directory: &Path) -> Result<Option<PathBuf
         fetch: Some(announced.version.clone()),
         ..Hello::current()
     };
-    super::transport::write(&mut stream, &hello).await?;
-    let answer = super::transport::read(&mut stream).await?;
-    receive(&mut stream, answer, announced, directory).await
+    let answer = timeout(FETCH_IDLE, async {
+        super::transport::write(&mut stream, &hello).await?;
+        super::transport::read(&mut stream).await
+    })
+    .await
+    .context("The controller did not answer the fetch")??;
+    receive(&mut stream, answer, announced, directory, FETCH_IDLE).await
+}
+
+/// Copies `reader` to `writer` until `reader` ends, and fails once no byte
+/// could be read or written for `idle`.
+pub(super) async fn copy_idle(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    idle: Duration,
+) -> Result<u64> {
+    let stalled = || format!("No byte moved for {}s", idle.as_secs_f32());
+    let mut buffer = vec![0; COPY_BUFFER];
+    let mut copied = 0;
+    loop {
+        let read = timeout(idle, reader.read(&mut buffer))
+            .await
+            .with_context(stalled)??;
+        if read == 0 {
+            return Ok(copied);
+        }
+        timeout(idle, writer.write_all(&buffer[..read]))
+            .await
+            .with_context(stalled)??;
+        copied += read as u64;
+    }
 }
 
 /// Writes the binary that follows `answer` to `directory/k1ss-<version>`,
-/// mode `0755`, once it is exactly the announced one. `None` when the
-/// controller answers `Proceed`: it cannot send the binary now. On error
-/// nothing is left in `directory`.
+/// mode `0755`, once it is exactly the announced one, and gives up once the
+/// controller sent nothing for `idle`. `None` when the controller answers
+/// `Proceed`: it cannot send the binary now. On error nothing is left in
+/// `directory`.
 pub(super) async fn receive(
     stream: &mut (impl AsyncRead + Unpin),
     answer: Answer,
     announced: &Announced,
     directory: &Path,
+    idle: Duration,
 ) -> Result<Option<PathBuf>> {
     let (version, sha256, size) = match answer {
         Answer::Binary {
@@ -345,10 +380,16 @@ pub(super) async fn receive(
     );
     let (temporary, file) = staging_file(directory)?;
     let mut file = tokio::fs::File::from_std(file);
-    let copied = tokio::io::copy(&mut (&mut *stream).take(size), &mut file).await?;
+    // Never more than the announced size, itself at most MAX_RELEASE_BYTES.
+    let copied = copy_idle(&mut (&mut *stream).take(size), &mut file, idle)
+        .await
+        .with_context(|| format!("The controller stopped sending k1ss {version}"))?;
     ensure!(copied == size, "The binary of k1ss {version} was cut short");
+    let after = timeout(idle, stream.read(&mut [0; 1]))
+        .await
+        .with_context(|| format!("The controller did not close the fetch of k1ss {version}"))??;
     ensure!(
-        stream.read(&mut [0; 1]).await? == 0,
+        after == 0,
         "The controller sent more than the announced size of k1ss {version}"
     );
     file.flush().await?;
@@ -388,6 +429,36 @@ fn staging_file(directory: &Path) -> Result<(NamedTempFile, fs::File)> {
     let temporary = NamedTempFile::new_in(directory)?;
     let file = temporary.as_file().try_clone()?;
     Ok((temporary, file))
+}
+
+/// Refuses a fetched binary that does not report `version`: the Agent would
+/// restart into another version than the controller's, then install it
+/// again every 10 minutes.
+async fn ensure_reports(binary: &Path, version: &str) -> Result<()> {
+    let output = timeout(
+        START_DEADLINE,
+        Command::new(binary)
+            .arg("--version")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .with_context(|| format!("Timed out running {} --version", binary.display()))?
+    .with_context(|| format!("Failed to run {} --version", binary.display()))?;
+    ensure!(
+        output.status.success(),
+        "{} --version failed ({})",
+        binary.display(),
+        output.status
+    );
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let reported = crate::version::reported(&printed);
+    ensure!(
+        reported == Some(version),
+        "The fetched binary reports {:?}, not k1ss {version}",
+        bounded_reason(reported.unwrap_or(printed.trim_end()))
+    );
+    Ok(())
 }
 
 /// A unit name for the install of `version`: `+` is not allowed in one.
@@ -458,9 +529,25 @@ mod tests {
             // The agent stops reading at an error: a failed write is expected then.
             let _ = controller.write_all(&sent).await;
         });
-        let result = receive(&mut agent, answer, announced, directory.path()).await;
+        let result = receive(&mut agent, answer, announced, directory.path(), FETCH_IDLE).await;
         sender.await?;
         result
+    }
+
+    /// Sends each chunk after its pause, then closes the stream.
+    fn trickle(
+        chunks: Vec<(Duration, Vec<u8>)>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let (reader, mut writer) = tokio::io::duplex(1024);
+        let sender = tokio::spawn(async move {
+            for (pause, chunk) in chunks {
+                tokio::time::sleep(pause).await;
+                if writer.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+        });
+        (reader, sender)
     }
 
     fn updater() -> (TempDir, Updater) {
@@ -574,6 +661,81 @@ mod tests {
             ..announced
         };
         assert!(invalid_sum.check().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_slow_fetch_goes_on_while_bytes_keep_coming() -> Result<()> {
+        let idle = Duration::from_millis(200);
+        // Ten chunks 50 ms apart: the whole copy outlasts the idle timeout.
+        let (mut reader, sender) = trickle(vec![(Duration::from_millis(50), vec![7; 100]); 10]);
+        let started = Instant::now();
+        let mut received = Vec::new();
+        assert_eq!(copy_idle(&mut reader, &mut received, idle).await?, 1000);
+        assert!(started.elapsed() > idle, "{:?}", started.elapsed());
+        assert_eq!(received, vec![7; 1000]);
+        sender.await?;
+
+        // A peer that stops sending is dropped after the idle timeout.
+        let (mut reader, sender) = trickle(vec![
+            (Duration::ZERO, vec![7; 100]),
+            (Duration::from_millis(600), vec![7; 100]),
+        ]);
+        let error = copy_idle(&mut reader, &mut Vec::new(), idle)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("No byte moved"), "{error:#}");
+        sender.abort();
+
+        // So is a reader that stops reading.
+        let (_agent, mut controller) = tokio::io::duplex(64);
+        let error = copy_idle(&mut [7; 1024].as_slice(), &mut controller, idle)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("No byte moved"), "{error:#}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_fetch_installs_nothing() -> Result<()> {
+        let directory = TempDir::new()?;
+        let announced = announced(BINARY);
+        let (head, tail) = BINARY.split_at(4);
+        let (mut agent, sender) = trickle(vec![
+            (Duration::ZERO, head.to_vec()),
+            (Duration::from_millis(600), tail.to_vec()),
+        ]);
+        let error = receive(
+            &mut agent,
+            binary_answer(&announced),
+            &announced,
+            directory.path(),
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("No byte moved"), "{error:#}");
+        assert_eq!(entries(&directory), 0);
+        sender.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetched_binary_must_report_the_announced_version() -> Result<()> {
+        let directory = TempDir::new()?;
+        let binary = directory.path().join("k1ss-9.9.9");
+        let write = |script: &str| -> Result<()> {
+            fs::write(&binary, script)?;
+            fs::set_permissions(&binary, Permissions::from_mode(0o755))?;
+            Ok(())
+        };
+        write("#!/bin/sh\necho 'k1ss 9.9.9'\n")?;
+        ensure_reports(&binary, "9.9.9").await?;
+        write("#!/bin/sh\necho 'k1ss 9.9.8'\n")?;
+        let error = ensure_reports(&binary, "9.9.9").await.unwrap_err();
+        assert!(error.to_string().contains("9.9.8"), "{error:#}");
+        write("#!/bin/sh\nexit 3\n")?;
+        assert!(ensure_reports(&binary, "9.9.9").await.is_err());
         Ok(())
     }
 

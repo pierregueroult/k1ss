@@ -40,36 +40,101 @@ pub(crate) struct Staged {
     pub(crate) sha256: String,
 }
 
-/// Downloads the archive of `architecture` and extracts its binary into `staging`.
+impl Release {
+    fn url(&self) -> String {
+        format!("{}/v{}", self.base.trim_end_matches('/'), self.version)
+    }
+}
+
+/// Downloads the `SHA256SUMS` of `release`.
+pub(crate) fn fetch_sums(release: &Release) -> Result<String> {
+    validate_version(&release.version)?;
+    download::fetch_text(
+        "SHA256SUMS of the release",
+        &format!("{}/SHA256SUMS", release.url()),
+        MAX_SUMS_BYTES,
+        release.root.as_deref(),
+    )
+}
+
+/// Downloads the archive of `architecture`, checks it against its sum in
+/// `sums`, the `SHA256SUMS` of `release`, and extracts its binary into
+/// `staging`.
 pub(crate) fn fetch_binary(
     release: &Release,
     architecture: &str,
     staging: &Path,
+    sums: &str,
 ) -> Result<Staged> {
     let archive = archive_name(&release.version, architecture)?;
-    let url = format!(
-        "{}/v{}",
-        release.base.trim_end_matches('/'),
-        release.version
-    );
+    let url = format!("{}/{archive}", release.url());
     let root = release.root.as_deref();
-    let sums = download::fetch_text(
-        "SHA256SUMS of the release",
-        &format!("{url}/SHA256SUMS"),
-        MAX_SUMS_BYTES,
-        root,
-    )?;
     stage(
         &archive,
         architecture,
-        &sums,
+        sums,
         staging,
         MAX_RELEASE_BYTES,
-        |sha256| {
-            let url = format!("{url}/{archive}");
-            download::fetch(&archive_pin(&archive, &url, sha256), staging, root)
-        },
+        |sha256| download::fetch(&archive_pin(&archive, &url, sha256), staging, root),
     )
+}
+
+/// Where `sudo k1ss update` and install.sh keep the `SHA256SUMS` of each
+/// release they verified, world-readable and written by root only. The
+/// controller service checks the archives it downloads for its Agents
+/// against these files rather than against a `SHA256SUMS` downloaded again,
+/// so that assets replaced on the release after the owner vetted it never
+/// reach an Agent.
+pub(crate) const VERIFIED_SUMS_DIR: &str = "/etc/k1ss/releases";
+
+/// The file in `directory` holding the verified `SHA256SUMS` of `version`.
+pub(crate) fn verified_sums_file(directory: &Path, version: &str) -> Result<PathBuf> {
+    validate_version(version)?;
+    Ok(directory.join(format!("{version}.SHA256SUMS")))
+}
+
+/// The verified `SHA256SUMS` of `version` kept in `directory`, `None` when
+/// there is none.
+pub(crate) fn verified_sums(directory: &Path, version: &str) -> Result<Option<String>> {
+    let path = verified_sums_file(directory, version)?;
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to open {}", path.display()));
+        }
+    };
+    let mut sums = String::new();
+    file.take(MAX_SUMS_BYTES + 1)
+        .read_to_string(&mut sums)
+        .with_context(|| format!("Failed to read {}", path.display()))?;
+    ensure!(
+        sums.len() as u64 <= MAX_SUMS_BYTES,
+        "{} is larger than a SHA256SUMS may be",
+        path.display()
+    );
+    Ok(Some(sums))
+}
+
+/// Keeps `sums`, verified for `version`, in `directory`, which is made
+/// world-readable whatever the umask. The file replaces any earlier one at
+/// once.
+pub(crate) fn keep_verified_sums(directory: &Path, version: &str, sums: &str) -> Result<PathBuf> {
+    let path = verified_sums_file(directory, version)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(directory)
+        .with_context(|| format!("Failed to create {}", directory.display()))?;
+    fs::set_permissions(directory, Permissions::from_mode(0o755))?;
+    let mut file = NamedTempFile::new_in(directory)?;
+    io::Write::write_all(&mut file, sums.as_bytes())?;
+    file.as_file()
+        .set_permissions(Permissions::from_mode(0o644))?;
+    file.as_file().sync_all()?;
+    file.persist(&path)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(path)
 }
 
 /// A verified binary of the release cache.
@@ -99,14 +164,31 @@ pub(crate) struct Cache {
 
 impl Cache {
     /// A cache downloading from `base`, trusting only `root` when it is set.
-    pub(crate) fn new(directory: PathBuf, base: String, root: Option<PathBuf>) -> Self {
+    /// The archive of a version whose `SHA256SUMS` was verified by root in
+    /// `verified` is checked against that file, any other against the
+    /// `SHA256SUMS` downloaded with it.
+    pub(crate) fn new(
+        directory: PathBuf,
+        base: String,
+        root: Option<PathBuf>,
+        verified: PathBuf,
+    ) -> Self {
         Self::with_fetcher(directory, move |version, architecture, staging| {
             let release = Release {
                 version: version.to_owned(),
                 base: base.clone(),
                 root: root.clone(),
             };
-            fetch_binary(&release, architecture, staging)
+            let kept = verified_sums_file(&verified, version)?;
+            let Some(sums) = verified_sums(&verified, version)? else {
+                return fetch_binary(&release, architecture, staging, &fetch_sums(&release)?);
+            };
+            fetch_binary(&release, architecture, staging, &sums).with_context(|| {
+                format!(
+                    "checked against {}, the SHA256SUMS that root verified",
+                    kept.display()
+                )
+            })
         })
     }
 
@@ -448,6 +530,11 @@ mod tests {
         format!("{}  {NAME}\n", sha256(bytes))
     }
 
+    /// Downloads `release` as `sudo k1ss update` does.
+    fn download(release: &Release, architecture: &str, staging: &Path) -> Result<Staged> {
+        fetch_binary(release, architecture, staging, &fetch_sums(release)?)
+    }
+
     fn entries(staging: &TempDir) -> usize {
         fs::read_dir(staging.path()).unwrap().count()
     }
@@ -540,9 +627,7 @@ mod tests {
             root: Some(root),
         };
         let staging = TempDir::new().unwrap();
-        let error = fetch_binary(&release, "x86_64", staging.path())
-            .err()
-            .unwrap();
+        let error = download(&release, "x86_64", staging.path()).err().unwrap();
         assert!(error.to_string().contains("exceeds"), "{error:#}");
         assert_eq!(entries(&staging), 0);
     }
@@ -591,7 +676,7 @@ mod tests {
                 base: "https://127.0.0.1:1".to_owned(),
                 root: None,
             };
-            fetch_binary(&release, architecture, staging.path())
+            fetch_binary(&release, architecture, staging.path(), "")
                 .err()
                 .unwrap()
                 .to_string()
@@ -837,6 +922,94 @@ mod tests {
         assert_eq!(fs::read_dir(empty.path()).unwrap().count(), 0);
     }
 
+    /// Asks the cache until it holds the binary or the reason it has none.
+    async fn settled(cache: &Cache, version: &str, architecture: &str) -> Result<Cached, String> {
+        for _ in 0..500 {
+            match cache.lookup(version, architecture) {
+                Err(reason) if reason.starts_with("downloading") => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                settled => return settled,
+            }
+        }
+        panic!("the cache never settled on k1ss {version} for {architecture}");
+    }
+
+    #[tokio::test]
+    async fn the_cache_checks_a_vetted_release_against_the_sums_root_kept() {
+        let vetted = archive(&[BINARY]);
+        // The release assets replaced since, SHA256SUMS included.
+        let source = TempDir::new().unwrap();
+        fs::write(source.path().join(BINARY), b"#!/bin/sh\necho replaced\n").unwrap();
+        let replaced = pack(source.path(), &[BINARY]);
+        let directory = TempDir::new().unwrap();
+        let root = directory.path().join("root.pem");
+        let base = serve(release_files(replaced), &root);
+        let cache = |verified: &Path| {
+            Cache::new(
+                verified.join("cache"),
+                base.clone(),
+                Some(root.clone()),
+                verified.to_owned(),
+            )
+        };
+
+        let verified = TempDir::new().unwrap();
+        let kept = keep_verified_sums(verified.path(), "1.2.3", &sums_of(&vetted)).unwrap();
+        assert_eq!(kept, verified.path().join("1.2.3.SHA256SUMS"));
+        let reason = settled(&cache(verified.path()), "1.2.3", "x86_64")
+            .await
+            .unwrap_err();
+        assert!(reason.contains("SHA-256 verification failed"), "{reason}");
+        assert!(
+            reason.contains("the SHA256SUMS that root verified"),
+            "{reason}"
+        );
+
+        // Without a vetted SHA256SUMS, the one of the release is used.
+        let none = TempDir::new().unwrap();
+        let cached = settled(&cache(none.path()), "1.2.3", "x86_64")
+            .await
+            .unwrap();
+        assert_eq!(cached.sha256, sha256(b"#!/bin/sh\necho replaced\n"));
+        // Another version is not covered by the vetted file.
+        assert_eq!(verified_sums(verified.path(), "1.2.4").unwrap(), None);
+    }
+
+    #[test]
+    fn vetted_sums_are_world_readable_and_bounded() {
+        let parent = TempDir::new().unwrap();
+        let directory = parent.path().join("releases");
+        let path = keep_verified_sums(&directory, "1.2.3", "sums\n").unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(&directory).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        assert_eq!(
+            verified_sums(&directory, "1.2.3").unwrap().as_deref(),
+            Some("sums\n")
+        );
+        // Replaced at once, never appended to.
+        keep_verified_sums(&directory, "1.2.3", "other\n").unwrap();
+        assert_eq!(
+            verified_sums(&directory, "1.2.3").unwrap().as_deref(),
+            Some("other\n")
+        );
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_SUMS_BYTES + 1)
+            .unwrap();
+        assert!(verified_sums(&directory, "1.2.3").is_err());
+        assert!(verified_sums(&directory, "../1.2.3").is_err());
+        assert!(keep_verified_sums(&directory, "1.2.3/..", "sums\n").is_err());
+    }
+
     #[test]
     fn fetches_a_release_from_a_server_trusted_by_its_root() {
         let bytes = archive(&[BINARY]);
@@ -849,11 +1022,11 @@ mod tests {
             root: Some(root),
         };
         let staging = TempDir::new().unwrap();
-        let staged = fetch_binary(&release, "x86_64", staging.path()).unwrap();
+        let staged = download(&release, "x86_64", staging.path()).unwrap();
         assert_eq!(staged.sha256, sha256(CONTENT));
 
         release.root = None;
-        assert!(fetch_binary(&release, "x86_64", staging.path()).is_err());
+        assert!(download(&release, "x86_64", staging.path()).is_err());
     }
 
     #[test]

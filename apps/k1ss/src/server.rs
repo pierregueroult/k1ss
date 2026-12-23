@@ -192,6 +192,7 @@ pub(crate) async fn run(
                         std::path::Path::new(crate::path::DATA_DIR).join("releases"),
                         update.release_base.clone(),
                         update.root_certificate.clone(),
+                        std::path::PathBuf::from(crate::release::VERIFIED_SUMS_DIR),
                     ),
                 ),
             },

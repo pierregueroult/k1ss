@@ -23,7 +23,7 @@ A server that is not a public entry opens no port for k1ss: it connects to the c
 
 ## Install the controller
 
-1. Download the installer of the latest release and run it as root. It picks the archive of the machine's architecture, checks it against the release's `SHA256SUMS` and installs `/usr/local/bin/k1ss`. Pass `--version X.Y.Z` for another release.
+1. Download the installer of the latest release and run it as root. It picks the archive of the machine's architecture, checks it against the release's `SHA256SUMS`, installs `/usr/local/bin/k1ss` and keeps that `SHA256SUMS` in `/etc/k1ss/releases`, against which the controller later checks the release it hands to the servers. Pass `--version X.Y.Z` for another release.
 
    ```sh
    curl -fsSLO https://github.com/pierregueroult/k1ss/releases/latest/download/install.sh
@@ -91,17 +91,20 @@ sudo k1ss start
 
 This archive holds the controller's own state only: the volumes of the applications and the data of the K3s clusters, under `/var/lib/rancher/k3s` on each machine, are not in it.
 
-To restore it, stop the service and move the current state aside before extracting, so that no newer `k1ss.db-wal` or `k1ss.db-shm` file is left beside the restored database:
+To restore it, stop the service and move the current state aside before extracting, so that no newer `k1ss.db-wal` or `k1ss.db-shm` file is left beside the restored database. The folders set aside carry the date and time, so that a second restore never moves the state into the folder of the first:
 
 ```sh
 sudo k1ss stop
-sudo mv /var/lib/private/k1ss /var/lib/private/k1ss.before-restore
-sudo mv /etc/k1ss /etc/k1ss.before-restore
+aside=before-restore-$(date +%F-%H%M%S)
+sudo mv /var/lib/private/k1ss /var/lib/private/k1ss.$aside
+sudo mv /etc/k1ss /etc/k1ss.$aside
 sudo tar -xzf /root/k1ss-backup-<date>.tar.gz -C /
 sudo k1ss start
 ```
 
-Remove the two `.before-restore` folders once the controller works again.
+Remove the two `.before-restore-<date>` folders once the controller works again.
+
+The archive does not hold the k1ss binary, `/usr/local/libexec/k1ss/k1ss`: the restored state runs with the binary installed now. When that binary is newer than the one the archive was taken with, it migrates the restored database again at start, and an older binary can no longer read it.
 
 `sudo k1ss update` also saves the database on its own before the new version starts, to `/var/lib/k1ss-update/controller/database-<old version>.sqlite`, and prints that path. That copy is what a rollback across a database migration needs.
 
@@ -113,7 +116,7 @@ On the controller:
 sudo k1ss update
 ```
 
-The command downloads the latest release, checks its archive against `SHA256SUMS`, saves the database, installs the new binary as `/usr/local/libexec/k1ss/k1ss`, keeps the replaced one as `k1ss.previous` and restarts the controller. Pass `--version X.Y.Z` for a given release. The servers then move to the controller's version on their own: each agent fetches the binary from the controller over WireGuard, checks its SHA-256 and restarts into it. The **Version** column of **Infrastructure → Fleet** shows the gap until every machine is up to date, or the reason a machine stays behind. An agent update also restarts K3s on that machine; its containers keep running.
+The command downloads the latest release, checks its archive against `SHA256SUMS`, saves the database, installs the new binary as `/usr/local/libexec/k1ss/k1ss`, keeps the replaced one as `k1ss.previous` and restarts the controller. Pass `--version X.Y.Z` for a given release. The servers then move to the controller's version on their own: each agent fetches the binary from the controller over WireGuard, checks its SHA-256 and restarts into it. The **Version** column of **Infrastructure → Fleet** shows the gap until every machine is up to date, or the reason a machine stays behind. An update, and a rollback, restarts K3s with k1ss on every machine: on the controller, where K3s is part of `k1ss.service`, and on each server when its agent updates, several servers at once; the containers keep running. While K3s restarts, the traffic between nodes can stop for 10 to 20 seconds, and the cluster API stops while the machine that runs the K3s server restarts. The controller checks the release it hands to the servers against the `SHA256SUMS` that `k1ss update` kept in `/etc/k1ss/releases`, so assets replaced on the release afterwards never reach them.
 
 To go back to the previous version:
 
