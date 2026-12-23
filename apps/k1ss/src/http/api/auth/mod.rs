@@ -16,7 +16,7 @@ use sea_orm::{DatabaseConnection, prelude::DateTimeUtc};
 use serde::Serialize;
 
 use crate::{
-    auth::{AuthError, sessions::Identity},
+    auth::{AuthError, attempts::Attempts, sessions::Identity},
     database::entity::{session, user},
 };
 
@@ -24,6 +24,7 @@ use crate::{
 pub(super) struct AuthState {
     pub(super) database: DatabaseConnection,
     pub(super) secure_cookies: bool,
+    pub(super) attempts: Attempts,
 }
 
 pub(super) fn routes(state: AuthState) -> Router {
@@ -150,13 +151,20 @@ impl IntoResponse for AuthError {
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict => StatusCode::CONFLICT,
             Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
+            Self::TooManyAttempts { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Internal(error) => {
                 eprintln!("Authentication operation failed: {error}");
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
+        let mut headers = HeaderMap::new();
+        if let Self::TooManyAttempts { retry_after } = &self {
+            let seconds = crate::auth::attempts::retry_after_seconds(*retry_after);
+            headers.insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
         (
             status,
+            headers,
             Json(ErrorBody {
                 message: self.to_string(),
             }),

@@ -573,6 +573,34 @@ g8x/iQ==
     }
 
     #[tokio::test]
+    async fn accept_reports_the_peer_of_both_listeners() {
+        let cache = tempfile::tempdir().unwrap();
+        let port = free_port();
+        let relay = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let listener = start_with_relay(
+            &config(port, "https://127.0.0.1:9/directory"),
+            &cache.path().join("acme"),
+            CertificateStatus::default(),
+            Some(relay),
+        )
+        .await
+        .unwrap();
+        for target in [SocketAddr::from(([127, 0, 0, 1], port)), relay] {
+            let client = tokio::net::TcpStream::connect(target).await.unwrap();
+            let (_, peer) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .expect("the connection is accepted");
+            // The public listener is dual stack: IPv4 peers arrive mapped.
+            let local = client.local_addr().unwrap();
+            assert_eq!(peer.ip().to_canonical(), local.ip());
+            assert_eq!(peer.port(), local.port());
+        }
+    }
+
+    #[tokio::test]
     async fn https_starts_without_the_relay() {
         let cache = tempfile::tempdir().unwrap();
         let status = CertificateStatus::default();

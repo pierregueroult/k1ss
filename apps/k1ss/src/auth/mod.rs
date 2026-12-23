@@ -1,3 +1,4 @@
+pub(crate) mod attempts;
 pub(crate) mod owner;
 mod password;
 pub(crate) mod sessions;
@@ -26,6 +27,11 @@ pub(crate) enum AuthError {
     Conflict,
     #[error("Authentication is busy, please retry")]
     Busy,
+    #[error(
+        "Too many failed attempts. Try again in {}.",
+        attempts::retry_after_text(*retry_after)
+    )]
+    TooManyAttempts { retry_after: std::time::Duration },
     #[error("Authentication operation failed")]
     Internal(String),
 }

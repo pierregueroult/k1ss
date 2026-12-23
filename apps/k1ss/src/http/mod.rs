@@ -3,10 +3,13 @@ mod dashboard;
 
 use axum::Router;
 use sea_orm::DatabaseConnection;
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 use tower_http::timeout::RequestBodyTimeoutLayer;
 
-use crate::repositories::{Store, protocol};
+use crate::{
+    auth::attempts::Attempts,
+    repositories::{Store, protocol},
+};
 
 const REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -14,14 +17,25 @@ pub(crate) fn repository_store() -> Store {
     Store::new(std::path::Path::new(crate::path::DATA_DIR).join("repositories"))
 }
 
+/// The address of the client of a connection, inserted by the server for
+/// each connection. Requests without it share one "unknown" address.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClientAddress(pub(crate) IpAddr);
+
 /// Builds the controller router. Each listener gets its own router so its
 /// cookie and origin rules match its scheme, but all of them must share one
-/// repository store so pushes stay serialized.
-pub(crate) fn router(database: DatabaseConnection, store: Store, secure_cookies: bool) -> Router {
+/// repository store so pushes stay serialized, and one attempt limiter so a
+/// client cannot double its attempts by switching listeners.
+pub(crate) fn router(
+    database: DatabaseConnection,
+    store: Store,
+    secure_cookies: bool,
+    attempts: Attempts,
+) -> Router {
     let router = Router::new()
         .nest(
             "/api",
-            api::routes(database.clone(), secure_cookies, store.clone()),
+            api::routes(database.clone(), secure_cookies, store.clone(), attempts),
         )
         .nest("/git", protocol::routes(database, store))
         .merge(dashboard::routes());

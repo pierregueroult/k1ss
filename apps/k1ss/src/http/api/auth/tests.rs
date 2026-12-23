@@ -1,14 +1,17 @@
 use anyhow::{Context, Result};
 use axum::{
-    Router,
+    Extension, Router,
     body::{Body, to_bytes},
-    http::{Method, Request, StatusCode, header},
+    http::{HeaderMap, Method, Request, StatusCode, header},
 };
 use sea_orm::DatabaseConnection;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::{auth, database, http};
+use crate::{
+    auth::{self, attempts::Attempts},
+    database, http,
+};
 
 const PASSWORD: &str = "test password 123";
 const NEW_PASSWORD: &str = "test password 456";
@@ -409,7 +412,12 @@ async fn application_revisions(router: &Router, owner: &str, member: &str) -> Re
 
 async fn owner_router(directory: &tempfile::TempDir) -> Result<(DatabaseConnection, Router)> {
     let database = owner_database(directory).await?;
-    let router = http::router(database.clone(), http::repository_store(), true);
+    let router = http::router(
+        database.clone(),
+        http::repository_store(),
+        true,
+        Attempts::default(),
+    );
     Ok((database, router))
 }
 
@@ -482,12 +490,14 @@ async fn plain_loopback_listener_accepts_http_sign_in_when_tls_is_configured() -
         toml::from_str("[server.tls]\ndomain = \"k1ss.example.test\"\n")?;
     assert!(config.server.tls().is_some());
     let store = http::repository_store();
+    let attempts = Attempts::default();
     let plain = http::router(
         database.clone(),
         store.clone(),
         config.server.secure_cookies(),
+        attempts.clone(),
     );
-    let secure = http::router(database, store, true);
+    let secure = http::router(database, store, true, attempts);
 
     let (status, cookie, response) =
         auth_request(&plain, "127.0.0.1:5477", "http://127.0.0.1:5477", None).await?;
@@ -1457,7 +1467,7 @@ async fn dockerfiles_are_proposed_to_signed_in_users() -> Result<()> {
     )
     .await?;
     let slots = store.clone();
-    let router = http::router(database, store, true);
+    let router = http::router(database, store, true, Attempts::default());
     let (cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
     let get = async |path: &str, cookie: Option<&str>| {
         send(&router, Method::GET, path, cookie, None, None).await
@@ -1684,5 +1694,192 @@ async fn database_save_errors_name_the_variable_or_the_volume() -> Result<()> {
                 "Volume data already holds deployed data; attach a new volume to the database"})
         )
     );
+    Ok(())
+}
+
+/// The router as a connection from `client` sees it.
+fn from_client(router: &Router, client: &str) -> Router {
+    router
+        .clone()
+        .layer(Extension(http::ClientAddress(client.parse().unwrap())))
+}
+
+/// Posts `body` and keeps the response headers. Retries while the password
+/// work is busy with the other tests.
+async fn post(
+    router: &Router,
+    path: &str,
+    cookie: Option<&str>,
+    body: Body,
+) -> Result<(StatusCode, HeaderMap, Value)> {
+    let body = to_bytes(body, 16 * 1024).await?;
+    for _ in 0..50 {
+        let mut request = Request::post(path)
+            .header(header::HOST, "k1ss.example.test")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::from(body.clone()))?)
+            .await?;
+        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            continue;
+        }
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), 16 * 1024).await?;
+        return Ok((status, headers, serde_json::from_slice(&body)?));
+    }
+    anyhow::bail!("{path} stayed busy (503) after 50 tries")
+}
+
+fn credentials(email: &str, password: &str) -> Body {
+    Body::from(json!({"email": email, "password": password, "rememberMe": false}).to_string())
+}
+
+const SIGN_IN: &str = "/api/auth/sign-in/email";
+const TOO_MANY: &str = "Too many failed attempts. Try again in 1 minute.";
+
+fn assert_too_many(status: StatusCode, headers: &HeaderMap, body: &Value) {
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let retry_after: u64 = headers[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=60).contains(&retry_after), "{retry_after}");
+    assert_eq!(body["message"], TOO_MANY);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+}
+
+#[tokio::test]
+async fn failed_sign_ins_lock_the_address_and_not_its_neighbor() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (_database, router) = owner_router(&directory).await?;
+    let attacker = from_client(&router, "198.51.100.7");
+    for _ in 0..10 {
+        let (status, _, body) = post(
+            &attacker,
+            SIGN_IN,
+            None,
+            credentials("owner@example.test", "wrong password 123"),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+    let (status, headers, body) = post(
+        &attacker,
+        SIGN_IN,
+        None,
+        credentials("owner@example.test", PASSWORD),
+    )
+    .await?;
+    assert_too_many(status, &headers, &body);
+
+    let neighbor = from_client(&router, "198.51.100.8");
+    let (status, _, body) = post(
+        &neighbor,
+        SIGN_IN,
+        None,
+        credentials("owner@example.test", PASSWORD),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_bodies_do_not_count_and_unknown_users_do() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (_database, router) = owner_router(&directory).await?;
+    let client = from_client(&router, "198.51.100.9");
+    for _ in 0..12 {
+        let (status, _, body) = post(&client, SIGN_IN, None, Body::from("{\"email\":")).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (status, _, body) = post(
+        &client,
+        SIGN_IN,
+        None,
+        credentials("owner@example.test", PASSWORD),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let client = from_client(&router, "198.51.100.10");
+    for _ in 0..10 {
+        let (status, _, body) = post(
+            &client,
+            SIGN_IN,
+            None,
+            credentials("nobody@example.test", PASSWORD),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+    let (status, headers, body) = post(
+        &client,
+        SIGN_IN,
+        None,
+        credentials("nobody@example.test", PASSWORD),
+    )
+    .await?;
+    assert_too_many(status, &headers, &body);
+    Ok(())
+}
+
+#[tokio::test]
+async fn wrong_current_passwords_lock_change_password() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (_database, router) = owner_router(&directory).await?;
+    let client = from_client(&router, "198.51.100.11");
+    let (cookie, _) = sign_in(&client, "owner@example.test", PASSWORD).await?;
+    let change = |current: &str| {
+        Body::from(
+            json!({"currentPassword": current, "newPassword": NEW_PASSWORD, "revokeOtherSessions": false})
+                .to_string(),
+        )
+    };
+    for _ in 0..10 {
+        let (status, _, body) = post(
+            &client,
+            "/api/auth/change-password",
+            Some(&cookie),
+            change("wrong password 123"),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    }
+    let (status, headers, body) = post(
+        &client,
+        "/api/auth/change-password",
+        Some(&cookie),
+        change(PASSWORD),
+    )
+    .await?;
+    assert_too_many(status, &headers, &body);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sessions_keep_the_client_address() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (_database, router) = owner_router(&directory).await?;
+    let client = from_client(&router, "203.0.113.9");
+    let (cookie, _) = sign_in(&client, "owner@example.test", PASSWORD).await?;
+    let (status, _, sessions) = send(
+        &client,
+        Method::GET,
+        "/api/auth/list-sessions",
+        Some(&cookie),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{sessions}");
+    assert_eq!(sessions[0]["ipAddress"], "203.0.113.9", "{sessions}");
     Ok(())
 }

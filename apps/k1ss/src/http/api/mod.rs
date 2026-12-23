@@ -21,10 +21,12 @@ pub(super) fn routes(
     database: DatabaseConnection,
     secure_cookies: bool,
     store: crate::repositories::Store,
+    attempts: crate::auth::attempts::Attempts,
 ) -> Router {
     let auth_state = auth::AuthState {
         database: database.clone(),
         secure_cookies,
+        attempts,
     };
     Router::new()
         .merge(status::routes(database))

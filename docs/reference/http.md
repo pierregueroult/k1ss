@@ -25,6 +25,22 @@ curl -fsS http://127.0.0.1:5477/api/version
 | `/api/builds/settings`                   | Build limits                                                                                          |
 | `/api/domains`                           | Domains, their DNS records and their DNS check                                                        |
 
+### Authentication attempts
+
+A refused password on `POST /api/auth/sign-in/email` (unknown accounts included) or a refused current password on `POST /api/auth/change-password` counts as a failed attempt; an invalid body, a `503` and a success do not. After 10 failures from one client address (one more allowed every 60 seconds, IPv6 grouped by `/64`), or 20 failures on one account from addresses that never signed in to it (one more every 30 seconds), the next attempt is refused with `429`, before the password is checked, even when it is correct:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 42
+Cache-Control: no-store
+
+{"message": "Too many failed attempts. Try again in 1 minute."}
+```
+
+`Retry-After` is the number of seconds, at least 1, until one more attempt is allowed (the longer wait when the address and the account both block); the message rounds it up to whole minutes. Loopback clients and addresses that signed in to the account in the last 30 days skip the account limit, not the address limit, and never share an overflow allowance with other clients. The limit lives in memory and a restart clears it. See [Sign-in attempt limit](../architecture/platform.md#sign-in-attempt-limit).
+
+Sessions returned by `GET /api/auth/list-sessions` carry `ipAddress`, the client address of the sign-in that opened them.
+
 ### Fleet node routes
 
 | Method and suffix under `/api/fleet/nodes/{id}` | Purpose                                                                                          |

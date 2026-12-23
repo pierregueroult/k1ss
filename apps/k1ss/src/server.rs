@@ -1,10 +1,14 @@
-use hyper::server::conn::http1;
+use hyper::{Request, body::Incoming, server::conn::http1, service::Service};
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
     server::graceful::GracefulShutdown,
     service::TowerToHyperService,
 };
-use std::{io, net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 use thiserror::Error;
 use tokio::{
     net::TcpListener,
@@ -12,6 +16,8 @@ use tokio::{
     task::JoinSet,
     time::timeout,
 };
+
+use crate::http::ClientAddress;
 
 const MAX_CONNECTIONS: usize = 128;
 const MAX_SECURE_CONNECTIONS: usize = 64;
@@ -94,11 +100,7 @@ pub(crate) async fn run(
         },
         wake.clone(),
     ));
-    let mut routers = Routers {
-        plain: crate::http::router(database.clone(), store.clone(), secure_cookies),
-        secure: crate::http::router(database.clone(), store, true),
-    }
-    .extension(wake);
+    let mut routers = Routers::new(&database, store, secure_cookies).extension(wake);
     if exposure.private_addresses {
         routers = routers.extension(crate::exposure::PrivateAddresses);
     }
@@ -269,11 +271,59 @@ struct Routers {
 }
 
 impl Routers {
+    /// Both routers share the repository store and the attempt limiter.
+    fn new(
+        database: &sea_orm::DatabaseConnection,
+        store: crate::repositories::Store,
+        secure_cookies: bool,
+    ) -> Self {
+        let attempts = crate::auth::attempts::Attempts::default();
+        Self {
+            plain: crate::http::router(
+                database.clone(),
+                store.clone(),
+                secure_cookies,
+                attempts.clone(),
+            ),
+            secure: crate::http::router(database.clone(), store, true, attempts),
+        }
+    }
+
     fn extension<T: Clone + Send + Sync + 'static>(self, value: T) -> Self {
         Self {
             plain: self.plain.layer(axum::Extension(value.clone())),
             secure: self.secure.layer(axum::Extension(value)),
         }
+    }
+}
+
+/// The service of one connection: its router, and the address of its
+/// client in every request, the only place that sets `ClientAddress`.
+#[derive(Clone)]
+struct ClientService {
+    router: RouterService,
+    client: ClientAddress,
+}
+
+type RouterService = TowerToHyperService<axum::Router>;
+
+impl ClientService {
+    fn new(router: &axum::Router, client: IpAddr) -> Self {
+        Self {
+            router: TowerToHyperService::new(router.clone()),
+            client: ClientAddress(client),
+        }
+    }
+}
+
+impl Service<Request<Incoming>> for ClientService {
+    type Response = <RouterService as Service<Request<Incoming>>>::Response;
+    type Error = <RouterService as Service<Request<Incoming>>>::Error;
+    type Future = <RouterService as Service<Request<Incoming>>>::Future;
+
+    fn call(&self, mut request: Request<Incoming>) -> Self::Future {
+        request.extensions_mut().insert(self.client);
+        self.router.call(request)
     }
 }
 
@@ -306,21 +356,23 @@ async fn serve(
                 }
             }
             connection = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let (stream, _) = connection.map_err(ServerError::Accept)?;
-                let service = TowerToHyperService::new(routers.plain.clone());
+                let (stream, peer) = connection.map_err(ServerError::Accept)?;
+                let service = ClientService::new(&routers.plain, peer.ip());
                 let connection = http.serve_connection(TokioIo::new(stream), service);
                 let connection = graceful.watch(connection);
                 connections.spawn(async move {
                     let _ = connection.await;
                 });
             }
-            (handshake, _) = async {
+            (handshake, peer) = async {
                 match &secure {
                     Some(secure) => secure.accept().await,
                     None => std::future::pending().await,
                 }
             }, if secure_connections.len() < MAX_SECURE_CONNECTIONS => {
-                let service = TowerToHyperService::new(routers.secure.clone());
+                // Until the relay reads the PROXY protocol header, a relayed
+                // connection carries the address of the relaying proxy.
+                let service = ClientService::new(&routers.secure, peer.ip());
                 let http = http.clone();
                 let watcher = graceful.watcher();
                 secure_connections.spawn(async move {
@@ -354,6 +406,87 @@ mod tests {
     use crate::tls::{CertificateStatus, start_with_relay};
     use std::num::NonZeroU16;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn plain_connections_carry_the_peer_address() {
+        let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = plain.local_addr().unwrap();
+        let router = axum::Router::new().route(
+            "/client",
+            axum::routing::get(
+                |axum::Extension(ClientAddress(client)): axum::Extension<ClientAddress>| async move {
+                    client.to_string()
+                },
+            ),
+        );
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let routers = Routers {
+            plain: router.clone(),
+            secure: router,
+        };
+        let server = tokio::spawn(serve(plain, None, routers, async {
+            let _ = stopped.await;
+        }));
+
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET /client HTTP/1.1\r\nHost: k1ss\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let _ = stop.send(());
+        server.await.unwrap().unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.ends_with("127.0.0.1"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn both_routers_share_the_attempt_limit() {
+        use axum::{
+            body::Body,
+            http::{StatusCode, header},
+        };
+        use tower::ServiceExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = crate::database::open(&directory.path().join("k1ss.db"))
+            .await
+            .unwrap();
+        let store = crate::repositories::Store::new(directory.path().join("repositories"));
+        let routers = Routers::new(&database, store, false);
+        let client = axum::Extension(ClientAddress("198.51.100.30".parse().unwrap()));
+        let plain = routers.plain.layer(client);
+        let secure = routers.secure.layer(client);
+        let sign_in = |router: &axum::Router| {
+            let request = axum::http::Request::post("/api/auth/sign-in/email")
+                .header(header::HOST, "k1ss.example.test")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"email":"nobody@example.test","password":"wrong password 123"}"#,
+                ))
+                .unwrap();
+            router.clone().oneshot(request)
+        };
+        let mut failures = 0;
+        for _ in 0..60 {
+            match sign_in(&plain).await.unwrap().status() {
+                StatusCode::UNAUTHORIZED => failures += 1,
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                status => panic!("unexpected {status}"),
+            }
+            if failures == 10 {
+                break;
+            }
+        }
+        assert_eq!(failures, 10, "sign-in stayed busy (503)");
+        let response = sign_in(&secure).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        database.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn idle_https_sockets_never_starve_the_plain_listener() {

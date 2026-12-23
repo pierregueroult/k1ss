@@ -1,12 +1,16 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{State, rejection::JsonRejection},
     http::{HeaderMap, header},
 };
 use serde::Deserialize;
+use std::net::IpAddr;
 
 use super::{AuthState, IdentityBody, Success, UserBody, input};
-use crate::auth::{AuthError, Role, sessions};
+use crate::{
+    auth::{AuthError, Role, sessions},
+    http::ClientAddress,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +27,7 @@ fn remember_by_default() -> bool {
 
 pub(super) async fn sign_in(
     State(state): State<AuthState>,
+    client: Option<Extension<ClientAddress>>,
     headers: HeaderMap,
     body: Result<Json<SignIn>, JsonRejection>,
 ) -> Result<(HeaderMap, Json<IdentityBody>), AuthError> {
@@ -33,10 +38,12 @@ pub(super) async fn sign_in(
         .map(|value| value.chars().take(512).collect());
     let (identity, token) = sessions::sign_in(
         &state.database,
+        &state.attempts,
         body.email,
         body.password,
         body.remember_me,
         user_agent,
+        client_ip(client),
     )
     .await?;
     let max_age = body
@@ -57,6 +64,7 @@ pub(super) struct ChangePassword {
 
 pub(super) async fn change_password(
     State(state): State<AuthState>,
+    client: Option<Extension<ClientAddress>>,
     headers: HeaderMap,
     body: Result<Json<ChangePassword>, JsonRejection>,
 ) -> Result<Json<Success>, AuthError> {
@@ -64,13 +72,21 @@ pub(super) async fn change_password(
     let body = input(body)?;
     sessions::change_password(
         &state.database,
+        &state.attempts,
         &identity,
         body.current_password,
         body.new_password,
         body.revoke_other_sessions,
+        client_ip(client),
     )
     .await?;
     Ok(Json(Success { success: true }))
+}
+
+/// The client address set by the server for this connection. Routers served
+/// without one, as in unit tests, share the "unknown" address.
+fn client_ip(client: Option<Extension<ClientAddress>>) -> Option<IpAddr> {
+    client.map(|Extension(ClientAddress(ip))| ip)
 }
 
 #[derive(Deserialize)]

@@ -5,9 +5,16 @@ use sea_orm::{
     sqlx,
 };
 use sha2::{Digest, Sha256};
-use std::time::{Duration, SystemTime};
+use std::{
+    net::IpAddr,
+    time::{Duration, Instant, SystemTime},
+};
 
-use super::{AuthError, Role, credential, password, random_id};
+use super::{
+    AuthError, Role,
+    attempts::{Attempt, Attempts},
+    credential, password, random_id,
+};
 use crate::database::entity::{account, session, user};
 
 pub(crate) const REMEMBERED_SESSION: Duration = Duration::from_secs(60 * 60 * 24 * 30);
@@ -18,12 +25,53 @@ pub(crate) struct Identity {
     pub(crate) user: user::Model,
 }
 
+/// Signs in with an email and a password. The attempt limiter is consulted
+/// before any password work and charged only when the password is refused.
 pub(crate) async fn sign_in(
     database: &DatabaseConnection,
+    attempts: &Attempts,
     email: String,
     password: String,
     remember: bool,
     user_agent: Option<String>,
+    client: Option<IpAddr>,
+) -> Result<(Identity, String), AuthError> {
+    let attempt = Attempt {
+        client,
+        email: &email,
+    };
+    limited(attempts, &attempt, async {
+        open_session(database, &email, password, remember, user_agent, client).await
+    })
+    .await
+}
+
+/// Runs a password check unless the limiter blocks the attempt, then records
+/// its outcome. The limiter lock is never held across the check.
+async fn limited<T>(
+    attempts: &Attempts,
+    attempt: &Attempt<'_>,
+    check: impl Future<Output = Result<T, AuthError>>,
+) -> Result<T, AuthError> {
+    attempts
+        .check(attempt, Instant::now())
+        .map_err(|retry_after| AuthError::TooManyAttempts { retry_after })?;
+    let result = check.await;
+    match &result {
+        Ok(_) => attempts.succeeded(attempt, Instant::now()),
+        Err(AuthError::Unauthorized) => attempts.failed(attempt, Instant::now()),
+        Err(_) => {}
+    }
+    result
+}
+
+async fn open_session(
+    database: &DatabaseConnection,
+    email: &str,
+    password: String,
+    remember: bool,
+    user_agent: Option<String>,
+    client: Option<IpAddr>,
 ) -> Result<(Identity, String), AuthError> {
     if email.len() > 254 || password.len() > 1024 {
         return Err(AuthError::Unauthorized);
@@ -59,20 +107,21 @@ pub(crate) async fn sign_in(
         user_id: user.id.clone(),
         token: token_digest(&raw_token),
         expires_at: (now + lifetime).into(),
-        ip_address: None,
+        ip_address: client.map(|ip| ip.to_canonical().to_string()),
         user_agent,
         created_at: now.into(),
         updated_at: now.into(),
     };
     let result = sqlx::query(
-        "INSERT INTO session (id, userId, token, expiresAt, userAgent, createdAt, updatedAt)
-         SELECT ?, account.userId, ?, ?, ?, ?, ? FROM account
+        "INSERT INTO session (id, userId, token, expiresAt, ipAddress, userAgent, createdAt, updatedAt)
+         SELECT ?, account.userId, ?, ?, ?, ?, ?, ? FROM account
          JOIN user ON user.id = account.userId
          WHERE account.id = ? AND account.password = ? AND user.email = ? AND user.role = ?",
     )
     .bind(&session.id)
     .bind(&session.token)
     .bind(session.expires_at)
+    .bind(&session.ip_address)
     .bind(&session.user_agent)
     .bind(session.created_at)
     .bind(session.updated_at)
@@ -146,7 +195,28 @@ pub(crate) async fn revoke_all(
     Ok(())
 }
 
+/// Changes the password of a signed-in user. A refused current password is
+/// a failed attempt, as on sign-in: a stolen session is no password oracle.
 pub(crate) async fn change_password(
+    database: &DatabaseConnection,
+    attempts: &Attempts,
+    identity: &Identity,
+    current: String,
+    new: String,
+    revoke_others: bool,
+    client: Option<IpAddr>,
+) -> Result<(), AuthError> {
+    let attempt = Attempt {
+        client,
+        email: &identity.user.email,
+    };
+    limited(attempts, &attempt, async {
+        replace_password(database, identity, current, new, revoke_others).await
+    })
+    .await
+}
+
+async fn replace_password(
     database: &DatabaseConnection,
     identity: &Identity,
     current: String,
