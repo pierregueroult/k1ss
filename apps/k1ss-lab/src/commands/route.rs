@@ -65,6 +65,9 @@ const CHECKS: usize = 9;
 /// at most this many times.
 const SIGN_IN_WAITS: usize = 2;
 const WRONG_PASSWORD: &str = "k1ss-lab-wrong-password";
+/// No account has this address: its failed sign-ins meet the limit of the
+/// address alone, as an attacker who never signed in from it would.
+const INTRUDER_EMAIL: &str = "intrus@brumelonde.test";
 /// Ten failures from one address are allowed, the eleventh is refused.
 const MAX_FAILURES: usize = 11;
 /// After ten failures the address gets one attempt back every 60 seconds.
@@ -1333,19 +1336,44 @@ fn message(body: &str) -> String {
         .unwrap_or_else(|| "no message".to_owned())
 }
 
-/// Runs [`SIGN_IN`] in `machine` with the sign-in body of `password`.
+/// Who signs in through [`SIGN_IN`].
+#[derive(Clone, Copy)]
+enum Signer {
+    /// The lab owner with the right password, once.
+    Owner,
+    /// An unknown account with a wrong password, until the limit.
+    Intruder,
+}
+
+impl Signer {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Intruder => "failures",
+        }
+    }
+
+    fn body(self) -> Value {
+        let (email, password) = match self {
+            Self::Owner => (LAB_OWNER_EMAIL, LAB_OWNER_PASSWORD),
+            Self::Intruder => (INTRUDER_EMAIL, WRONG_PASSWORD),
+        };
+        json!({"email":email,"password":password,"rememberMe":false})
+    }
+}
+
+/// Runs [`SIGN_IN`] in `machine` for `signer`.
 fn sign_in(
     lima: &Lima<'_>,
     paths: &Paths,
     machine: &str,
-    action: &str,
-    password: &str,
+    signer: Signer,
     base: &str,
     options: &[&str],
 ) -> Result<String> {
-    let body = json!({"email":LAB_OWNER_EMAIL,"password":password,"rememberMe":false});
+    let body = signer.body();
     let count = MAX_FAILURES.to_string();
-    let mut args = vec![action, base, &count];
+    let mut args = vec![signer.action(), base, &count];
     args.extend_from_slice(options);
     capture_input(
         lima,
@@ -1402,25 +1430,18 @@ fn relayed_sign_in(
     let base = format!("https://{}", tls::DOMAIN);
     let mut waits = 0;
     let output = loop {
-        let output = sign_in(
-            lima,
-            paths,
-            AGENT,
-            "owner",
-            LAB_OWNER_PASSWORD,
-            &base,
-            &options,
-        )?;
+        let output = sign_in(lima, paths, AGENT, Signer::Owner, &base, &options)?;
         let mut lines = output.lines();
         let answer = Answer::parse(lines.next().unwrap_or_default())?;
         match (answer.status.as_str(), answer.retry_after) {
             ("200", _) => break output,
             ("429", Some(seconds)) if waits < SIGN_IN_WAITS => {
                 waits += 1;
+                let wait = retry_wait(seconds)?;
                 println!(
                     "The owner's sign-in from the agent VM is limited, retrying in {seconds} s ..."
                 );
-                thread::sleep(Duration::from_secs(seconds + 1));
+                thread::sleep(wait);
             }
             (status, _) => bail!(
                 "the owner's sign-in through {} answered {status}: {}",
@@ -1440,6 +1461,17 @@ fn relayed_sign_in(
         tls::DOMAIN,
         lab.controller
     ))
+}
+
+/// How long to wait before signing in again after a 429 with `Retry-After`
+/// `seconds`: one second more, and never more than [`LONGEST_WAIT`] plus one
+/// second. A longer `Retry-After` is an error, not a longer wait.
+fn retry_wait(seconds: u64) -> Result<Duration> {
+    ensure!(
+        seconds <= LONGEST_WAIT,
+        "the owner's sign-in asks to retry after {seconds} s, more than {LONGEST_WAIT} s"
+    );
+    Ok(Duration::from_secs(seconds + 1))
 }
 
 /// The address recorded for the session of a sign-in body, read from the
@@ -1481,9 +1513,9 @@ fn recorded_by_agent(recorded: &str, agent: Ipv4Addr) -> Result<()> {
     bail!("the session records {recorded}, not the agent VM {agent}{reason}")
 }
 
-/// From the agent VM through the passthrough, wrong passwords are refused
-/// with 429 within the allowed failures, while the owner still signs in from
-/// the controller VM's loopback address.
+/// From the agent VM through the passthrough, wrong passwords for an unknown
+/// account are refused with 429 within the failures the address is allowed,
+/// while the owner still signs in from the controller VM's loopback address.
 fn sign_in_limit(lima: &Lima<'_>, paths: &Paths, controller: Ipv4Addr) -> Result<String> {
     let options = through_passthrough(controller);
     let options: Vec<&str> = options.iter().map(String::as_str).collect();
@@ -1491,21 +1523,12 @@ fn sign_in_limit(lima: &Lima<'_>, paths: &Paths, controller: Ipv4Addr) -> Result
         lima,
         paths,
         AGENT,
-        "failures",
-        WRONG_PASSWORD,
+        Signer::Intruder,
         &format!("https://{}", tls::DOMAIN),
         &options,
     )?;
     let limited = limited(&output)?;
-    let local = sign_in(
-        lima,
-        paths,
-        CONTROLLER,
-        "owner",
-        LAB_OWNER_PASSWORD,
-        PLAIN_BASE,
-        &[],
-    )?;
+    let local = sign_in(lima, paths, CONTROLLER, Signer::Owner, PLAIN_BASE, &[])?;
     let mut lines = local.lines();
     let answer = Answer::parse(lines.next().unwrap_or_default())?;
     ensure!(
@@ -1793,6 +1816,32 @@ mod tests {
     }
 
     const LIMITED: &str = r#"{"message":"Too many failed attempts. Try again in 1 minute."}"#;
+
+    #[test]
+    fn the_wrong_passwords_go_to_an_unknown_account() {
+        let owner = Signer::Owner.body();
+        assert_eq!(owner["email"], LAB_OWNER_EMAIL);
+        assert_eq!(owner["password"], LAB_OWNER_PASSWORD);
+        let intruder = Signer::Intruder.body();
+        assert_eq!(intruder["email"], INTRUDER_EMAIL);
+        assert_ne!(intruder["email"], LAB_OWNER_EMAIL);
+        assert_eq!(intruder["password"], WRONG_PASSWORD);
+        assert_eq!(Signer::Owner.action(), "owner");
+        assert_eq!(Signer::Intruder.action(), "failures");
+    }
+
+    #[test]
+    fn the_owner_waits_out_at_most_the_longest_wait() -> Result<()> {
+        assert_eq!(retry_wait(1)?, Duration::from_secs(2));
+        assert_eq!(
+            retry_wait(LONGEST_WAIT)?,
+            Duration::from_secs(LONGEST_WAIT + 1)
+        );
+        let refused = retry_wait(LONGEST_WAIT + 1).unwrap_err().to_string();
+        assert!(refused.contains("61 s"), "{refused}");
+        assert!(retry_wait(u64::MAX).is_err());
+        Ok(())
+    }
 
     #[test]
     fn the_limit_needs_401s_then_a_429_with_its_wait_and_message() -> Result<()> {

@@ -731,50 +731,28 @@ g8x/iQ==
         handshake.complete().await.map(|(_, client)| client)
     }
 
-    /// A PROXY protocol v2 header for TCP over IPv4 from 198.51.100.20.
-    fn proxy_header(command: u8) -> Vec<u8> {
-        [
-            &[
-                0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
-            ][..],
-            &[command, 0x11, 0x00, 0x0C],
-            &[198, 51, 100, 20],
-            &[10, 77, 0, 1],
-            &51234u16.to_be_bytes(),
-            &5480u16.to_be_bytes(),
-        ]
-        .concat()
-    }
+    /// The visitor that the PROXY headers of these tests name by default.
+    const VISITOR: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
 
-    /// A PROXY protocol v2 `PROXY` header for TCP from `source` (IPv4 or
-    /// IPv6 family after its own address type).
-    fn proxy_header_from(source: IpAddr) -> Vec<u8> {
+    /// A PROXY protocol v2 header with `command` for TCP from `source`, port
+    /// 51234, to the relay at port 5480 (IPv4 or IPv6 family after the
+    /// address type of `source`).
+    fn proxy_header(command: u8, source: IpAddr) -> Vec<u8> {
+        let ports = [&51234u16.to_be_bytes()[..], &5480u16.to_be_bytes()].concat();
         let (family, block) = match source {
             IpAddr::V4(source) => (
                 0x11,
-                [
-                    &source.octets()[..],
-                    &[10, 77, 0, 1],
-                    &[0xC8, 0x22, 0x15, 0x6C],
-                ]
-                .concat(),
+                [&source.octets()[..], &[10, 77, 0, 1], &ports].concat(),
             ),
             IpAddr::V6(source) => (
                 0x21,
-                [
-                    &source.octets()[..],
-                    &Ipv6Addr::LOCALHOST.octets(),
-                    &[0xC8, 0x22, 0x15, 0x6C],
-                ]
-                .concat(),
+                [&source.octets()[..], &Ipv6Addr::LOCALHOST.octets(), &ports].concat(),
             ),
         };
         let length = u16::try_from(block.len()).unwrap().to_be_bytes();
         [
-            &[
-                0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
-            ][..],
-            &[0x21, family],
+            &crate::proxy_protocol::SIGNATURE[..],
+            &[command, family],
             &length,
             &block,
         ]
@@ -796,7 +774,7 @@ g8x/iQ==
         ] {
             let connection = connect(
                 relay,
-                proxy_header_from(source.parse().unwrap()),
+                proxy_header(0x21, source.parse().unwrap()),
                 client.clone(),
             );
             assert_eq!(complete_next(&listener).await, None, "{source}");
@@ -804,7 +782,7 @@ g8x/iQ==
         }
 
         let lan = IpAddr::from([192, 168, 1, 20]);
-        let connection = connect(relay, proxy_header_from(lan), client);
+        let connection = connect(relay, proxy_header(0x21, lan), client);
         assert_eq!(complete_next(&listener).await, Some(lan));
         assert!(connection.await.unwrap().is_ok());
     }
@@ -815,7 +793,10 @@ g8x/iQ==
         listener.trusted = |_| true;
 
         let mut stalled = TcpStream::connect(relay).await.unwrap();
-        stalled.write_all(&proxy_header(0x21)[..10]).await.unwrap();
+        stalled
+            .write_all(&proxy_header(0x21, VISITOR)[..10])
+            .await
+            .unwrap();
         let handshake = tokio::time::timeout(Duration::from_secs(2), listener.accept())
             .await
             .expect("the connection is accepted");
@@ -836,11 +817,8 @@ g8x/iQ==
         let (mut listener, _, relay, client, _cache) = listener_with_relay().await;
         listener.trusted = |_| true;
 
-        let connection = connect(relay, proxy_header(0x21), client);
-        assert_eq!(
-            complete_next(&listener).await,
-            Some(IpAddr::from([198, 51, 100, 20]))
-        );
+        let connection = connect(relay, proxy_header(0x21, VISITOR), client);
+        assert_eq!(complete_next(&listener).await, Some(VISITOR));
         assert!(connection.await.unwrap().is_ok());
     }
 
@@ -849,7 +827,7 @@ g8x/iQ==
         let (mut listener, _, relay, client, _cache) = listener_with_relay().await;
         listener.trusted = |_| true;
 
-        let connection = connect(relay, proxy_header(0x20), client);
+        let connection = connect(relay, proxy_header(0x20, VISITOR), client);
         assert_eq!(
             complete_next(&listener).await,
             Some(IpAddr::from([127, 0, 0, 1]))
@@ -872,7 +850,7 @@ g8x/iQ==
         // Loopback is not a trusted proxy.
         let (listener, _, relay, client, _cache) = listener_with_relay().await;
 
-        let connection = connect(relay, proxy_header(0x21), client);
+        let connection = connect(relay, proxy_header(0x21, VISITOR), client);
         assert_eq!(complete_next(&listener).await, None);
         assert!(connection.await.unwrap().is_err());
     }
@@ -883,7 +861,7 @@ g8x/iQ==
         listener.trusted = |_| true;
         let public = SocketAddr::from(([127, 0, 0, 1], port));
 
-        let connection = connect(public, proxy_header(0x21), client.clone());
+        let connection = connect(public, proxy_header(0x21, VISITOR), client.clone());
         assert_eq!(complete_next(&listener).await, None);
         assert!(connection.await.unwrap().is_err());
 

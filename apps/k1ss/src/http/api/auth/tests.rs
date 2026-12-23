@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use axum::{
     Extension, Router,
     body::{Body, to_bytes},
-    http::{HeaderMap, Method, Request, StatusCode, header},
+    http::{HeaderMap, Method, Request, Response, StatusCode, header},
 };
 use sea_orm::DatabaseConnection;
 use serde_json::{Value, json};
@@ -41,7 +41,7 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
 
     let create = |email: &str, role: &str| json!({"name": "Test", "email": email, "password": PASSWORD, "role": role});
 
-    let (status, _, _) = send(
+    let (status, _, _) = send_while_busy(
         &router,
         Method::POST,
         "/api/users",
@@ -53,7 +53,7 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     assert_eq!(status, StatusCode::CREATED);
     let (admin_cookie, _) = sign_in(&router, "admin@example.test", PASSWORD).await?;
 
-    let (status, _, _) = send(
+    let (status, _, _) = send_while_busy(
         &router,
         Method::POST,
         "/api/users",
@@ -63,7 +63,7 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _, _) = send(
+    let (status, _, _) = send_while_busy(
         &router,
         Method::POST,
         "/api/users",
@@ -76,7 +76,7 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     let (member_cookie, member) = sign_in(&router, "member@example.test", PASSWORD).await?;
     application_revisions(&router, &owner_cookie, &member_cookie).await?;
 
-    let (status, _, _) = send(
+    let (status, _, _) = send_while_busy(
         &router,
         Method::POST,
         "/api/users",
@@ -138,7 +138,7 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     }
 
     for (method, body) in [(Method::PATCH, Some(edit.clone())), (Method::DELETE, None)] {
-        let (status, _, _) = send(
+        let (status, _, _) = send_while_busy(
             &router,
             method,
             &owner_path,
@@ -150,7 +150,7 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
-    let (status, _, _) = send(
+    let (status, _, _) = send_while_busy(
         &router,
         Method::PATCH,
         &member_path,
@@ -160,7 +160,7 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _, updated) = send(
+    let (status, _, updated) = send_while_busy(
         &router,
         Method::PATCH,
         &member_path,
@@ -273,7 +273,7 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     }
 
     let (other_cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
-    let (status, _, _) = send(
+    let (status, _, _) = send_while_busy(
         &router, Method::POST, "/api/auth/change-password", Some(&owner_cookie), None,
         Some(json!({"currentPassword": PASSWORD, "newPassword": NEW_PASSWORD, "revokeOtherSessions": true})),
     ).await?;
@@ -289,7 +289,7 @@ async fn role_and_session_rules_hold_through_the_router() -> Result<()> {
     .await?;
     assert!(response.is_null());
 
-    let (status, _, _) = send(
+    let (status, _, _) = send_while_busy(
         &router,
         Method::POST,
         "/api/auth/sign-in/email",
@@ -452,34 +452,27 @@ async fn auth_request(
     } else {
         "/api/auth/sign-in/email"
     };
-    let mut request = Request::builder()
-        .uri(path)
-        .header(header::HOST, host)
-        .header(header::ORIGIN, origin);
-    let body = match cookie {
-        Some(cookie) => {
-            request = request.method(Method::GET).header(header::COOKIE, cookie);
-            Body::empty()
-        }
-        None => {
-            request = request
+    let build = || {
+        let request = Request::builder()
+            .uri(path)
+            .header(header::HOST, host)
+            .header(header::ORIGIN, origin);
+        let request = match cookie {
+            Some(cookie) => request
+                .method(Method::GET)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty()),
+            None => request
                 .method(Method::POST)
-                .header(header::CONTENT_TYPE, "application/json");
-            Body::from(
-                json!({"email": "owner@example.test", "password": PASSWORD, "rememberMe": false})
-                    .to_string(),
-            )
-        }
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"email": "owner@example.test", "password": PASSWORD, "rememberMe": false})
+                        .to_string(),
+                )),
+        };
+        Ok(request?)
     };
-    let response = router.clone().oneshot(request.body(body)?).await?;
-    let status = response.status();
-    let cookie = response
-        .headers()
-        .get(header::SET_COOKIE)
-        .map(|cookie| cookie.to_str().map(str::to_owned))
-        .transpose()?;
-    let body = to_bytes(response.into_body(), 16 * 1024).await?;
-    Ok((status, cookie, serde_json::from_slice(&body)?))
+    read(http::testing::oneshot_while_busy(router, build).await?).await
 }
 
 #[tokio::test]
@@ -559,7 +552,7 @@ async fn plain_loopback_listener_accepts_http_sign_in_when_tls_is_configured() -
 }
 
 async fn sign_in(router: &Router, email: &str, password: &str) -> Result<(String, Value)> {
-    let (status, cookie, response) = send(
+    let (status, cookie, response) = send_while_busy(
         router,
         Method::POST,
         "/api/auth/sign-in/email",
@@ -586,6 +579,34 @@ async fn send(
     origin: Option<&str>,
     body: Option<Value>,
 ) -> Result<(StatusCode, Option<String>, Value)> {
+    let request = request(method, path, cookie, origin, body.as_ref())?;
+    read(router.clone().oneshot(request).await?).await
+}
+
+/// Like `send`, for requests that run the password work: retries while the
+/// other tests keep it busy (503).
+async fn send_while_busy(
+    router: &Router,
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+    origin: Option<&str>,
+    body: Option<Value>,
+) -> Result<(StatusCode, Option<String>, Value)> {
+    let response = http::testing::oneshot_while_busy(router, || {
+        request(method.clone(), path, cookie, origin, body.as_ref())
+    })
+    .await?;
+    read(response).await
+}
+
+fn request(
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+    origin: Option<&str>,
+    body: Option<&Value>,
+) -> Result<Request<Body>> {
     let mut request = Request::builder()
         .method(method)
         .uri(path)
@@ -602,7 +623,10 @@ async fn send(
     } else {
         Body::empty()
     };
-    let response = router.clone().oneshot(request.body(body)?).await?;
+    Ok(request.body(body)?)
+}
+
+async fn read(response: Response<Body>) -> Result<(StatusCode, Option<String>, Value)> {
     let status = response.status();
     let cookie = response
         .headers()
@@ -808,7 +832,7 @@ async fn member_cannot_change_roles_or_placement() -> Result<()> {
     let (database, router) = owner_router(&directory).await?;
     let (owner_cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
     let node_id = insert_node(&database, "Edge").await?;
-    let (status, _, _) = send(
+    let (status, _, _) = send_while_busy(
         &router,
         Method::POST,
         "/api/users",
@@ -922,7 +946,7 @@ async fn placement_patch_updates_the_machine_and_rejects_unknown_values() -> Res
 }
 
 async fn member_cookie(router: &Router, owner_cookie: &str) -> Result<String> {
-    let (status, _, _) = send(
+    let (status, _, _) = send_while_busy(
         router,
         Method::POST,
         "/api/users",
@@ -1713,27 +1737,20 @@ async fn post(
     body: Body,
 ) -> Result<(StatusCode, HeaderMap, Value)> {
     let body = to_bytes(body, 16 * 1024).await?;
-    for _ in 0..50 {
+    let response = http::testing::oneshot_while_busy(router, || {
         let mut request = Request::post(path)
             .header(header::HOST, "k1ss.example.test")
             .header(header::CONTENT_TYPE, "application/json");
         if let Some(cookie) = cookie {
             request = request.header(header::COOKIE, cookie);
         }
-        let response = router
-            .clone()
-            .oneshot(request.body(Body::from(body.clone()))?)
-            .await?;
-        if response.status() == StatusCode::SERVICE_UNAVAILABLE {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            continue;
-        }
-        let status = response.status();
-        let headers = response.headers().clone();
-        let body = to_bytes(response.into_body(), 16 * 1024).await?;
-        return Ok((status, headers, serde_json::from_slice(&body)?));
-    }
-    anyhow::bail!("{path} stayed busy (503) after 50 tries")
+        Ok(request.body(Body::from(body.clone()))?)
+    })
+    .await?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = to_bytes(response.into_body(), 16 * 1024).await?;
+    Ok((status, headers, serde_json::from_slice(&body)?))
 }
 
 fn credentials(email: &str, password: &str) -> Body {

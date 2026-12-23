@@ -449,7 +449,6 @@ mod tests {
             body::Body,
             http::{StatusCode, header},
         };
-        use tower::ServiceExt;
 
         let directory = tempfile::tempdir().unwrap();
         let database = crate::database::open(&directory.path().join("k1ss.db"))
@@ -461,29 +460,23 @@ mod tests {
         let plain = routers.plain.layer(client);
         let secure = routers.secure.layer(client);
         let sign_in = |router: &axum::Router| {
-            let request = axum::http::Request::post("/api/auth/sign-in/email")
-                .header(header::HOST, "k1ss.example.test")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    r#"{"email":"nobody@example.test","password":"wrong password 123"}"#,
-                ))
-                .unwrap();
-            router.clone().oneshot(request)
+            let router = router.clone();
+            async move {
+                crate::http::testing::oneshot_while_busy(&router, || {
+                    Ok(axum::http::Request::post("/api/auth/sign-in/email")
+                        .header(header::HOST, "k1ss.example.test")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            r#"{"email":"nobody@example.test","password":"wrong password 123"}"#,
+                        ))?)
+                })
+                .await
+            }
         };
-        let mut failures = 0;
-        for _ in 0..60 {
-            match sign_in(&plain).await.unwrap().status() {
-                StatusCode::UNAUTHORIZED => failures += 1,
-                StatusCode::SERVICE_UNAVAILABLE => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                status => panic!("unexpected {status}"),
-            }
-            if failures == 10 {
-                break;
-            }
+        for _ in 0..10 {
+            let status = sign_in(&plain).await.unwrap().status();
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
-        assert_eq!(failures, 10, "sign-in stayed busy (503)");
         let response = sign_in(&secure).await.unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         database.close().await.unwrap();

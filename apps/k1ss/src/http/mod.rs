@@ -1,5 +1,7 @@
 mod api;
 mod dashboard;
+#[cfg(test)]
+pub(crate) mod testing;
 
 use axum::Router;
 use sea_orm::DatabaseConnection;
