@@ -8,6 +8,7 @@ mod route;
 mod stack;
 mod tls;
 mod up;
+mod update;
 
 use crate::{
     cli::Commands,
@@ -48,6 +49,7 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
         Commands::BuildTest { keep } => build::run(&lima, &paths, keep),
         Commands::RouteTest { keep } => route::run(&lima, &paths, keep),
         Commands::StackTest { keep } => stack::run(&lima, &paths, keep),
+        Commands::UpdateTest => update::run(&lima, &paths),
         Commands::Destroy => lifecycle(&lima, "delete"),
     }
 }
