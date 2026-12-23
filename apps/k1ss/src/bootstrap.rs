@@ -30,10 +30,7 @@ fn prepare_config(config_path: &Path, config_dir: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
 
-    let contents = toml::to_string(&Config::default())?;
-    let mut temporary = NamedTempFile::new_in(config_dir)?;
-    temporary.write_all(contents.as_bytes())?;
-    temporary.as_file().sync_all()?;
+    let temporary = stage_config(config_dir, &toml::to_string(&Config::default())?)?;
     match temporary.persist_noclobber(config_path) {
         Ok(_) => Ok(()),
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
@@ -45,6 +42,14 @@ fn prepare_config(config_path: &Path, config_dir: &Path) -> Result<()> {
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// A synced 0600 copy next to the config file, ready to take its place.
+pub(crate) fn stage_config(config_dir: &Path, contents: &str) -> Result<NamedTempFile> {
+    let mut temporary = NamedTempFile::new_in(config_dir)?;
+    temporary.write_all(contents.as_bytes())?;
+    temporary.as_file().sync_all()?;
+    Ok(temporary)
 }
 
 #[cfg(test)]

@@ -23,8 +23,12 @@ impl Config {
     pub(crate) fn load(path: &Path) -> Result<Self> {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("Failed to read config from {}", path.display()))?;
+        Self::parse(&contents, path)
+    }
 
-        let config: Self = toml::from_str(&contents)
+    /// Parses and validates the contents of the config file at `path`.
+    pub(crate) fn parse(contents: &str, path: &Path) -> Result<Self> {
+        let config: Self = toml::from_str(contents)
             .with_context(|| format!("Invalid config in {}", path.display()))?;
         if let Some(tls) = config.server.tls() {
             tls.validate()

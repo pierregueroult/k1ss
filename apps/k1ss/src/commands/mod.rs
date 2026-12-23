@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", test))]
+mod configure;
 #[cfg(target_os = "linux")]
 mod start;
 
@@ -9,6 +11,15 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
     #[cfg(target_os = "linux")]
     match command {
         Commands::Start => start::run("start"),
+        Commands::Configure {
+            domain,
+            acme_contact,
+            staging,
+        } => configure::run(&configure::Changes {
+            domain,
+            acme_contact,
+            staging,
+        }),
         Commands::InitOwner {
             name,
             email,
