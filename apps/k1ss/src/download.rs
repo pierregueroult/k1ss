@@ -26,7 +26,7 @@ pub(crate) fn fetch(
     directory: &Path,
     root: Option<&Path>,
 ) -> Result<NamedTempFile> {
-    let mut response = agent(root)?
+    let mut response = agent(root, true)?
         .get(pinned.url)
         .call()
         .with_context(|| format!("Failed to download the {}", pinned.label))?;
@@ -43,7 +43,7 @@ pub(crate) fn fetch_text(
     max_bytes: u64,
     root: Option<&Path>,
 ) -> Result<String> {
-    agent(root)?
+    agent(root, true)?
         .get(url)
         .call()
         .and_then(|mut response| {
@@ -56,10 +56,34 @@ pub(crate) fn fetch_text(
         .with_context(|| format!("Failed to download the {label}"))
 }
 
-fn agent(root: Option<&Path>) -> Result<ureq::Agent> {
+/// Requests `url` without following its redirect, and returns where it points.
+pub(crate) fn redirect_location(label: &str, url: &str, root: Option<&Path>) -> Result<String> {
+    let response = agent(root, false)?
+        .get(url)
+        .call()
+        .with_context(|| format!("Failed to find the {label}"))?;
+    ensure!(
+        response.status().is_redirection(),
+        "Failed to find the {label}: {url} answered {} instead of a redirect",
+        response.status()
+    );
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .with_context(|| format!("Failed to find the {label}: the redirect has no location"))?;
+    Ok(location.to_owned())
+}
+
+/// An HTTPS agent; with `follow_redirects` false, a redirect is returned as
+/// the response.
+fn agent(root: Option<&Path>, follow_redirects: bool) -> Result<ureq::Agent> {
     let mut config = ureq::Agent::config_builder()
         .https_only(true)
         .timeout_global(Some(Duration::from_secs(180)));
+    if !follow_redirects {
+        config = config.max_redirects(0);
+    }
     if let Some(path) = root {
         let roots = TlsConfig::builder()
             .root_certs(root_certificates(path)?)

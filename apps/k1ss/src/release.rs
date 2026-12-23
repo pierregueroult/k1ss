@@ -253,7 +253,7 @@ fn archive_pin<'a>(label: &'a str, url: &'a str, sha256: &'a str) -> Pinned<'a> 
 
 /// The version ends up in a URL and a file name, so only the characters of a
 /// version number are accepted.
-fn archive_name(version: &str, architecture: &str) -> Result<String> {
+pub(crate) fn validate_version(version: &str) -> Result<()> {
     ensure!(
         version.starts_with(|first: char| first.is_ascii_digit())
             && version
@@ -261,6 +261,25 @@ fn archive_name(version: &str, architecture: &str) -> Result<String> {
                 .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte)),
         "Invalid release version {version:?}"
     );
+    Ok(())
+}
+
+/// The version of the latest published release, read from the redirect of
+/// `latest`, a `.../releases/latest` URL, to `.../releases/tag/v<version>`.
+pub(crate) fn latest_version(latest: &str, root: Option<&Path>) -> Result<String> {
+    let location = download::redirect_location("latest release", latest, root)?;
+    let version = location
+        .rsplit_once("/releases/tag/v")
+        .map(|(_, version)| version)
+        .with_context(|| {
+            format!("No published release found, {location:?} names no version: pass --version")
+        })?;
+    validate_version(version)?;
+    Ok(version.to_owned())
+}
+
+fn archive_name(version: &str, architecture: &str) -> Result<String> {
+    validate_version(version)?;
     ensure!(
         ["x86_64", "aarch64"].contains(&architecture),
         "Unsupported architecture {architecture:?}"
@@ -602,6 +621,19 @@ mod tests {
 
     /// Answers one request per connection with the file named by its path.
     fn serve(files: Vec<(String, Vec<u8>)>, root: &Path) -> String {
+        let answers = files
+            .into_iter()
+            .map(|(path, body)| {
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n", body.len());
+                (path, head, body)
+            })
+            .collect();
+        serve_answers(answers, root)
+    }
+
+    /// Answers one request per connection with the status line and headers then
+    /// the body given for its path.
+    fn serve_answers(answers: Vec<(String, String, Vec<u8>)>, root: &Path) -> String {
         let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
         fs::write(root, certified.cert.pem()).unwrap();
         let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
@@ -631,13 +663,10 @@ mod tests {
                 }
                 let request = String::from_utf8_lossy(&request);
                 let path = request.split(' ').nth(1).unwrap_or_default();
-                let Some((_, body)) = files.iter().find(|(name, _)| name == path) else {
+                let Some((_, head, body)) = answers.iter().find(|(name, ..)| name == path) else {
                     continue;
                 };
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
+                let head = format!("{head}Connection: close\r\n\r\n");
                 stream.write_all(head.as_bytes()).unwrap();
                 stream.write_all(body).unwrap();
                 stream.conn.send_close_notify();
@@ -825,5 +854,51 @@ mod tests {
 
         release.root = None;
         assert!(fetch_binary(&release, "x86_64", staging.path()).is_err());
+    }
+
+    #[test]
+    fn latest_version_follows_the_redirect_to_the_release_tag() {
+        let redirect = |location: &str| {
+            format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n")
+        };
+        let tags = "https://github.com/pierregueroult/k1ss/releases";
+        let answers = vec![
+            (
+                "/latest".to_owned(),
+                redirect(&format!("{tags}/tag/v1.2.3")),
+                Vec::new(),
+            ),
+            ("/no-tag".to_owned(), redirect(tags), Vec::new()),
+            (
+                "/bad-tag".to_owned(),
+                redirect(&format!("{tags}/tag/v1.2.3%20;")),
+                Vec::new(),
+            ),
+            (
+                "/not-a-tag".to_owned(),
+                redirect(&format!("{tags}/tag/latest")),
+                Vec::new(),
+            ),
+            (
+                "/found".to_owned(),
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n".to_owned(),
+                b"ok".to_vec(),
+            ),
+            (
+                "/none".to_owned(),
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n".to_owned(),
+                Vec::new(),
+            ),
+        ];
+        let directory = TempDir::new().unwrap();
+        let root = directory.path().join("root.pem");
+        let base = serve_answers(answers, &root);
+        let latest = |path: &str| latest_version(&format!("{base}{path}"), Some(&root));
+
+        assert_eq!(latest("/latest").unwrap(), "1.2.3");
+        for path in ["/no-tag", "/bad-tag", "/not-a-tag", "/found", "/none"] {
+            assert!(latest(path).is_err(), "{path}");
+        }
+        assert!(latest_version(&format!("{base}/latest"), None).is_err());
     }
 }

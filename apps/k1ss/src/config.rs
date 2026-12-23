@@ -124,6 +124,15 @@ impl UpdateConfig {
         is_default_release_base(&self.release_base) && self.root_certificate.is_none()
     }
 
+    /// The page that redirects to the latest release, known only for the
+    /// default `release_base`.
+    pub(crate) fn latest_url(&self) -> Option<String> {
+        is_default_release_base(&self.release_base).then(|| {
+            let releases = DEFAULT_RELEASE_BASE.trim_end_matches("/download");
+            format!("{releases}/latest")
+        })
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if !has_https_host(&self.release_base) {
             bail!("release_base must be an https:// URL with a host");
@@ -405,6 +414,17 @@ mod tests {
         assert!(load("[update]\nrelease_base = \"http://mirror.example/releases\"\n").is_err());
         assert!(load("[update]\nrelease_base = \"https:///releases\"\n").is_err());
         assert!(load("[update]\nfoo = 1\n").is_err());
+    }
+
+    #[test]
+    fn only_the_default_release_base_has_a_latest_release_page() {
+        let mut update = super::UpdateConfig::default();
+        assert_eq!(
+            update.latest_url().as_deref(),
+            Some("https://github.com/pierregueroult/k1ss/releases/latest")
+        );
+        update.release_base = "https://mirror.example/releases".to_owned();
+        assert!(update.latest_url().is_none());
     }
 
     #[test]

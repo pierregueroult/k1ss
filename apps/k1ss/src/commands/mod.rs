@@ -2,6 +2,8 @@
 mod configure;
 #[cfg(target_os = "linux")]
 mod start;
+#[cfg(target_os = "linux")]
+mod update;
 
 use anyhow::{Result, bail};
 
@@ -38,6 +40,7 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
         },
         Commands::Stop => crate::service::systemctl("stop"),
         Commands::Restart => start::run("restart"),
+        Commands::Update { version, rollback } => update::run(version, rollback),
         Commands::Status => crate::service::systemctl("status"),
         Commands::Uninstall => bail!("Uninstall is not implemented"),
         Commands::Serve => start::serve(),
