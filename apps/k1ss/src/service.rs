@@ -17,9 +17,9 @@ use tempfile::NamedTempFile;
 
 const UNIT_NAME: &str = "k1ss.service";
 const UNIT_DIR: &str = "/etc/systemd/system";
-const BINARY_DIR: &str = "/usr/local/libexec/k1ss";
-const BINARY: &str = "k1ss";
-const PREVIOUS_BINARY: &str = "k1ss.previous";
+pub(crate) const BINARY_DIR: &str = "/usr/local/libexec/k1ss";
+pub(crate) const BINARY: &str = "k1ss";
+pub(crate) const PREVIOUS_BINARY: &str = "k1ss.previous";
 const AGENT_UNIT_NAME: &str = "k1ss-agent.service";
 const AGENT_UNIT: &str = include_str!("../resources/k1ss-agent.service");
 const AGENT_EXEC: &str = "ExecStart=/usr/local/libexec/k1ss/k1ss agent run\n";
@@ -138,8 +138,56 @@ fn replace_binary(source: &Path, directory: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Puts `k1ss.previous` back as `k1ss` and keeps the replaced binary as
+/// `k1ss.previous`, so that a second call undoes the first. `k1ss` is a
+/// complete binary at every step. Without `k1ss.previous` nothing changes.
+pub(crate) fn swap_previous(directory: &Path) -> Result<()> {
+    let installed = directory.join(BINARY);
+    let previous = directory.join(PREVIOUS_BINARY);
+    for (path, missing) in [
+        (
+            &previous,
+            "There is no previous k1ss binary to roll back to",
+        ),
+        (&installed, "k1ss is not installed"),
+    ] {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => ensure!(
+                metadata.is_file(),
+                "{} is not a regular file",
+                path.display()
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                anyhow::bail!("{missing}: {} does not exist", path.display())
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed to inspect {}", path.display()));
+            }
+        }
+    }
+    let kept = directory.join(".k1ss.rollback");
+    if let Err(error) = fs::remove_file(&kept)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error.into());
+    }
+    fs::hard_link(&installed, &kept).context("Failed to keep the installed k1ss binary")?;
+    if let Err(error) = fs::rename(&previous, &installed) {
+        let _ = fs::remove_file(&kept);
+        return Err(error).context("Failed to restore the previous k1ss binary");
+    }
+    fs::rename(&kept, &previous).with_context(|| {
+        format!(
+            "Restored the previous k1ss binary, but the replaced one stays at {}",
+            kept.display()
+        )
+    })?;
+    fs::File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
 /// A synced executable copy of `source` in `directory`.
-fn copy_executable(source: &Path, directory: &Path) -> Result<NamedTempFile> {
+pub(crate) fn copy_executable(source: &Path, directory: &Path) -> Result<NamedTempFile> {
     let mut copy = NamedTempFile::new_in(directory)?;
     io::copy(&mut fs::File::open(source)?, &mut copy)?;
     copy.as_file()
@@ -149,7 +197,7 @@ fn copy_executable(source: &Path, directory: &Path) -> Result<NamedTempFile> {
 }
 
 /// Whether an `installed` binary exists and differs from `staged`.
-fn differs(installed: &Path, staged: &Path) -> Result<bool> {
+pub(crate) fn differs(installed: &Path, staged: &Path) -> Result<bool> {
     let installed = match fs::File::open(installed) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -278,6 +326,18 @@ pub(crate) fn restart_agent(unit: &str) -> Result<()> {
         "systemctl restart {unit} failed ({status})"
     );
     Ok(())
+}
+
+/// Whether `k1ss.service`, the controller's unit, is installed on this machine.
+pub(crate) fn unit_installed() -> bool {
+    Path::new(UNIT_DIR).join(UNIT_NAME).exists()
+}
+
+pub(crate) fn is_active() -> bool {
+    Command::new("systemctl")
+        .args(["--quiet", "is-active", UNIT_NAME])
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 pub(crate) fn systemctl(action: &str) -> Result<()> {
@@ -414,6 +474,44 @@ WantedBy=multi-user.target
         replace_binary(&release("again", b"k1ss 0.2.0")?, directory.path())?;
         assert_eq!(fs::read(&previous)?, b"k1ss 0.1.0");
         assert_eq!(fs::read_dir(directory.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_restores_the_previous_binary() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let installed = directory.path().join(BINARY);
+        let previous = directory.path().join(PREVIOUS_BINARY);
+
+        // Nothing to roll back to: refused, nothing changed.
+        assert!(swap_previous(directory.path()).is_err());
+        fs::write(&installed, b"k1ss 0.2.0")?;
+        let refused = swap_previous(directory.path()).unwrap_err();
+        assert!(refused.to_string().contains("no previous"), "{refused}");
+        assert_eq!(fs::read(&installed)?, b"k1ss 0.2.0");
+        assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+
+        fs::write(&previous, b"k1ss 0.1.0")?;
+        fs::set_permissions(&previous, fs::Permissions::from_mode(0o755))?;
+        swap_previous(directory.path())?;
+        assert_eq!(fs::read(&installed)?, b"k1ss 0.1.0");
+        assert_eq!(fs::read(&previous)?, b"k1ss 0.2.0");
+        assert_eq!(
+            fs::metadata(&installed)?.permissions().mode() & 0o7777,
+            0o755
+        );
+
+        // A second rollback undoes the first.
+        swap_previous(directory.path())?;
+        assert_eq!(fs::read(&installed)?, b"k1ss 0.2.0");
+        assert_eq!(fs::read(&previous)?, b"k1ss 0.1.0");
+        assert_eq!(fs::read_dir(directory.path())?.count(), 2);
+
+        // A previous that is not a regular file is refused.
+        fs::remove_file(&previous)?;
+        std::os::unix::fs::symlink(&installed, &previous)?;
+        assert!(swap_previous(directory.path()).is_err());
+        assert_eq!(fs::read(&installed)?, b"k1ss 0.2.0");
         Ok(())
     }
 

@@ -40,6 +40,24 @@ pub enum Commands {
     },
     Stop,
     Restart,
+    /// Replace the controller's binary with a published release, or put the
+    /// previous one back. The agents then move to its version on their own.
+    /// Before the new binary starts, the database is saved in
+    /// /var/lib/k1ss-update/controller/database-<old version>.sqlite, which a
+    /// rollback across a database migration needs.
+    Update {
+        #[arg(
+            long,
+            conflicts_with = "rollback",
+            help = "Version to install, the latest release by default"
+        )]
+        version: Option<String>,
+        #[arg(
+            long,
+            help = "Put back k1ss.previous, the binary that the last update or start replaced; if it does not start, the current binary is put back"
+        )]
+        rollback: bool,
+    },
     Status,
     Uninstall,
     #[command(hide = true)]

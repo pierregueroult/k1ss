@@ -633,3 +633,108 @@ async fn route_state_migrations_upgrade_and_roll_back() -> Result<()> {
     database.close().await?;
     Ok(())
 }
+
+#[test]
+fn backup_copies_a_live_database_and_replaces_an_older_copy() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("k1ss.db");
+    let target = directory.path().join("database-0.1.0.sqlite");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let notes = |database: &DatabaseConnection, sql: &'static str| {
+        runtime
+            .block_on(database.execute_unprepared(sql))
+            .map(|_| ())
+    };
+    let count = |file: &Path| -> Result<i64> {
+        runtime.block_on(async {
+            let copy = Database::connect(format!("sqlite://{}?mode=ro", file.display())).await?;
+            let row = copy
+                .query_one_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT count(*) AS notes FROM notes",
+                ))
+                .await?
+                .context("no row")?;
+            let notes: i64 = row.try_get("", "notes")?;
+            copy.close().await?;
+            Ok(notes)
+        })
+    };
+
+    // The service keeps its connections open, with writes still in the WAL.
+    let live = runtime.block_on(open(&path))?;
+    notes(&live, "CREATE TABLE notes (text TEXT NOT NULL)")?;
+    notes(&live, "INSERT INTO notes VALUES ('Hôtel Brumelonde & Spa')")?;
+    backup(&path, &target)?;
+    assert_eq!(count(&target)?, 1);
+    assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o7777, 0o600);
+
+    notes(&live, "INSERT INTO notes VALUES ('Auberge de Marnegrise')")?;
+    backup(&path, &target)?;
+    assert_eq!(count(&target)?, 2);
+    assert!(!target.with_extension("partial").exists());
+
+    // The copy is not migrated and the live database still works.
+    notes(&live, "INSERT INTO notes VALUES ('Hôtel Vaulnaire')")?;
+    runtime.block_on(live.close())?;
+    assert_eq!(count(&path)?, 3);
+    assert!(backup(&directory.path().join("missing.db"), &target).is_err());
+    assert_eq!(count(&target)?, 2);
+    Ok(())
+}
+
+#[test]
+fn backup_follows_no_link_in_the_state_directory() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("k1ss.db");
+    let witness = directory.path().join("shadow");
+    fs::write(&witness, "root only")?;
+    fs::set_permissions(&witness, fs::Permissions::from_mode(0o600))?;
+    let linked_witness = directory.path().join("libexec-k1ss");
+    fs::write(&linked_witness, "binary")?;
+    let before = fs::metadata(&witness)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            open(&path)
+                .await?
+                .close()
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
+
+    // A -wal planted as a symlink and a -shm hard-linked elsewhere are left alone.
+    let wal = directory.path().join("k1ss.db-wal");
+    let shm = directory.path().join("k1ss.db-shm");
+    for file in [&wal, &shm] {
+        if let Err(error) = fs::remove_file(file)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+    }
+    std::os::unix::fs::symlink(&witness, &wal)?;
+    fs::hard_link(&linked_witness, &shm)?;
+    assert_eq!(keep_owner(&path)?, [wal.clone(), shm.clone()]);
+    let after = fs::metadata(&witness)?;
+    assert_eq!(
+        (after.uid(), after.gid(), after.mode(), after.nlink()),
+        (before.uid(), before.gid(), before.mode(), 1)
+    );
+    assert!(fs::symlink_metadata(&wal)?.file_type().is_symlink());
+
+    // Regular single-link files are kept, and a database that is a link is refused.
+    fs::remove_file(&wal)?;
+    fs::remove_file(&shm)?;
+    fs::write(&wal, "")?;
+    assert!(keep_owner(&path)?.is_empty());
+    let linked = directory.path().join("linked.db");
+    std::os::unix::fs::symlink(&path, &linked)?;
+    assert!(keep_owner(&linked).is_err());
+    assert!(backup(&linked, &directory.path().join("copy.sqlite")).is_err());
+    assert!(!directory.path().join("copy.sqlite").exists());
+    Ok(())
+}
