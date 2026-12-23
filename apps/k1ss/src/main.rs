@@ -41,6 +41,7 @@ mod server;
 mod service;
 #[cfg(target_os = "linux")]
 mod tls;
+mod version;
 
 use clap::Parser;
 use std::process::ExitCode;
