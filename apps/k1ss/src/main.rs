@@ -34,6 +34,8 @@ mod path;
 #[cfg(target_os = "linux")]
 mod proxy_protocol;
 #[cfg(target_os = "linux")]
+mod release;
+#[cfg(target_os = "linux")]
 mod repositories;
 #[cfg(target_os = "linux")]
 mod server;

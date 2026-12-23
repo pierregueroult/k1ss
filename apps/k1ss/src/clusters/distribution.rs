@@ -53,7 +53,7 @@ pub(crate) fn stage(directory: &Path) -> Result<PathBuf> {
         Err(error) => return Err(error.into()),
     }
 
-    let staged = download::fetch(&pinned, &directory)?;
+    let staged = download::fetch(&pinned, &directory, None)?;
     staged
         .as_file()
         .set_permissions(fs::Permissions::from_mode(0o755))?;

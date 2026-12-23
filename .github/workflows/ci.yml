@@ -69,3 +69,50 @@ jobs:
       - run: bun run --filter k1ss-dashboard build
       - name: Check the committed route tree is up to date
         run: git diff --exit-code -- apps/k1ss-dashboard/src/routeTree.gen.ts
+
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck scripts/install.sh
+      - name: Build a fake release
+        run: |
+          release="$RUNNER_TEMP/release/v0.0.0-test"
+          archive=k1ss-0.0.0-test-x86_64-linux.tar.gz
+          mkdir -p "$release" "$RUNNER_TEMP/build"
+          printf '#!/bin/sh\necho k1ss 0.0.0-test\n' > "$RUNNER_TEMP/build/k1ss"
+          chmod 0755 "$RUNNER_TEMP/build/k1ss"
+          tar -C "$RUNNER_TEMP/build" -czf "$release/$archive" k1ss
+          (cd "$release" && sha256sum "$archive" > SHA256SUMS)
+          cp -r "$RUNNER_TEMP/release" "$RUNNER_TEMP/corrupted"
+          printf '%064d  %s\n' 0 "$archive" > "$RUNNER_TEMP/corrupted/v0.0.0-test/SHA256SUMS"
+      - name: Install it on Debian and Ubuntu
+        run: |
+          for image in debian:12 ubuntu:22.04; do
+            docker run --rm \
+              -v "$PWD/scripts:/scripts:ro" \
+              -v "$RUNNER_TEMP/release:/release:ro" \
+              -v "$RUNNER_TEMP/corrupted:/corrupted:ro" \
+              "$image" sh -euc '
+                apt-get update -qq
+                apt-get install -y -qq curl >/dev/null
+                if K1SS_RELEASE_BASE=file:///corrupted sh /scripts/install.sh --version 0.0.0-test 2>/tmp/error; then
+                  echo "A corrupted checksum was accepted" >&2
+                  exit 1
+                fi
+                grep "checksum verification" /tmp/error
+                test ! -e /usr/local/bin/k1ss
+                if K1SS_RELEASE_BASE=file:///release sh /scripts/install.sh --version "" 2>/tmp/error; then
+                  echo "An empty version was accepted" >&2
+                  exit 1
+                fi
+                grep "needs a value" /tmp/error
+                test ! -e /usr/local/bin/k1ss
+                K1SS_RELEASE_BASE=file:///release sh /scripts/install.sh --version 0.0.0-test
+                test "$(/usr/local/bin/k1ss --version)" = "k1ss 0.0.0-test"
+                test "$(stat -c %a /usr/local/bin/k1ss)" = 755
+              '
+          done
