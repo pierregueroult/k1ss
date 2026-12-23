@@ -1,15 +1,7 @@
 import {
   IconActivity,
   IconApps,
-  IconBolt,
-  IconDatabase,
-  IconDatabaseExport,
   IconGitBranch,
-  IconKey,
-  IconListDetails,
-  IconNetwork,
-  IconRocket,
-  IconRouter,
   IconServer,
   IconSettings,
   IconStack2,
@@ -23,10 +15,7 @@ export const navigation = [
     items: [
       { label: "Fleet", to: "/fleet", icon: IconServer },
       { label: "Clusters", to: "/clusters", icon: IconStack2 },
-      { label: "Network", to: "/network", icon: IconNetwork },
-      { label: "Gateways", to: "/gateways", icon: IconRouter },
       { label: "Domains", to: "/domains", icon: IconWorld },
-      { label: "Storage", to: "/storage", icon: IconDatabase },
     ],
   },
   {
@@ -34,18 +23,11 @@ export const navigation = [
     items: [
       { label: "Repositories", to: "/repositories", icon: IconGitBranch },
       { label: "Applications", to: "/applications", icon: IconApps },
-      { label: "Deployments", to: "/deployments", icon: IconRocket },
-      { label: "Secrets", to: "/secrets", icon: IconKey },
     ],
   },
   {
     label: "Operations",
-    items: [
-      { label: "Observability", to: "/observability", icon: IconActivity },
-      { label: "Backups", to: "/backups", icon: IconDatabaseExport },
-      { label: "Automations", to: "/automations", icon: IconBolt },
-      { label: "Activity", to: "/activity", icon: IconListDetails },
-    ],
+    items: [{ label: "Observability", to: "/observability", icon: IconActivity }],
   },
   {
     label: "Management",
