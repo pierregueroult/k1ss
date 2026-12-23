@@ -98,6 +98,7 @@ pub(crate) fn stage(tool: Tool, cache: &Path) -> Result<PathBuf> {
             max_bytes: MAX_ARCHIVE_BYTES,
         },
         &directory,
+        None,
     )?;
     let extraction = tempfile::tempdir_in(&directory)?;
     let status = Command::new("tar")

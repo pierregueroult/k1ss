@@ -10,6 +10,7 @@ use std::{
 use crate::hostname;
 
 const DEFAULT_ACME_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
+const DEFAULT_RELEASE_BASE: &str = "https://github.com/pierregueroult/k1ss/releases/download";
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -17,6 +18,8 @@ pub(crate) struct Config {
     pub(crate) server: ServerConfig,
     pub(crate) wireguard: Option<WireguardConfig>,
     pub(crate) exposure: ExposureConfig,
+    #[serde(skip_serializing_if = "UpdateConfig::is_default")]
+    pub(crate) update: UpdateConfig,
 }
 
 impl Config {
@@ -38,6 +41,10 @@ impl Config {
             .exposure
             .validate()
             .with_context(|| format!("Invalid [exposure] in {}", path.display()))?;
+        config
+            .update
+            .validate()
+            .with_context(|| format!("Invalid [update] in {}", path.display()))?;
 
         Ok(config)
     }
@@ -82,6 +89,44 @@ impl ExposureConfig {
             && (nameserver.ip().is_unspecified() || nameserver.port() == 0)
         {
             bail!("nameserver must be an IP address and a port, such as 192.0.2.53:53");
+        }
+        Ok(())
+    }
+}
+
+/// Where new versions of k1ss are downloaded from.
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct UpdateConfig {
+    #[serde(skip_serializing_if = "is_default_release_base")]
+    pub(crate) release_base: String,
+    /// PEM file of the only root to trust for `release_base`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) root_certificate: Option<PathBuf>,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            release_base: DEFAULT_RELEASE_BASE.to_owned(),
+            root_certificate: None,
+        }
+    }
+}
+
+fn is_default_release_base(release_base: &str) -> bool {
+    release_base == DEFAULT_RELEASE_BASE
+}
+
+impl UpdateConfig {
+    /// Defaults are not written to the config file, so that they can change.
+    fn is_default(&self) -> bool {
+        is_default_release_base(&self.release_base) && self.root_certificate.is_none()
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !has_https_host(&self.release_base) {
+            bail!("release_base must be an https:// URL with a host");
         }
         Ok(())
     }
@@ -333,6 +378,47 @@ mod tests {
             Some("10.77.0.1:8053".parse().unwrap())
         );
         assert!(config.exposure.private_addresses);
+    }
+
+    #[test]
+    fn update_reads_an_https_release_base_and_its_root() {
+        let config = load("").unwrap();
+        assert_eq!(
+            config.update.release_base,
+            "https://github.com/pierregueroult/k1ss/releases/download"
+        );
+        assert!(config.update.root_certificate.is_none());
+        let config = load(
+            "[update]\n\
+             release_base = \"https://10.77.0.1:8443/releases\"\n\
+             root_certificate = \"/etc/k1ss/mirror.pem\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.update.release_base,
+            "https://10.77.0.1:8443/releases"
+        );
+        assert_eq!(
+            config.update.root_certificate,
+            Some(PathBuf::from("/etc/k1ss/mirror.pem"))
+        );
+        assert!(load("[update]\nrelease_base = \"http://mirror.example/releases\"\n").is_err());
+        assert!(load("[update]\nrelease_base = \"https:///releases\"\n").is_err());
+        assert!(load("[update]\nfoo = 1\n").is_err());
+    }
+
+    #[test]
+    fn update_defaults_are_not_written_and_other_values_round_trip() {
+        let written = toml::to_string(&Config::default()).unwrap();
+        assert!(!written.contains("[update]"), "{written}");
+        let mut config = Config::default();
+        config.update.release_base = "https://mirror.example/releases".to_owned();
+        let written = toml::to_string(&config).unwrap();
+        assert!(!written.contains("root_certificate"), "{written}");
+        assert_eq!(
+            load(&written).unwrap().update.release_base,
+            "https://mirror.example/releases"
+        );
     }
 
     #[test]
