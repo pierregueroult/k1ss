@@ -10,6 +10,12 @@ From **Delivery → Applications**, create an application and describe its workl
 4. Add an internal endpoint and a directed network connection if another component needs access. k1ss generates Services and NetworkPolicies for the declared topology.
 5. Create an environment, choose its cluster and namespace, and configure image or replica overrides as needed. An empty namespace becomes `k1ss-<environment-id>`. Other names starting with `k1ss-` or `kube-`, and `default`, are reserved. Save the configuration, then track the release and deployment in the application view.
 
+### Start from a repository
+
+To create the components of a repository at once, such as the apps of a monorepo, use **Start from a repository** above the components: choose a [repository](repositories.md) and a branch, then **Detect Dockerfiles**. k1ss lists every Dockerfile of the branch with a proposed name, build context, Dockerfile path and port, as described in [Deploying from Git](repositories.md#deploying-from-git). Untick the ones to leave out, correct the proposals, then **Add components**. Each one becomes a Service component built from that branch, with a TCP endpoint on its port when the Dockerfile exposes one. Detection only proposes: the saved configuration holds the context and Dockerfile you confirmed and does not follow later changes to the Dockerfiles.
+
+**Add PostgreSQL database** adds a [database](#postgresql-databases) named `postgres` with its endpoint on TCP port 5432 and a 1 GiB data volume, with the database and user names derived from the application name. Then add an allowed connection from each component that needs the database to its endpoint, so that the component receives the [connection variables](#connection-variables) and the network policies admit it. A component without that connection cannot open a TCP connection to the database.
+
 The React Flow editor visualizes components, volumes, endpoints, and connections. It uses the application configuration and persists positions separately. Moving a node does not create a deployment. Use the configuration panels to edit runtime settings and save them for backend validation.
 
 Create secrets at application or environment scope and bind them to component environment variables. k1ss encrypts secret values at rest, exposes metadata through the application API, and injects values through Kubernetes Secrets. Use a target cluster with K3s secrets encryption enabled. Rotation reconciles the affected running environment.
@@ -23,6 +29,13 @@ When you save a new database, k1ss generates a password of 32 letters and digits
 The image creates the database and its user only on the first start, on an empty data directory. Once a database is saved, its version, database name, user and password secret cannot change, and its password cannot be rotated. To change them, remove the component and add a new one: the retained volume and the password secret stay in the application.
 
 At run time k1ss sets `POSTGRES_USER`, `POSTGRES_DB`, `PGDATA` and `POSTGRES_PASSWORD`, the last one from the Kubernetes Secret, so environment variables and secret bindings may not use these names on the component. The pod runs as the image's `postgres` account (user and group 999) under the `restricted` Pod Security level and is ready once `pg_isready` accepts connections on `127.0.0.1`. Like every secret, the password requires a K3s server on the controller.
+
+### Limits
+
+- **Frozen version.** The major version is fixed once the database is saved, and k1ss runs no upgrade. Moving to a new major version means a new database component and a manual dump and restore.
+- **No rotation.** The password cannot be rotated: k1ss neither changes it in the database nor offers a new one to the components.
+- **No backup.** k1ss takes no backup or snapshot of the database. The data lives in the retained volume of each environment, on the node that holds it, so back it up yourself, for example with `pg_dump` from a connected component.
+- **One node.** With the local-path storage of K3s, the volume is local to the node where the database first ran, and the pod always restarts on that node. Moving the data to another node is not supported yet.
 
 ### Connection variables
 

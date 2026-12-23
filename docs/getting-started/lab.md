@@ -13,18 +13,19 @@ The lab builds the dashboard, compiles k1ss in Linux, and starts the controller 
 
 Open **Delivery → Applications → Lab demo** and choose **Development**. The demo has two Nginx components, **Web** and **Stateful web**. It includes an internal endpoint named **Stateful HTTP**, an explicit connection from Web, a 1 GiB volume mounted at `/data`, and an environment-scoped test secret named **Demo message**. Subsequent runs preserve the existing application and its data, including renames. Deleting the seeded application leaves it deleted on later starts.
 
-| Command after `cargo run -p k1ss-lab --` | Purpose                                                                                                                                                   |
-| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `status`                                 | Inspect both Lima instances                                                                                                                               |
-| `reload`                                 | Rebuild and restart k1ss in the lab                                                                                                                       |
-| `shell` or `shell --agent`               | Open the controller or agent VM                                                                                                                           |
-| `test` or `test --lifecycle`             | Test forwarding and tunnel traffic, optionally restart and interface cleanup                                                                              |
-| `k3s-up` and `k3s-test`                  | Provision Standard K3s and validate cross-node pod connectivity                                                                                           |
-| `tls-test` or `tls-test --acme-down`     | Start a Pebble ACME server and check that the controller serves HTTPS with its certificate, or that a failure is reported when the ACME server is stopped |
-| `build-test` or `build-test --keep`      | Build an image from Git through the private registry and check its deployment, optionally keeping the application                                         |
-| `route-test` or `route-test --keep`      | Expose the demo application over HTTPS through a public entry and check domains, certificates and isolation, optionally keeping what the run created      |
-| `down`                                   | Stop the VM pair while retaining VM disks                                                                                                                 |
-| `destroy`                                | Delete the VM pair and its data                                                                                                                           |
+| Command after `cargo run -p k1ss-lab --` | Purpose                                                                                                                                                           |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `status`                                 | Inspect both Lima instances                                                                                                                                       |
+| `reload`                                 | Rebuild and restart k1ss in the lab                                                                                                                               |
+| `shell` or `shell --agent`               | Open the controller or agent VM                                                                                                                                   |
+| `test` or `test --lifecycle`             | Test forwarding and tunnel traffic, optionally restart and interface cleanup                                                                                      |
+| `k3s-up` and `k3s-test`                  | Provision Standard K3s and validate cross-node pod connectivity                                                                                                   |
+| `tls-test` or `tls-test --acme-down`     | Start a Pebble ACME server and check that the controller serves HTTPS with its certificate, or that a failure is reported when the ACME server is stopped         |
+| `build-test` or `build-test --keep`      | Build an image from Git through the private registry and check its deployment, optionally keeping the application                                                 |
+| `route-test` or `route-test --keep`      | Expose the demo application over HTTPS through a public entry and check domains, certificates and isolation, optionally keeping what the run created              |
+| `stack-test` or `stack-test --keep`      | Deploy a monorepo with a PostgreSQL database and check its variables, isolation, data across restarts and an agent VM restart, optionally keeping the application |
+| `down`                                   | Stop the VM pair while retaining VM disks                                                                                                                         |
+| `destroy`                                | Delete the VM pair and its data                                                                                                                                   |
 
 `build-test` needs the cluster created by `up --demo`; `k3s-up` provisions K3s outside the controller, so the controller cannot build for it. The command issues a push token, pushes two invented Dockerfiles to a new repository, and creates the application **Hotel Vaulnaire build test** with a build-only variable `GREETING`, a runtime-only variable `MODE` and the build secret `BUILD_TOKEN` in BuildKit secret mode. It then checks, and stops at the first failure:
 
@@ -56,6 +57,20 @@ It then removes what an earlier run left: routes under `hotel-vaulnaire.k1ss.tes
 8. Removing the route deletes its Ingress and TLS Secret, a trusted HTTPS request then fails on the certificate, and the hostname answers `404`.
 
 Without `--keep`, the command then removes the route, the second application, the domain, the public entry roles, the DNS records and the test namespace. With `--keep` they stay, and the command lists them. Cleanup runs when a check fails but not after Ctrl-C. A run takes about 2 to 3 minutes.
+
+`stack-test` also needs the cluster created by `up --demo`. It first starts the agent VM when an earlier run left it stopped, and suspends the applications an earlier run left running whose name starts with **Auberge de Marnegrise stack test**; these names are reserved for the test. It then pushes an invented monorepo to a new repository: `apps/api/Dockerfile`, built from `postgres:17` only for `psql`, running as user 999 and sleeping, and `apps/web/Dockerfile`, a BusyBox web server on port 3000 that copies the whole repository and names its own folder. It creates **Auberge de Marnegrise stack test** from the proposed components, with a PostgreSQL 17 database, its 1 GiB volume, an endpoint on port 5432 and a connection from `api` only. It then checks, and stops at the first failure:
+
+1. Detection proposes `api` with the context `apps/api` and port 8080, and `web` with the context `.` and port 3000.
+2. Both builds are ready, a deployment applies both digests, every pod is ready, and the database reports PostgreSQL 17, runs on the worker as user 999 and owns its `pgdata` with mode 700.
+3. The `api` pod has the six connection variables, `PGPASSWORD` comes from the Kubernetes Secret of the password, which the container receives, and the password, plain or in base64, appears in none of the pods, workloads, Services, network policies, ConfigMaps, claims and events of the namespace, the API responses about the application and the controller database files, the stored plans included. The same searches must find the password in its own Secret and the application name in the database files, otherwise the check fails. The command reads the password from the Secret and prints only counts.
+4. `psql "$DATABASE_URL"` in `api` creates a table and inserts a row.
+5. `api` opens a TCP connection to the database Service, `web` cannot, and the reject rules that the network policy controller of K3s sets on the web and database pods count that attempt. `web` reaches its own port, so the tool works there.
+6. A second push rebuilds both components and deploys the new digests, and the row is still there.
+7. The deleted database pod comes back on the same node with the row.
+8. The command stops and starts the agent VM: the node reports a new boot, the database and `api` are ready again and the row is there.
+9. Renaming `PGPASSWORD` to `DB_PASSWORD` on the connection redeploys `api` without a build, `DATABASE_URL` refers to `$(DB_PASSWORD)`, `PGPASSWORD` is unset and the row is still read.
+
+Without `--keep`, the command then revokes the push token and suspends the environment, since the API cannot delete a deployed application yet; the application, its namespace, the database volume and the repository stay. When the last deployment failed, the controller refuses the suspension, so the command leaves the application running and says so; a later successful deployment, for example after a configuration change, allows it. It starts the agent VM again if a check fails while the VM is stopped. Cleanup runs when a check fails but not after Ctrl-C. After the agent restart, Pebble and `challtestsrv` no longer run in the agent VM until the next `route-test` or `tls-test`.
 
 If the repository path makes the VM socket path too long, set `K1SS_LAB_LIMA_HOME` to a shorter directory such as `$HOME/.k1ss-lab` for every lab command.
 
