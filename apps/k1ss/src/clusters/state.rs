@@ -149,6 +149,39 @@ pub(super) struct Report {
     pub(super) certificates: Option<Vec<crate::exposure::cert_manager::CertificateStatus>>,
 }
 
+/// The first message of every Agent connection. Unlike the other messages it
+/// must keep parsing across releases: it accepts unknown fields, and any
+/// field added later must be optional.
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Hello {
+    pub(super) version: String,
+    pub(super) architecture: String,
+}
+
+impl Hello {
+    pub(super) fn current() -> Self {
+        Self {
+            version: crate::version::VERSION.to_owned(),
+            architecture: crate::version::architecture().to_owned(),
+        }
+    }
+}
+
+/// The controller's reply to a `Hello`: go on with the Job exchange, or
+/// replace the binary with the given release first. It follows the same
+/// stability rule as `Hello`: no `deny_unknown_fields`, the existing tags and
+/// fields never change, and any field added later must be optional.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub(super) enum Answer {
+    Proceed,
+    Update {
+        version: String,
+        sha256: String,
+        size: u64,
+    },
+}
+
 #[derive(FromQueryResult)]
 struct Assignment {
     node_id: Uuid,

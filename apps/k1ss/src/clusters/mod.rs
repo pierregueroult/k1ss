@@ -3,6 +3,7 @@ pub(crate) mod deletion;
 pub(crate) mod distribution;
 pub(crate) mod kubernetes;
 pub(crate) mod namespaces;
+pub(crate) mod negotiation;
 pub(crate) mod node;
 pub(crate) mod reservation;
 pub(crate) mod retirement;

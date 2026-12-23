@@ -39,6 +39,9 @@ pub struct Model {
     pub ipv4_override: Option<String>,
     pub ipv6_override: Option<String>,
     pub application_placement: ApplicationPlacement,
+    pub agent_version: Option<String>,
+    pub agent_architecture: Option<String>,
+    pub update_state: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

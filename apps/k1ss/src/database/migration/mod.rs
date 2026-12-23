@@ -37,6 +37,7 @@ mod m20261222_000028_create_domains;
 mod m20261222_000029_create_public_hostnames;
 mod m20261222_000030_record_public_route_state;
 mod m20261222_000031_record_last_verification;
+mod m20261223_000032_record_agent_versions;
 
 use sea_orm_migration::prelude::*;
 
@@ -77,6 +78,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261222_000029_create_public_hostnames::Migration),
             Box::new(m20261222_000030_record_public_route_state::Migration),
             Box::new(m20261222_000031_record_last_verification::Migration),
+            Box::new(m20261223_000032_record_agent_versions::Migration),
         ]
     }
 }

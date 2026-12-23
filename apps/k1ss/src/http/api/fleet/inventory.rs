@@ -29,6 +29,8 @@ pub(super) struct Inventory {
     sites: Vec<SiteBody>,
     nodes: Vec<nodes::NodeBody>,
     enrollment_available: bool,
+    /// The version the controller runs, which every machine should match.
+    controller_version: &'static str,
 }
 
 pub(super) async fn get(
@@ -57,6 +59,7 @@ pub(super) async fn get(
         sites,
         nodes,
         enrollment_available: network.is_some(),
+        controller_version: crate::version::VERSION,
     }))
 }
 

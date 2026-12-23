@@ -130,7 +130,7 @@ async fn auth_migration_upgrades_and_rolls_back_an_existing_database() -> Result
         assert!(error.to_string().contains("constraint failed"), "{error}");
     }
 
-    Migrator::down(&database, Some(29)).await?;
+    Migrator::down(&database, Some(30)).await?;
     let settings: i64 = sqlx::query_scalar("SELECT count(*) FROM settings")
         .fetch_one(pool)
         .await?;
@@ -289,7 +289,7 @@ async fn role_migration_keeps_legacy_assignments_and_upgrades_controllers() -> R
             .await?;
     assert_eq!(legacy, ["control_plane", "worker"]);
 
-    Migrator::down(&database, Some(25)).await?;
+    Migrator::down(&database, Some(26)).await?;
     let restored: Vec<String> = sqlx::query_scalar("SELECT role FROM node_roles ORDER BY role")
         .fetch_all(pool)
         .await?;
@@ -349,7 +349,7 @@ async fn build_migrations_keep_existing_builds_and_seed_the_settings() -> Result
         .expect_err("concurrency above 8 must be refused");
     assert!(error.to_string().contains("constraint failed"), "{error}");
 
-    Migrator::down(&database, Some(6)).await?;
+    Migrator::down(&database, Some(7)).await?;
     let phase: String = sqlx::query_scalar("SELECT phase FROM application_builds WHERE id = 'old'")
         .fetch_one(pool)
         .await?;
@@ -419,7 +419,7 @@ async fn domain_migration_upgrades_a_database_from_before_the_domains() -> Resul
         .await?;
     assert_eq!(domains, 0);
 
-    Migrator::down(&database, Some(4)).await?;
+    Migrator::down(&database, Some(5)).await?;
     let tables: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sqlite_schema WHERE type = 'table'
          AND name IN ('domains', 'public_hostnames')",
@@ -534,7 +534,7 @@ async fn public_hostname_migration_reserves_a_hostname_for_one_environment() -> 
         .await?;
     assert_eq!(hostnames, 0);
 
-    Migrator::down(&database, Some(3)).await?;
+    Migrator::down(&database, Some(4)).await?;
     let tables: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'public_hostnames'",
     )
@@ -617,7 +617,7 @@ async fn route_state_migrations_upgrade_and_roll_back() -> Result<()> {
         .await?;
     assert_eq!(probes, 0, "probes go with their environment");
 
-    Migrator::down(&database, Some(2)).await?;
+    Migrator::down(&database, Some(3)).await?;
     let left: i64 = sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM sqlite_schema WHERE name = 'public_route_probes')
             + (SELECT count(*) FROM pragma_table_info('clusters') WHERE name = 'certificates')

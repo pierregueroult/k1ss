@@ -16,6 +16,7 @@ use super::super::auth::{AuthState, input};
 use super::{FleetError, Success, admin_transaction, now};
 use crate::{
     auth::{AuthError, normalize_name},
+    clusters::negotiation::{Recorded, UpdateState},
     database::entity::{
         node::{self, ApplicationPlacement},
         node_role::{self, NodeRole},
@@ -43,6 +44,9 @@ struct NodeRow {
     ipv4_override: Option<String>,
     ipv6_override: Option<String>,
     application_placement: ApplicationPlacement,
+    agent_version: Option<String>,
+    agent_architecture: Option<String>,
+    update_state: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -73,6 +77,32 @@ pub(super) struct NodeBody {
     public_ipv4: Option<PublicAddress<Ipv4Addr>>,
     public_ipv6: Option<PublicAddress<Ipv6Addr>>,
     application_placement: ApplicationPlacement,
+    /// The k1ss version and architecture of the machine's Agent, `None` until
+    /// it connects with a release that reports them.
+    version: Option<String>,
+    architecture: Option<String>,
+    update_state: Option<UpdateState>,
+}
+
+/// The update state of a machine against the version the controller runs
+/// now. The state recorded at the last `Hello` holds only while the
+/// controller still runs the version it was computed against; otherwise a
+/// machine on the controller version is up to date and any other shows its
+/// gap without a reason until it connects again.
+fn update_state(
+    version: Option<&str>,
+    recorded: Option<&str>,
+    controller: &str,
+) -> Option<UpdateState> {
+    let version = version?;
+    if version == controller {
+        return Some(UpdateState::UpToDate);
+    }
+    recorded
+        .and_then(|recorded| serde_json::from_str::<Recorded>(recorded).ok())
+        .filter(|recorded| recorded.controller == controller)
+        .map(|recorded| recorded.state)
+        .filter(|state| *state != UpdateState::UpToDate)
 }
 
 pub(super) async fn list(
@@ -90,7 +120,8 @@ pub(super) async fn read(database: &impl ConnectionTrait) -> Result<Vec<NodeBody
             "SELECT nodes.id, nodes.name, nodes.hostname, sites.id AS site_id, sites.name AS site,
                 node_network.address_slot, node_roles.role, nodes.revoked_at IS NOT NULL AS revoked,
                 nodes.observed_ipv4, nodes.observed_ipv6, nodes.ipv4_override, nodes.ipv6_override,
-                nodes.application_placement
+                nodes.application_placement, nodes.agent_version, nodes.agent_architecture,
+                nodes.update_state
          FROM nodes
          JOIN sites ON sites.id = nodes.site_id
          LEFT JOIN node_network ON node_network.node_id = nodes.id
@@ -119,6 +150,13 @@ pub(super) async fn read(database: &impl ConnectionTrait) -> Result<Vec<NodeBody
                 public_ipv4: public_address(row.observed_ipv4, row.ipv4_override),
                 public_ipv6: public_address(row.observed_ipv6, row.ipv6_override),
                 application_placement: row.application_placement,
+                update_state: update_state(
+                    row.agent_version.as_deref(),
+                    row.update_state.as_deref(),
+                    crate::version::VERSION,
+                ),
+                version: row.agent_version,
+                architecture: row.agent_architecture,
             });
         }
     }
@@ -331,6 +369,46 @@ mod tests {
     use super::*;
     use crate::{database, network::public::record_observed};
     use anyhow::Result;
+
+    #[test]
+    fn update_state_is_read_against_the_running_controller() {
+        let no_release = r#"{"controller":"0.1.0","state":"noRelease","reason":"no release of 0.1.0 is available"}"#;
+        assert_eq!(update_state(None, Some(no_release), "0.1.0"), None);
+        assert_eq!(
+            update_state(Some("0.1.0"), Some(no_release), "0.1.0"),
+            Some(UpdateState::UpToDate)
+        );
+        assert_eq!(
+            update_state(Some("0.2.0"), Some(no_release), "0.1.0"),
+            Some(UpdateState::NoRelease {
+                reason: "no release of 0.1.0 is available".to_owned()
+            })
+        );
+        assert_eq!(update_state(Some("0.2.0"), Some("not json"), "0.1.0"), None);
+        // A state recorded before this module stored the controller version.
+        assert_eq!(
+            update_state(Some("0.2.0"), Some(r#"{"state":"updating"}"#), "0.1.0"),
+            None
+        );
+    }
+
+    #[test]
+    fn controller_upgrade_makes_an_offline_machine_state_stale() {
+        // Recorded while the controller ran 0.1.0; it now runs 0.2.0 and the
+        // machine has not connected since.
+        let no_release = r#"{"controller":"0.1.0","state":"noRelease","reason":"no release of 0.1.0 is available"}"#;
+        let updating = r#"{"controller":"0.1.0","state":"updating"}"#;
+        let up_to_date = r#"{"controller":"0.1.0","state":"upToDate"}"#;
+        for stale in [no_release, updating, up_to_date] {
+            assert_eq!(update_state(Some("0.1.0"), Some(stale), "0.2.0"), None);
+            assert_eq!(update_state(Some("0.0.9"), Some(stale), "0.2.0"), None);
+        }
+        // A machine that already runs the new controller version.
+        assert_eq!(
+            update_state(Some("0.2.0"), Some(updating), "0.2.0"),
+            Some(UpdateState::UpToDate)
+        );
+    }
 
     #[tokio::test]
     async fn override_wins_over_observed_and_null_clears_it() -> Result<()> {
