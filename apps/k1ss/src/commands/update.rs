@@ -455,6 +455,11 @@ fn follow(layout: &Layout) -> Follow {
 }
 
 fn sync_command(running: &Path, command: &Path, installed: &Path) -> Result<Follow> {
+    // Run from the service binary itself, which the update just replaced:
+    // that path already holds the installed version.
+    if running == installed {
+        return Ok(Follow::Current);
+    }
     if fs::canonicalize(command).ok().as_deref() != Some(running) {
         return Ok(Follow::Elsewhere);
     }
@@ -993,6 +998,18 @@ mod tests {
         update.release_base = "https://mirror.example/releases".to_owned();
         let error = target_version(None, &update).unwrap_err();
         assert!(error.to_string().contains("--version"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_update_run_from_the_service_binary_has_nothing_to_follow() -> Result<()> {
+        let root = TempDir::new()?;
+        let mut layout = layout(&root, Some("0.3.0"))?;
+        fs::create_dir_all(layout.command.parent().unwrap())?;
+        write_executable(&layout.command, &script("0.2.0"))?;
+        layout.running = layout.installed();
+        assert_eq!(follow(&layout), Follow::Current);
+        assert_eq!(binary_version(&layout.command)?, "0.2.0");
         Ok(())
     }
 
