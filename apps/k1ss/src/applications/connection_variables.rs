@@ -227,6 +227,23 @@ pub(super) fn validate(configuration: &Configuration) -> Result<(), Error> {
     Ok(())
 }
 
+/// Drops the overrides equal to the default (default name, enabled, run time
+/// only) and sorts the others in the order of [`DEFAULTS`], so that
+/// equivalent overrides save the same configuration and keep its identity.
+pub(super) fn normalize(configuration: &mut Configuration) {
+    let rank = |key: Key| DEFAULTS.iter().position(|(candidate, _)| *candidate == key);
+    for connection in &mut configuration.network.connections {
+        connection.variables.retain(|variable| {
+            !variable.enabled
+                || variable.build
+                || !DEFAULTS.contains(&(variable.key, variable.name.as_str()))
+        });
+        connection
+            .variables
+            .sort_by_key(|variable| rank(variable.key));
+    }
+}
+
 /// Whether `component` already gets a variable called `name`: from an
 /// environment, or from k1ss when it is a database itself.
 fn defined(configuration: &Configuration, component: Uuid, name: &str) -> bool {
@@ -488,6 +505,40 @@ mod tests {
     }
 
     #[test]
+    fn equivalent_overrides_save_the_same_configuration() -> anyhow::Result<()> {
+        let network = |overrides: Value| {
+            Ok::<_, anyhow::Error>(serde_json::to_value(saved(overrides)?)?["network"].clone())
+        };
+        let renamed = json!({"key": "password", "name": "DB_PASSWORD", "enabled": true,
+            "build": false});
+        let url = json!({"key": "databaseUrl", "name": "POSTGRES_URL", "enabled": true,
+            "build": false});
+        let host = json!({"key": "host", "name": "PGHOST", "enabled": true, "build": false});
+        // Entries equal to the default are dropped and the others follow the
+        // order of the keys.
+        let shuffled = network(json!([renamed.clone(), host.clone(), url.clone()]))?;
+        assert_eq!(shuffled, network(json!([url.clone(), renamed.clone()]))?);
+        assert_eq!(
+            shuffled["connections"][0]["variables"],
+            json!([url, renamed])
+        );
+        let defaults = network(json!([host]))?;
+        assert_eq!(defaults, network(json!([]))?);
+        assert!(defaults["connections"][0].get("variables").is_none());
+        // A disabled default or a build flag is an override.
+        for kept in [
+            json!({"key": "host", "name": "PGHOST", "enabled": false, "build": false}),
+            json!({"key": "host", "name": "PGHOST", "enabled": true, "build": true}),
+        ] {
+            assert_eq!(
+                network(json!([kept.clone()]))?["connections"][0]["variables"],
+                json!([kept])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_database_url_is_exactly_the_expected_string() {
         let value = url("auberge", "Ab3.x_~-", HOST, "marnegrise");
         assert_eq!(
@@ -575,6 +626,20 @@ mod tests {
         assert_eq!(
             validated(twice)?,
             Err("PGHOST is already defined for api".to_owned())
+        );
+        // A variable of any environment counts.
+        let mut second = application(Uuid::new_v4(), Some(SECRET));
+        let cluster = second["environments"][0]["clusterId"].clone();
+        if let Some(items) = second["environments"].as_array_mut() {
+            items.push(
+                json!({"id": Uuid::new_v4(), "name": "Staging", "clusterId": cluster,
+                "namespace": "", "overrides": {},
+                "variables": [{"componentId": API, "name": "PGPORT", "value": "6432"}]}),
+            );
+        }
+        assert_eq!(
+            validated(second)?,
+            Err("PGPORT is already defined for api".to_owned())
         );
         // A disabled variable injects nothing, so it collides with nothing.
         let mut disabled = application(Uuid::new_v4(), Some(SECRET));

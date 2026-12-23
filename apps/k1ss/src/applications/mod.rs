@@ -37,6 +37,9 @@ pub(crate) enum Error {
     /// A variable name that a component would receive twice.
     #[error("{name} is already defined for {component}")]
     Defined { name: String, component: String },
+    /// A new PostgreSQL database on a volume that may already hold data.
+    #[error("Volume {volume} already holds deployed data; attach a new volume to the database")]
+    DeployedVolume { volume: String },
     #[error("Application not found")]
     NotFound,
     #[error(transparent)]

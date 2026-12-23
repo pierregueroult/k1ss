@@ -10,8 +10,11 @@ import type { Environment, Secret } from "../schemas";
 type Props = {
   applicationId: string;
   environments: Environment[];
-  /** The password secrets of the PostgreSQL databases: they cannot be rotated. */
-  generated: ReadonlySet<string>;
+  /**
+   * The password secrets of the PostgreSQL databases, generated or provided:
+   * they cannot be rotated.
+   */
+  databasePasswords: ReadonlySet<string>;
   secrets: Secret[];
   onChange: () => Promise<void>;
 };
@@ -19,7 +22,7 @@ type Props = {
 export function ApplicationSecrets({
   applicationId,
   environments,
-  generated,
+  databasePasswords,
   secrets,
   onChange,
 }: Props) {
@@ -71,12 +74,12 @@ export function ApplicationSecrets({
                     "Application"}{" "}
                   · v{secret.version}
                 </span>
-                {generated.has(secret.id) && <Badge variant="secondary">Generated</Badge>}
+                {databasePasswords.has(secret.id) && (
+                  <Badge variant="secondary">Database password</Badge>
+                )}
               </span>
-              {generated.has(secret.id) ? (
-                <span className="text-muted-foreground text-xs">
-                  Database password, not rotatable
-                </span>
+              {databasePasswords.has(secret.id) ? (
+                <span className="text-muted-foreground text-xs">Not rotatable</span>
               ) : (
                 <Button
                   type="button"

@@ -260,18 +260,45 @@ pub(super) async fn validate_volume_changes(
     if check_volume_changes(&previous.volumes, &next.volumes).is_ok() {
         return Ok(());
     }
-    for environment in &previous.environments {
+    for plan in latest_plans(db, previous).await? {
+        check_volume_changes(&plan.volumes, &next.volumes)?;
+    }
+    Ok(())
+}
+
+/// The plan of the latest release of every environment of `configuration`.
+/// A deployed environment cannot leave the configuration, so these are the
+/// latest plans of the application.
+async fn latest_plans(
+    db: &DatabaseTransaction,
+    configuration: &Configuration,
+) -> Result<Vec<Plan>, Error> {
+    let mut plans = Vec::new();
+    for environment in &configuration.environments {
         if let Some(release) = release::Entity::find()
             .filter(release::Column::EnvironmentId.eq(environment.id))
             .order_by_desc(release::Column::CreatedAt)
             .one(db)
             .await?
         {
-            let plan: Plan = serde_json::from_str(&release.plan)?;
-            check_volume_changes(&plan.volumes, &next.volumes)?;
+            plans.push(serde_json::from_str(&release.plan)?);
         }
     }
-    Ok(())
+    Ok(plans)
+}
+
+/// The IDs of the volumes in the latest release of any environment of
+/// `previous`: volumes that may hold deployed data.
+pub(super) async fn deployed_volumes(
+    db: &DatabaseTransaction,
+    previous: &Configuration,
+) -> Result<std::collections::HashSet<Uuid>, Error> {
+    Ok(latest_plans(db, previous)
+        .await?
+        .into_iter()
+        .flat_map(|plan| plan.volumes)
+        .map(|volume| volume.id)
+        .collect())
 }
 
 pub(crate) async fn enqueue(

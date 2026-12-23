@@ -229,6 +229,9 @@ pub(super) async fn prepare(
                 .any(|item| item.id == id && item.postgres.is_some())
         })
     };
+    if let Some(previous) = previous {
+        refuse_deployed_volumes(db, app, previous, configuration, &existing).await?;
+    }
     for index in 0..configuration.components.len() {
         let component = &configuration.components[index];
         if existing(component.id) {
@@ -256,6 +259,85 @@ pub(super) async fn prepare(
     Ok(())
 }
 
+/// Refuses a new database, one whose component had no `postgres` block in
+/// `previous`, on a volume of the latest release of an environment: the image
+/// would initialise an empty data directory next to the deployed data, or
+/// find a data directory made with other settings. A database brought back
+/// exactly as an earlier revision of `app` held it, same component, settings,
+/// password and volume, is accepted: that undoes its removal.
+async fn refuse_deployed_volumes(
+    db: &DatabaseTransaction,
+    app: Uuid,
+    previous: &Configuration,
+    configuration: &Configuration,
+    existing: impl Fn(Uuid) -> bool,
+) -> Result<(), Error> {
+    let data = configuration
+        .volumes
+        .iter()
+        .filter_map(|volume| {
+            let mount = volume.mount.as_ref()?;
+            let postgres = configuration
+                .components
+                .iter()
+                .find(|component| component.id == mount.component_id)?
+                .postgres
+                .as_ref()?;
+            (mount.path == DATA_PATH && !existing(mount.component_id)).then_some((
+                mount.component_id,
+                postgres,
+                volume,
+            ))
+        })
+        .collect::<Vec<_>>();
+    if data.is_empty() {
+        return Ok(());
+    }
+    let deployed = super::deployment::deployed_volumes(db, previous).await?;
+    for (component, postgres, volume) in data {
+        if deployed.contains(&volume.id)
+            && !held_before(db, app, component, postgres, volume.id).await?
+        {
+            return Err(Error::DeployedVolume {
+                volume: volume.name.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether a revision of `app` held `component` with exactly `postgres`, its
+/// password included, and volume `volume` mounted at its data path.
+async fn held_before(
+    db: &impl ConnectionTrait,
+    app: Uuid,
+    component: Uuid,
+    postgres: &Postgres,
+    volume: Uuid,
+) -> Result<bool, Error> {
+    let Some(password) = postgres.password_secret_id else {
+        return Ok(false);
+    };
+    for model in revisions_naming(db, app, password).await? {
+        let configuration: Configuration = serde_json::from_str(&model.snapshot)?;
+        let same_database = configuration
+            .components
+            .iter()
+            .any(|item| item.id == component && item.postgres.as_ref() == Some(postgres));
+        let same_volume = configuration.volumes.iter().any(|item| {
+            item.id == volume
+                && item
+                    .mount
+                    .as_ref()
+                    .is_some_and(|mount| mount.component_id == component && mount.path == DATA_PATH)
+        });
+        if same_database && same_volume {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Checks that secret `id` belongs to application `app`, is shared by its
 /// environments and holds a value that a connection URL carries unescaped.
 async fn shared_secret(
@@ -274,15 +356,16 @@ async fn shared_secret(
         ))?;
     if !url_safe(&secrets::plain_value(vault, &stored)?) {
         return Err(Error::Invalid(
-            "A PostgreSQL password may only use letters, digits and . _ ~ -",
+            "A PostgreSQL password has 16 to 128 letters, digits or . _ ~ -",
         ));
     }
     Ok(())
 }
 
-/// `^[A-Za-z0-9._~-]{1,128}$`: the unreserved characters of RFC 3986.
+/// `^[A-Za-z0-9._~-]{16,128}$`: the unreserved characters of RFC 3986, long
+/// enough to resist guessing and to be masked in build logs.
 fn url_safe(value: &str) -> bool {
-    (1..=128).contains(&value.len())
+    (16..=128).contains(&value.len())
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._~-".contains(&byte))
@@ -345,15 +428,7 @@ pub(super) async fn password_in_use(
     app: Uuid,
     id: Uuid,
 ) -> Result<bool, Error> {
-    let needle = format!("\"passwordSecretId\":\"{id}\"");
-    for model in revision::Entity::find()
-        .filter(revision::Column::ApplicationId.eq(app))
-        .all(db)
-        .await?
-    {
-        if !model.snapshot.contains(&needle) {
-            continue;
-        }
+    for model in revisions_naming(db, app, id).await? {
         let configuration: Configuration = serde_json::from_str(&model.snapshot)?;
         if configuration.components.iter().any(|component| {
             component
@@ -365,6 +440,20 @@ pub(super) async fn password_in_use(
         }
     }
     Ok(false)
+}
+
+/// The revisions of `app` whose snapshot names secret `id` as a database
+/// password. Only those are loaded; the pattern holds no LIKE wildcard.
+async fn revisions_naming(
+    db: &impl ConnectionTrait,
+    app: Uuid,
+    id: Uuid,
+) -> Result<Vec<revision::Model>, Error> {
+    Ok(revision::Entity::find()
+        .filter(revision::Column::ApplicationId.eq(app))
+        .filter(revision::Column::Snapshot.contains(format!("\"passwordSecretId\":\"{id}\"")))
+        .all(db)
+        .await?)
 }
 
 /// The run-time variables of every database container, in this order.
@@ -580,6 +669,35 @@ mod tests {
                 transaction.commit().await?;
             }
             Ok(saved)
+        }
+
+        /// Records a release of revision `number` to the first environment of
+        /// `configuration`, whose plan holds its volumes.
+        async fn release(
+            &self,
+            app: Uuid,
+            number: i32,
+            configuration: &Value,
+        ) -> anyhow::Result<()> {
+            use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+            use crate::database::entity::application_release as release;
+
+            let environment = &configuration["environments"][0];
+            let plan = json!({"environment": environment["id"],
+                "namespace": environment["namespace"], "workloads": [],
+                "volumes": configuration["volumes"]});
+            release::ActiveModel {
+                id: Set(Uuid::new_v4()),
+                environment_id: Set(serde_json::from_value(environment["id"].clone())?),
+                application_id: Set(app),
+                revision: Set(number),
+                plan: Set(plan.to_string()),
+                created_at: Set(super::super::deployment::now()),
+            }
+            .insert(&self.db)
+            .await?;
+            Ok(())
         }
 
         async fn secrets(&self, app: Uuid) -> anyhow::Result<Vec<secret::Model>> {
@@ -851,7 +969,12 @@ mod tests {
         let unsafe_value = "p@ss/word:Vaulnaire";
         let transaction = database::begin_write(&fixture.db).await?;
         let mut ids = Vec::new();
-        for (name, value) in [("unsafe", unsafe_value), ("safe", "Marnegrise.2026_~-ok")] {
+        for (name, value) in [
+            ("unsafe", unsafe_value),
+            ("short", "Vaulnaire.2026_"),
+            ("long", &"a".repeat(129)),
+            ("safe", "Marnegrise.2026~"),
+        ] {
             ids.push(
                 super::super::secrets::create_in(
                     &transaction,
@@ -880,14 +1003,166 @@ mod tests {
             }
             config
         };
-        let refused = fixture.save(app, Some(1), &with(ids[0])).await?;
-        let message = refused.map(|_| ()).map_err(|error| error.to_string());
+        for id in &ids[..3] {
+            let refused = fixture.save(app, Some(1), &with(*id)).await?;
+            let message = refused.map(|_| ()).map_err(|error| error.to_string());
+            assert_eq!(
+                message,
+                Err("A PostgreSQL password has 16 to 128 letters, digits or . _ ~ -".to_owned())
+            );
+            assert!(!format!("{message:?}").contains(unsafe_value));
+        }
+        assert_eq!(fixture.save(app, Some(1), &with(ids[3])).await??.number, 2);
+        Ok(())
+    }
+
+    const DEPLOYED: &str =
+        "Volume data already holds deployed data; attach a new volume to the database";
+
+    fn refusal<T>(saved: Result<T, Error>) -> Result<(), String> {
+        saved.map(|_| ()).map_err(|error| error.to_string())
+    }
+
+    /// `configuration` with the PostgreSQL component `db` removed and its
+    /// volume detached.
+    fn without_database(configuration: &Value) -> Value {
+        let mut removed = configuration.clone();
+        if let Some(items) = removed["components"].as_array_mut() {
+            items.retain(|item| item["id"] != DB);
+        }
+        removed["volumes"][0]["mount"] = Value::Null;
+        removed
+    }
+
+    #[tokio::test]
+    async fn a_lot3_database_cannot_gain_a_postgres_block_on_its_deployed_volume()
+    -> anyhow::Result<()> {
+        let fixture = fixture().await?;
+        let app = Uuid::new_v4();
+        // A hand-made database: its data sits at the root of the volume.
+        let mut handmade = application(fixture.cluster);
+        let component = &mut handmade["components"][0];
+        component
+            .as_object_mut()
+            .map(|object| object.remove("postgres"));
+        component["image"] = json!("docker.io/library/postgres:16");
+        fixture.save(app, None, &handmade).await??;
+        fixture.release(app, 1, &handmade).await?;
+        let converted = application(fixture.cluster);
         assert_eq!(
-            message,
-            Err("A PostgreSQL password may only use letters, digits and . _ ~ -".to_owned())
+            refusal(fixture.save(app, Some(1), &converted).await?),
+            Err(DEPLOYED.to_owned())
         );
-        assert!(!format!("{message:?}").contains(unsafe_value));
-        assert_eq!(fixture.save(app, Some(1), &with(ids[1])).await??.number, 2);
+        assert!(fixture.secrets(app).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_database_removed_then_added_again_cannot_reuse_its_deployed_volume()
+    -> anyhow::Result<()> {
+        let fixture = fixture().await?;
+        let app = Uuid::new_v4();
+        let revision = fixture
+            .save(app, None, &application(fixture.cluster))
+            .await??;
+        let saved = serde_json::to_value(&revision)?["configuration"].clone();
+        fixture.release(app, 1, &saved).await?;
+        let removed = without_database(&saved);
+        assert_eq!(fixture.save(app, Some(1), &removed).await??.number, 2);
+        // The same component ID comes back with other settings.
+        let mut again = application(fixture.cluster);
+        again["components"][0]["postgres"]["user"] = json!("vaulnaire");
+        assert_eq!(
+            refusal(fixture.save(app, Some(2), &again).await?),
+            Err(DEPLOYED.to_owned())
+        );
+        let mut new_password = saved.clone();
+        new_password["components"][0]["postgres"]
+            .as_object_mut()
+            .map(|object| object.remove("passwordSecretId"));
+        assert_eq!(
+            refusal(fixture.save(app, Some(2), &new_password).await?),
+            Err(DEPLOYED.to_owned())
+        );
+        assert_eq!(fixture.secrets(app).await?.len(), 1);
+        // Bringing back exactly what was removed undoes the removal: the data
+        // directory matches its settings and password.
+        assert_eq!(fixture.save(app, Some(2), &saved).await??.number, 3);
+        assert_eq!(fixture.secrets(app).await?.len(), 1);
+        Ok(())
+    }
+
+    /// An application whose Stateful `files` component writes to volume
+    /// `data`, then detaches it, and a configuration where a new database
+    /// `archive` mounts it.
+    fn detached_then_reused(cluster: Uuid) -> (Value, Value, Value) {
+        let mut first = application(cluster);
+        first["components"][0] = json!({"id": DB, "name": "files", "kind": "stateful",
+            "image": "docker.io/library/nginx:1.27", "replicas": 1});
+        first["volumes"][0]["mount"] =
+            json!({"componentId": DB, "path": "/srv/files", "readOnly": false});
+        let mut detached = first.clone();
+        detached["volumes"][0]["mount"] = Value::Null;
+        let mut reused = detached.clone();
+        let archive = Uuid::new_v4();
+        if let Some(items) = reused["components"].as_array_mut() {
+            items.push(json!({"id": archive, "name": "archive", "kind": "stateful",
+                "image": null, "replicas": 1,
+                "postgres": {"version": 18, "database": "archive", "user": "archive"}}));
+        }
+        reused["volumes"][0]["mount"] =
+            json!({"componentId": archive, "path": "/var/lib/postgresql/data", "readOnly": false});
+        (first, detached, reused)
+    }
+
+    #[tokio::test]
+    async fn a_new_database_cannot_mount_a_detached_deployed_volume() -> anyhow::Result<()> {
+        let fixture = fixture().await?;
+        let app = Uuid::new_v4();
+        let (first, detached, reused) = detached_then_reused(fixture.cluster);
+        fixture.save(app, None, &first).await??;
+        fixture.release(app, 1, &first).await?;
+        assert_eq!(fixture.save(app, Some(1), &detached).await??.number, 2);
+        assert_eq!(
+            refusal(fixture.save(app, Some(2), &reused).await?),
+            Err(DEPLOYED.to_owned())
+        );
+        assert!(fixture.secrets(app).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_new_database_may_use_a_volume_that_was_never_deployed() -> anyhow::Result<()> {
+        let fixture = fixture().await?;
+        // Never deployed: the detached volume holds no data yet.
+        let app = Uuid::new_v4();
+        let (first, detached, reused) = detached_then_reused(fixture.cluster);
+        fixture.save(app, None, &first).await??;
+        fixture.save(app, Some(1), &detached).await??;
+        assert_eq!(fixture.save(app, Some(2), &reused).await??.number, 3);
+
+        // Deployed: a saved database keeps its volume, and a new database
+        // gets a new one.
+        let other = Uuid::new_v4();
+        let mut config = application(fixture.cluster);
+        config["environments"][0]["id"] = json!(Uuid::new_v4());
+        let revision = fixture.save(other, None, &config).await??;
+        let mut saved = serde_json::to_value(&revision)?["configuration"].clone();
+        fixture.release(other, 1, &saved).await?;
+        saved["description"] = json!("Booking site");
+        let archive = Uuid::new_v4();
+        if let Some(items) = saved["components"].as_array_mut() {
+            items.push(json!({"id": archive, "name": "archive", "kind": "stateful",
+                "image": null, "replicas": 1,
+                "postgres": {"version": 18, "database": "archive", "user": "archive"}}));
+        }
+        if let Some(items) = saved["volumes"].as_array_mut() {
+            items.push(
+                json!({"id": Uuid::new_v4(), "name": "archive", "sizeMib": 512, "mount":
+                {"componentId": archive, "path": "/var/lib/postgresql/data", "readOnly": false}}),
+            );
+        }
+        assert_eq!(fixture.save(other, Some(1), &saved).await??.number, 2);
         Ok(())
     }
 
@@ -899,6 +1174,9 @@ mod tests {
             .save(app, None, &application(fixture.cluster))
             .await??;
         let stored = fixture.secrets(app).await?.remove(0);
+        assert!(password_in_use(&fixture.db, app, stored.id).await?);
+        assert!(!password_in_use(&fixture.db, app, Uuid::new_v4()).await?);
+        assert!(!password_in_use(&fixture.db, Uuid::new_v4(), stored.id).await?);
         let transaction = database::begin_write(&fixture.db).await?;
         let rotated = super::super::secrets::rotate(
             &transaction,

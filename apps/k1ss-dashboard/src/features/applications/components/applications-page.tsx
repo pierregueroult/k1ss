@@ -374,7 +374,7 @@ export function ApplicationsPage() {
                       key={selected.applicationId}
                       applicationId={selected.applicationId}
                       environments={selected.configuration.environments}
-                      generated={passwordSecretIds(selected.configuration)}
+                      databasePasswords={passwordSecretIds(selected.configuration)}
                       secrets={secrets.data ?? []}
                       onChange={() => client.invalidateQueries({ queryKey: query.queryKey })}
                     />

@@ -1456,6 +1456,7 @@ async fn dockerfiles_are_proposed_to_signed_in_users() -> Result<()> {
         ],
     )
     .await?;
+    let slots = store.clone();
     let router = http::router(database, store, true);
     let (cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
     let get = async |path: &str, cookie: Option<&str>| {
@@ -1517,5 +1518,171 @@ async fn dockerfiles_are_proposed_to_signed_in_users() -> Result<()> {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     let (status, _, _) = get("/api/repositories/vaulnaire/dockerfiles?branch=main", None).await?;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // While two detections run, a third one is refused.
+    let slots = (
+        slots.detection().context("first slot")?,
+        slots.detection().context("second slot")?,
+    );
+    let (status, _, body) = get(
+        "/api/repositories/vaulnaire/dockerfiles?branch=main",
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"message": "Dockerfile detection is busy, please retry"})
+        )
+    );
+    drop(slots);
+    let (status, _, _) = get(
+        "/api/repositories/vaulnaire/dockerfiles?branch=main",
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn database_save_errors_name_the_variable_or_the_volume() -> Result<()> {
+    use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+
+    use crate::{
+        database::entity::application_release as release, exposure::domains::tests::insert_cluster,
+    };
+
+    let directory = tempfile::tempdir()?;
+    let (database, router) = owner_router(&directory).await?;
+    let (owner, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let cluster = insert_cluster(&database).await?;
+    let (api, files, archive, endpoint, environment, volume) = (
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+        uuid::Uuid::new_v4(),
+    );
+    let database_component = |id: uuid::Uuid, name: &str| {
+        json!({"id": id, "name": name, "kind": "stateful", "image": null, "replicas": 1,
+            "postgres": {"version": 18, "database": name, "user": name}})
+    };
+    let data = |component: uuid::Uuid, path: &str| {
+        json!({"id": volume, "name": "data", "sizeMib": 512,
+            "mount": {"componentId": component, "path": path, "readOnly": false}})
+    };
+
+    // Two connections from `api` both inject DATABASE_URL.
+    let second = uuid::Uuid::new_v4();
+    let colliding = json!({
+        "name": "Hôtel Vaulnaire", "description": "",
+        "components": [
+            {"id": api, "name": "api", "kind": "service",
+             "image": "docker.io/library/nginx:1.27", "replicas": 1},
+            database_component(archive, "archive"),
+            database_component(files, "files"),
+        ],
+        "environments": [],
+        "network": {
+            "endpoints": [
+                {"id": endpoint, "name": "archive", "componentId": archive, "port": 5432,
+                 "protocol": "tcp"},
+                {"id": second, "name": "files", "componentId": files, "port": 5432,
+                 "protocol": "tcp"}
+            ],
+            "connections": [
+                {"id": uuid::Uuid::new_v4(), "sourceId": api, "endpointId": endpoint},
+                {"id": uuid::Uuid::new_v4(), "sourceId": api, "endpointId": second}
+            ]
+        },
+        "volumes": [
+            data(archive, "/var/lib/postgresql/data"),
+            {"id": uuid::Uuid::new_v4(), "name": "files", "sizeMib": 512,
+             "mount": {"componentId": files, "path": "/var/lib/postgresql/data",
+                "readOnly": false}}
+        ]
+    });
+    let (status, _, body) = send(
+        &router,
+        Method::POST,
+        "/api/applications",
+        Some(&owner),
+        None,
+        Some(colliding),
+    )
+    .await?;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"message": "DATABASE_URL is already defined for api"})
+        )
+    );
+
+    // A volume deployed with `files`, then detached, cannot hold a new
+    // database.
+    let mut configuration = json!({
+        "name": "Hôtel Vaulnaire", "description": "",
+        "components": [{"id": files, "name": "files", "kind": "stateful",
+            "image": "docker.io/library/nginx:1.27", "replicas": 1}],
+        "environments": [{"id": environment, "name": "Production", "clusterId": cluster,
+            "namespace": "", "overrides": {}}],
+        "volumes": [data(files, "/srv/files")]
+    });
+    let (status, _, created) = send(
+        &router,
+        Method::POST,
+        "/api/applications",
+        Some(&owner),
+        None,
+        Some(configuration.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id: uuid::Uuid = created["applicationId"]
+        .as_str()
+        .context("application ID")?
+        .parse()?;
+    release::ActiveModel {
+        id: Set(uuid::Uuid::new_v4()),
+        environment_id: Set(environment),
+        application_id: Set(id),
+        revision: Set(1),
+        plan: Set(
+            json!({"environment": environment, "namespace": "", "workloads": [],
+            "volumes": configuration["volumes"]})
+            .to_string(),
+        ),
+        created_at: Set(sea_orm::entity::prelude::DateTimeUtc::from(
+            std::time::SystemTime::now(),
+        )),
+    }
+    .insert(&database)
+    .await?;
+    configuration["components"]
+        .as_array_mut()
+        .context("components")?
+        .push(database_component(archive, "archive"));
+    configuration["volumes"] = json!([data(archive, "/var/lib/postgresql/data")]);
+    let (status, _, body) = send(
+        &router,
+        Method::PATCH,
+        &format!("/api/applications/{id}"),
+        Some(&owner),
+        None,
+        Some(json!({"generation": 1, "configuration": configuration})),
+    )
+    .await?;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"message":
+                "Volume data already holds deployed data; attach a new volume to the database"})
+        )
+    );
     Ok(())
 }

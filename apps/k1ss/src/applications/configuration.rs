@@ -200,6 +200,7 @@ impl Configuration {
         super::routes::validate_hostnames(&self.environments)?;
         super::postgres::validate(self)?;
         super::connection_variables::validate(self)?;
+        super::connection_variables::normalize(self);
         self.validate_volumes()
     }
 }
@@ -401,6 +402,11 @@ mod tests {
         let serialized = serde_json::to_string(&config)?;
         assert_eq!(serialized, PRE_LOT4_SNAPSHOT.trim_end());
         assert!(!serialized.contains("\"postgres\""));
+        // Saved again, it keeps its bytes: the normalisation of connection
+        // variables leaves a connection without overrides as it is.
+        let mut saved_again: Configuration = serde_json::from_str(PRE_LOT4_SNAPSHOT)?;
+        saved_again.validate()?;
+        assert_eq!(serde_json::to_string(&saved_again)?, serialized);
         let effective =
             super::super::deployment::reconciliation::effective(&config, ENVIRONMENT.parse()?);
         assert_eq!(

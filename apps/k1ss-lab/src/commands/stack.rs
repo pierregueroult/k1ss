@@ -108,7 +108,9 @@ const PODS: &str = r#"kube -n "$1" get pods -l "k1ss.dev/component=$2" -o json |
 /// its base64 form, read on the first two input lines, and those holding the
 /// control text of the third line, which must be found for a zero to mean
 /// anything. The patterns reach `grep` through a pipe from the `printf`
-/// builtin, never through an argument list. Prints counts only.
+/// builtin, never through an argument list. Prints counts only. `grep` exits
+/// with 1 when no file matches, a zero; any other failure, such as a file
+/// that vanishes or cannot be read, fails the scan instead of counting less.
 const DATABASE_SCAN: &str = r#"set -euo pipefail
 IFS= read -r secret
 IFS= read -r encoded
@@ -118,12 +120,20 @@ files=()
 for file in "$@"; do
     if [ -f "$file" ]; then files+=("$file"); fi
 done
-count() { grep -laF -f - "${files[@]}" | wc -l; }
+count() {
+    local listed status=0
+    listed=$(grep -laF -f - "${files[@]}") || status=$?
+    if [ "$status" -gt 1 ]; then
+        echo "grep failed with status $status" >&2
+        exit 2
+    fi
+    if [ -z "$listed" ]; then echo 0; else printf '%s\n' "$listed" | wc -l; fi
+}
 if [ "${#files[@]}" -eq 0 ]; then
     echo "0 0 0"
 else
-    found=$(printf '%s\n%s\n' "$secret" "$encoded" | count || true)
-    controls=$(printf '%s\n' "$control" | count || true)
+    found=$(printf '%s\n%s\n' "$secret" "$encoded" | count)
+    controls=$(printf '%s\n' "$control" | count)
     printf '%s %s %s\n' "${#files[@]}" "$found" "$controls"
 fi
 "#;
@@ -1559,5 +1569,53 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || c == ' ')
         );
         assert_eq!(fixture.service().len(), "endpoint-".len() + 32);
+    }
+
+    /// Runs [`DATABASE_SCAN`] on `files` with its three input lines.
+    fn scan(files: &[&Path]) -> Result<(bool, String)> {
+        use std::{io::Write, process::Stdio};
+
+        let mut child = Command::new("bash")
+            .args(["-ec", DATABASE_SCAN, "k1ss-lab"])
+            .args(files)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        child
+            .stdin
+            .take()
+            .context("scan input")?
+            .write_all(b"Vaulnaire-secret\nVmF1bG5haXJl\nMarnegrise-control\n")?;
+        let output = child.wait_with_output()?;
+        Ok((
+            output.status.success(),
+            String::from_utf8(output.stdout)?.trim().to_owned(),
+        ))
+    }
+
+    #[test]
+    fn the_database_scan_fails_when_a_file_cannot_be_read() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = env::temp_dir().join(format!("k1ss-lab-scan-{}", Uuid::new_v4()));
+        fs::create_dir(&directory)?;
+        let database = directory.join("k1ss.db");
+        let log = directory.join("k1ss.db-wal");
+        fs::write(&database, "row Vaulnaire-secret row Marnegrise-control")?;
+        fs::write(&log, "nothing to see")?;
+        let missing = directory.join("k1ss.db-shm");
+        let readable = scan(&[&database, &log, &missing]);
+        let clean = scan(&[&log]);
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o000))?;
+        // As root every file stays readable: the second case means nothing.
+        let unreadable = fs::read(&log).is_err().then(|| scan(&[&database, &log]));
+        fs::remove_dir_all(&directory)?;
+        assert_eq!(readable?, (true, "2 1 1".to_owned()));
+        assert_eq!(clean?, (true, "1 0 0".to_owned()));
+        if let Some(unreadable) = unreadable {
+            assert!(!unreadable?.0, "a read error must not count as zero");
+        }
+        Ok(())
     }
 }
