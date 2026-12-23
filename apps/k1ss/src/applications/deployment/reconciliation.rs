@@ -295,7 +295,7 @@ pub(in crate::applications) async fn converge_routes(
         if !plan.action.applies_manifest() {
             return Ok(());
         }
-        if super::exposure::sent_with(db, applied.id).await?.as_deref() == Some(&desired[..])
+        if super::exposure::sent_same(db, applied.id, &desired).await?
             && (super::now() - applied.updated_at).num_seconds() < RETRY_DELAY_SECONDS
         {
             return Ok(());

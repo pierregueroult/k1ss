@@ -89,7 +89,7 @@ An active route also shows:
 - **Certificate**: `issued`, `pending` or `failed` with cert-manager's message. cert-manager requests the certificate from the ACME server of `[exposure] acme_directory` through HTTP-01 on port 80 of the gateways. Until the cluster reports a certificate, an active route shows `pending`.
 - **Reachable**: whether the last HTTPS request answered. k1ss connects to the first public IPv4 address of the cluster's gateways on port 443, sends a `HEAD` of the route path with the hostname as TLS server name and `Host`, and requires a certificate valid for the name, trusted by the public roots or by `[exposure] acme_root_certificate`. Any HTTP status counts as an answer. The request gives up after 10 seconds, and at most 4 run at once. Only the routes the last successful deployment applied are probed: they are probed every 30 seconds for 10 minutes after that deployment until they answer, then with the 10-minute check.
 
-The routes are served over HTTPS only. The Kubernetes objects behind them are described in [K3s cluster management](clusters.md).
+The routes are served over HTTPS. Plain HTTP on port 80 redirects permanently to the same URL over HTTPS (`301` for a `GET`, `308` for any other method, which keeps the method and the body), except the HTTP-01 challenges that cert-manager answers there. The Kubernetes objects behind them are described in [K3s cluster management](clusters.md).
 
 ## Limits
 
@@ -99,4 +99,6 @@ The routes are served over HTTPS only. The Kubernetes objects behind them are de
 - Each route has its own Ingress and certificate: two routes with the same hostname and different paths get two certificates for the same name.
 - A route that just became active shows no reachable state until its deployment succeeds and the next 30-second probe answers. Later changes are seen by the 10-minute check.
 - The probe proves that the route answers over HTTPS with a valid certificate, not that the application is healthy: a `404` or a `500` counts as reachable.
-- There is no redirect from HTTP to HTTPS and no wildcard certificate yet. See [remaining work](../roadmap/remaining-work.md).
+- The redirect covers the hostnames and paths of the routes only: a path that no route serves answers `404` on port 80 as on port 443. The controller's own domain is not redirected.
+- An Ingress without a host created outside k1ss matches every name on port 80 and may take the plain HTTP requests of a route before its redirect, which has the lowest priority.
+- There is no wildcard certificate yet. See [remaining work](../roadmap/remaining-work.md).
