@@ -82,3 +82,7 @@ cargo fmt --all -- --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push and on manual dispatch, with three jobs on `ubuntu-24.04`: `rust` (the three Rust commands above), `audit` (`cargo audit` with `.cargo/audit.toml`, which accepts RUSTSEC-2026-0620 because the AVX-512 backend of `curve25519-dalek` is never compiled on stable) and `dashboard` (`bun run format:check`, `lint`, `typecheck`, `test`, the dashboard build, and a check that `routeTree.gen.ts` is committed up to date). It reuses the commands of this page, so a green local run predicts a green CI run. The `k1ss-lab` checks need the VMs and stay here.
