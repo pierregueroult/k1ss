@@ -34,6 +34,7 @@ pub(crate) fn dispatch(command: Commands) -> Result<()> {
                 state_dir,
             } => crate::network::agent::join(&state_dir, &controller, name, hostname, allow_http),
             crate::cli::AgentCommand::Run { state_dir } => crate::network::agent::run(&state_dir),
+            crate::cli::AgentCommand::Install { unit } => crate::network::agent::install(&unit),
         },
         Commands::Stop => crate::service::systemctl("stop"),
         Commands::Restart => start::run("restart"),

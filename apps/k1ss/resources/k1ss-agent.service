@@ -1,0 +1,14 @@
+[Unit]
+Description=k1ss Agent
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Environment=K1SS_WIREGUARD_UNIT=k1ss-agent.service
+ExecStart=/usr/local/libexec/k1ss/k1ss agent run
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

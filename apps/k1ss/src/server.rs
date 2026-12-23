@@ -59,6 +59,7 @@ pub(crate) async fn run(
     tls: Option<&crate::config::TlsConfig>,
     wireguard: Option<crate::config::WireguardConfig>,
     exposure: &crate::config::ExposureConfig,
+    update: &crate::config::UpdateConfig,
 ) -> Result<(), ServerError> {
     let mut terminate = signal(SignalKind::terminate()).map_err(|source| ServerError::Signal {
         signal: "SIGTERM",
@@ -146,6 +147,10 @@ pub(crate) async fn run(
         )
         .await
         .map_err(ServerError::Network)?;
+        // Agents reach the cluster transport as soon as their peer is set, and
+        // they run what it sends: no peer is configured before it is bound.
+        let (cluster_tcp, cluster_unix) =
+            crate::clusters::transport::listeners().map_err(ServerError::Network)?;
         controller
             .refresh(&database)
             .await
@@ -164,32 +169,33 @@ pub(crate) async fn run(
             database.clone(),
         )));
 
-        match crate::clusters::transport::listeners() {
-            Ok((tcp, unix)) => {
-                let broker = crate::clusters::access::Broker::default();
-                routers = routers.extension(broker.clone());
-                let observations = crate::applications::observability::Broker::default();
-                routers = routers.extension(observations.clone());
-                routers = routers.extension(builders.clone());
-                routers = routers.extension(crate::clusters::transport::ProvisioningAvailable);
-                clusters = Some(tokio::spawn(crate::clusters::transport::controller(
-                    tcp,
-                    unix,
-                    database.clone(),
-                    crate::clusters::transport::Services {
-                        broker,
-                        observations,
-                        builders,
-                        exposures: crate::exposure::system::Applies::new(
-                            tls.map(|config| config.domain.as_str()),
-                            exposure,
-                        ),
-                        releases: crate::clusters::negotiation::Releases::unavailable(),
-                    },
-                )));
-            }
-            Err(error) => eprintln!("Cluster provisioning is unavailable: {error:#}"),
-        }
+        let broker = crate::clusters::access::Broker::default();
+        routers = routers.extension(broker.clone());
+        let observations = crate::applications::observability::Broker::default();
+        routers = routers.extension(observations.clone());
+        routers = routers.extension(builders.clone());
+        routers = routers.extension(crate::clusters::transport::ProvisioningAvailable);
+        clusters = Some(tokio::spawn(crate::clusters::transport::controller(
+            cluster_tcp,
+            cluster_unix,
+            database.clone(),
+            crate::clusters::transport::Services {
+                broker,
+                observations,
+                builders,
+                exposures: crate::exposure::system::Applies::new(
+                    tls.map(|config| config.domain.as_str()),
+                    exposure,
+                ),
+                releases: crate::clusters::negotiation::Releases::cached(
+                    crate::release::Cache::new(
+                        std::path::Path::new(crate::path::DATA_DIR).join("releases"),
+                        update.release_base.clone(),
+                        update.root_certificate.clone(),
+                    ),
+                ),
+            },
+        )));
 
         let database = database.clone();
         Some(tokio::spawn(async move {

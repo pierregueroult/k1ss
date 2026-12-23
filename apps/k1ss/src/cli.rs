@@ -93,4 +93,10 @@ pub enum AgentCommand {
         #[arg(long, default_value = "/var/lib/k1ss-agent")]
         state_dir: std::path::PathBuf,
     },
+    /// Install this binary as the Agent's and restart the Agent's unit.
+    #[command(hide = true)]
+    Install {
+        #[arg(long)]
+        unit: String,
+    },
 }

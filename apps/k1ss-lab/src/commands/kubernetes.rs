@@ -2,7 +2,7 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, ensure};
 
-use super::network::AGENT_UNIT;
+use super::network::agent_unit;
 
 use crate::{
     lima::{AGENT, CONTROLLER, Lima},
@@ -14,6 +14,7 @@ const BINARY: &str = "/usr/local/libexec/k1ss/k1ss";
 const SERVER: &str = "10.77.0.1";
 
 pub(super) fn up(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
+    let agent = agent_unit(lima, paths)?;
     Lima::run(
         lima.shell(CONTROLLER, &paths.root).args([
             "sudo",
@@ -51,7 +52,7 @@ exec "$1" provision-k3s --cluster "$2" --address "$address" --server "$3" --wire
             BINARY,
             CLUSTER,
             SERVER,
-            AGENT_UNIT,
+            agent,
         ])
         .stdin(issuer.stdout.take().context("Missing K3s token pipe")?)
         .status();

@@ -32,6 +32,7 @@ pub(super) fn serve() -> Result<()> {
         config.server.tls(),
         config.wireguard,
         &config.exposure,
+        &config.update,
     )?;
     Ok(())
 }

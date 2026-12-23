@@ -14,7 +14,31 @@ use crate::{
 };
 
 const AGENT_BINARY: &str = "/usr/local/libexec/k1ss/k1ss";
-pub(super) const AGENT_UNIT: &str = "k1ss-lab-agent.service";
+/// The unit `k1ss agent join` installs.
+const AGENT_UNIT: &str = "k1ss-agent.service";
+/// The unit the lab wrote before `k1ss agent join` installed one, kept on an
+/// Agent VM enrolled back then.
+const LAB_AGENT_UNIT: &str = "k1ss-lab-agent.service";
+
+/// The unit running the Agent in the Agent VM.
+pub(super) fn agent_unit(lima: &Lima<'_>, paths: &Paths) -> Result<&'static str> {
+    let lab = lima
+        .shell(AGENT, &paths.root)
+        .args([
+            "sudo",
+            "-n",
+            "test",
+            "-f",
+            &format!("/etc/systemd/system/{LAB_AGENT_UNIT}"),
+        ])
+        .status()
+        .context("Failed to look for the lab Agent unit")?;
+    Ok(if lab.success() {
+        LAB_AGENT_UNIT
+    } else {
+        AGENT_UNIT
+    })
+}
 
 pub(super) fn run_agent(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
     let checksum = lima
@@ -102,40 +126,16 @@ mv "$staged" "$1"
             format!("{}\n", token.token).as_bytes(),
             "enroll the Agent VM",
         )?;
+    } else {
+        // An Agent enrolled earlier keeps its unit, which runs the copied
+        // binary; a new one runs the unit `agent join` started.
+        let unit = agent_unit(lima, paths)?;
+        Lima::run(
+            lima.shell(AGENT, &paths.root)
+                .args(["sudo", "-n", "systemctl", "restart", unit]),
+            "restart the Agent service",
+        )?;
     }
-
-    Lima::run(
-        lima.shell(AGENT, &paths.root).args([
-            "sudo",
-            "-n",
-            "bash",
-            "-ec",
-            r#"
-cat > "/etc/systemd/system/$1" <<UNIT
-[Unit]
-Description=k1ss lab Agent
-Wants=network-online.target
-After=network-online.target
-
-[Service]
-Environment=K1SS_WIREGUARD_UNIT=$1
-ExecStart=$2 agent run
-Restart=on-failure
-RestartSec=2s
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-systemctl daemon-reload
-systemctl enable "$1"
-systemctl restart "$1"
-"#,
-            "k1ss-lab",
-            AGENT_UNIT,
-            AGENT_BINARY,
-        ]),
-        "start the Agent service",
-    )?;
     check(lima, paths)
 }
 
@@ -160,10 +160,11 @@ fn ping(lima: &Lima<'_>, paths: &Paths, deadline: &str) -> Result<()> {
 }
 
 pub(super) fn check_lifecycle(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
+    let agent = agent_unit(lima, paths)?;
     for (instance, unit, files) in [
         (
             AGENT,
-            AGENT_UNIT,
+            agent,
             &[
                 "/var/lib/k1ss-agent/wireguard.key",
                 "/var/lib/k1ss-agent/enrollment.toml",
