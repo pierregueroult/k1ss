@@ -28,13 +28,19 @@ pub(super) fn run(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn run_k1ss(lima: &Lima<'_>, paths: &Paths, action: &str) -> Result<()> {
+/// Builds the dashboard that the k1ss binary embeds.
+pub(super) fn build_dashboard(paths: &Paths) -> Result<()> {
     let status = Command::new("bun")
         .args(["--filter", "k1ss-dashboard", "build"])
         .current_dir(&paths.root)
         .status()
         .context("Failed to launch Bun to build the dashboard")?;
     ensure!(status.success(), "Dashboard build failed ({status})");
+    Ok(())
+}
+
+pub(super) fn run_k1ss(lima: &Lima<'_>, paths: &Paths, action: &str) -> Result<()> {
+    build_dashboard(paths)?;
 
     Lima::run(
         lima.shell(CONTROLLER, &paths.root).args([

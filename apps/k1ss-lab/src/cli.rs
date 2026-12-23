@@ -77,6 +77,10 @@ pub(crate) enum Commands {
         )]
         keep: bool,
     },
+    #[command(
+        about = "Update the fleet to a lab release served over HTTPS, roll it back and check each step"
+    )]
+    UpdateTest,
     #[command(about = "Delete both VMs and their data")]
     Destroy,
 }

@@ -81,7 +81,7 @@ const LIMIT_MESSAGE: &str = "Too many failed attempts. Try again in 1 minute.";
 const PLAIN_BASE: &str = "http://127.0.0.1:5477";
 
 /// Runs `kubectl` as the cluster admin from the controller VM.
-const KUBE: &str = r#"set -euo pipefail
+pub(super) const KUBE: &str = r#"set -euo pipefail
 binary=$(/usr/local/libexec/k1ss/k1ss stage-k3s)
 kube() { "$binary" kubectl --kubeconfig /etc/k1ss/k3s/admin.yaml --server https://10.77.0.1:6443 "$@"; }
 "#;

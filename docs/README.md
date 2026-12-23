@@ -4,6 +4,7 @@ k1ss is a self-hosted controller for Linux fleets, K3s clusters, Git repositorie
 
 | Start here                                            | Content                                                        |
 | ----------------------------------------------------- | -------------------------------------------------------------- |
+| [Install k1ss](getting-started/install.md)            | Requirements, ports, controller install, servers and updates   |
 | [Development and Lima lab](getting-started/lab.md)    | Build, sign in, seed a demo, and exercise two machines         |
 | [Controller and dashboard](architecture/platform.md)  | Workspace, runtime, configuration, database, and access        |
 | [Fleet and WireGuard](guides/fleet.md)                | Sites, machines, enrollment, and physical metrics              |
