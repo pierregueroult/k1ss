@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Result, ensure};
 use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement};
@@ -10,38 +10,76 @@ const MAX_VERSION: usize = 64;
 /// The architectures k1ss publishes releases for, as `uname -m` names them.
 const ARCHITECTURES: [&str; 2] = ["x86_64", "aarch64"];
 
-/// A release the controller can hand to an Agent: its binary's size and
-/// SHA-256 sum.
+/// A release the controller can hand to an Agent: its binary, with its size
+/// and SHA-256 sum.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Offer {
     pub(crate) version: String,
     pub(crate) sha256: String,
     pub(crate) size: u64,
+    pub(crate) path: PathBuf,
 }
 
-type Lookup = dyn Fn(&str, &str) -> Result<Option<Offer>> + Send + Sync;
+type Lookup = dyn Fn(&str, &str) -> Result<Offer, String> + Send + Sync;
+type Forget = dyn Fn(&str, &str) + Send + Sync;
 
-/// Finds the release of a version for an architecture. `None` lets the Agent
-/// go on with its own binary.
+/// Finds the release of a version for an architecture, or the reason it is not
+/// available, which lets the Agent go on with its own binary.
 #[derive(Clone)]
-pub(crate) struct Releases(Arc<Lookup>);
+pub(crate) struct Releases {
+    lookup: Arc<Lookup>,
+    forget: Arc<Forget>,
+}
 
 impl Releases {
-    /// No release is ever available, as long as the controller keeps no
-    /// release cache.
+    /// The releases of the controller's cache. The lookup never waits on a
+    /// download.
+    pub(crate) fn cached(cache: crate::release::Cache) -> Self {
+        let forgotten = cache.clone();
+        Self {
+            lookup: Arc::new(move |version, architecture| {
+                cache.lookup(version, architecture).map(|cached| Offer {
+                    version: version.to_owned(),
+                    sha256: cached.sha256,
+                    size: cached.size,
+                    path: cached.path,
+                })
+            }),
+            forget: Arc::new(move |version, architecture| forgotten.forget(version, architecture)),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn unavailable() -> Self {
-        Self(Arc::new(|_, _| Ok(None)))
+        Self::with(|version, _| Err(format!("no release of {version} is available")))
     }
 
     #[cfg(test)]
     pub(crate) fn with(
-        lookup: impl Fn(&str, &str) -> Result<Option<Offer>> + Send + Sync + 'static,
+        lookup: impl Fn(&str, &str) -> Result<Offer, String> + Send + Sync + 'static,
     ) -> Self {
-        Self(Arc::new(lookup))
+        Self::forgetting(lookup, |_, _| {})
     }
 
-    fn release_for(&self, version: &str, architecture: &str) -> Result<Option<Offer>> {
-        (self.0)(version, architecture)
+    #[cfg(test)]
+    pub(crate) fn forgetting(
+        lookup: impl Fn(&str, &str) -> Result<Offer, String> + Send + Sync + 'static,
+        forget: impl Fn(&str, &str) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            lookup: Arc::new(lookup),
+            forget: Arc::new(forget),
+        }
+    }
+
+    pub(super) fn release_for(&self, version: &str, architecture: &str) -> Result<Offer, String> {
+        (self.lookup)(version, architecture)
+    }
+
+    /// Drops a binary that no longer matches its offer, so that the next
+    /// lookup loads it again.
+    pub(super) fn forget(&self, version: &str, architecture: &str) {
+        (self.forget)(version, architecture)
     }
 }
 
@@ -75,10 +113,21 @@ pub(super) fn validate(hello: &Hello) -> Result<()> {
         ARCHITECTURES.contains(&hello.architecture.as_str()),
         "The Agent announced an unsupported architecture"
     );
+    ensure!(
+        hello.fetch.as_deref().is_none_or(valid_version),
+        "The Agent asked for an invalid version"
+    );
+    ensure!(
+        hello
+            .failure
+            .as_ref()
+            .is_none_or(|failure| valid_version(&failure.version)),
+        "The Agent reported a failure for an invalid version"
+    );
     Ok(())
 }
 
-fn valid_version(value: &str) -> bool {
+pub(super) fn valid_version(value: &str) -> bool {
     (1..=MAX_VERSION).contains(&value.len())
         && value
             .bytes()
@@ -86,7 +135,8 @@ fn valid_version(value: &str) -> bool {
 }
 
 /// The answer to an Agent and the state to record for its machine. A version
-/// that differs either way is offered the controller's release.
+/// that differs either way is offered the controller's release, unless the
+/// Agent reports that it failed to install it: it tries again on its own.
 pub(super) fn negotiate(
     hello: &Hello,
     controller: &str,
@@ -95,8 +145,20 @@ pub(super) fn negotiate(
     if hello.version == controller {
         return (Answer::Proceed, UpdateState::UpToDate);
     }
+    if let Some(failure) = hello
+        .failure
+        .as_ref()
+        .filter(|failure| failure.version == controller)
+    {
+        return (
+            Answer::Proceed,
+            UpdateState::Failed {
+                reason: crate::release::bounded_reason(&failure.reason),
+            },
+        );
+    }
     match releases.release_for(controller, &hello.architecture) {
-        Ok(Some(offer)) => (
+        Ok(offer) => (
             Answer::Update {
                 version: offer.version,
                 sha256: offer.sha256,
@@ -104,21 +166,7 @@ pub(super) fn negotiate(
             },
             UpdateState::Updating,
         ),
-        Ok(None) => (
-            Answer::Proceed,
-            UpdateState::NoRelease {
-                reason: format!("no release of {controller} is available"),
-            },
-        ),
-        Err(error) => {
-            eprintln!("The release of k1ss {controller} could not be found: {error:#}");
-            (
-                Answer::Proceed,
-                UpdateState::NoRelease {
-                    reason: format!("the release of {controller} could not be found"),
-                },
-            )
-        }
+        Err(reason) => (Answer::Proceed, UpdateState::NoRelease { reason }),
     }
 }
 
@@ -209,21 +257,25 @@ pub(super) mod testing {
 mod tests {
     use super::testing::{machine, seed_machine};
     use super::*;
+    use crate::clusters::state::Failure;
 
     fn hello(version: &str, architecture: &str) -> Hello {
         Hello {
             version: version.to_owned(),
             architecture: architecture.to_owned(),
+            fetch: None,
+            failure: None,
         }
     }
 
     fn offering() -> Releases {
         Releases::with(|version, architecture| {
-            Ok(Some(Offer {
+            Ok(Offer {
                 version: version.to_owned(),
                 sha256: format!("{architecture}-sum"),
                 size: 42,
-            }))
+                path: PathBuf::from("/var/lib/k1ss/releases/k1ss"),
+            })
         })
     }
 
@@ -266,10 +318,42 @@ mod tests {
             }
         );
 
-        let failing = Releases::with(|_, _| anyhow::bail!("the release server is down"));
-        let (answer, state) = negotiate(&hello("0.2.0", "x86_64"), "0.1.0", &failing);
+        let downloading =
+            Releases::with(|version, _| Err(format!("downloading the release of {version}")));
+        let (answer, state) = negotiate(&hello("0.2.0", "x86_64"), "0.1.0", &downloading);
         assert_eq!(answer, Answer::Proceed);
-        assert!(matches!(state, UpdateState::NoRelease { .. }));
+        assert_eq!(
+            state,
+            UpdateState::NoRelease {
+                reason: "downloading the release of 0.1.0".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn reported_failure_of_the_controller_version_is_recorded() {
+        let mut failed = hello("0.0.9", "x86_64");
+        failed.failure = Some(Failure {
+            version: "0.1.0".to_owned(),
+            reason: "the checksum\ndid not match".to_owned(),
+        });
+        let (answer, state) = negotiate(&failed, "0.1.0", &offering());
+        assert_eq!(answer, Answer::Proceed);
+        assert_eq!(
+            state,
+            UpdateState::Failed {
+                reason: "the checksum did not match".to_owned()
+            }
+        );
+
+        // A failure of another version is stale: the controller version is offered.
+        failed.failure = Some(Failure {
+            version: "0.0.8".to_owned(),
+            reason: "the checksum did not match".to_owned(),
+        });
+        let (answer, state) = negotiate(&failed, "0.1.0", &offering());
+        assert!(matches!(answer, Answer::Update { .. }));
+        assert_eq!(state, UpdateState::Updating);
     }
 
     #[test]
@@ -297,6 +381,18 @@ mod tests {
         assert!(validate(&hello("0.1.0", "x86/64")).is_err());
         assert!(validate(&hello("0.1.0", "<b>arm</b>")).is_err());
         assert!(validate(&hello("0.1.é", "x86_64")).is_err());
+
+        let mut fetching = hello("0.1.0", "x86_64");
+        fetching.fetch = Some("0.2.0".to_owned());
+        assert!(validate(&fetching).is_ok());
+        fetching.fetch = Some("../0.2.0".to_owned());
+        assert!(validate(&fetching).is_err());
+        let mut failed = hello("0.1.0", "x86_64");
+        failed.failure = Some(Failure {
+            version: "0.2.0/..".to_owned(),
+            reason: String::new(),
+        });
+        assert!(validate(&failed).is_err());
     }
 
     fn at(controller: &str, state: UpdateState) -> Recorded {

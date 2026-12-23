@@ -15,6 +15,7 @@ use super::{CONTROLLER_ADDRESS, Interface, PREFIX_LENGTH, private_key, read_priv
 use crate::enrollment::{EnrollNode, EnrolledNode};
 
 const PROFILE: &str = "enrollment.toml";
+pub(crate) const DEFAULT_STATE_DIR: &str = "/var/lib/k1ss-agent";
 
 pub(crate) fn join(
     directory: &Path,
@@ -71,7 +72,34 @@ pub(crate) fn join(
     staged.persist_noclobber(profile)?;
     fs::File::open(directory)?.sync_all()?;
     println!("Enrolled {} at {}", enrolled.node_id, enrolled.address);
+    let state_dir = fs::canonicalize(directory)?;
+    crate::service::install_agent(
+        (state_dir != Path::new(DEFAULT_STATE_DIR)).then_some(state_dir.as_path()),
+    )
+    .context("Enrolled, but the k1ss Agent service could not be started")?;
+    println!("Started k1ss-agent.service");
     Ok(())
+}
+
+/// Installs the running binary, a release the Agent fetched and checked, over
+/// the service binary, then restarts the Agent's `unit` into it.
+pub(crate) fn install(unit: &str) -> Result<()> {
+    // Nothing is replaced for a unit that would not run the new binary.
+    crate::service::check_agent_unit(unit)?;
+    crate::service::install_binary()?;
+    // The staged copy is no longer needed once installed.
+    match std::env::current_exe() {
+        Ok(current)
+            if current.parent() == Some(Path::new(crate::clusters::update::STAGING_DIR)) =>
+        {
+            if let Err(error) = fs::remove_file(&current) {
+                eprintln!("Failed to remove {}: {error}", current.display());
+            }
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("Failed to find the staged binary: {error}"),
+    }
+    crate::service::restart_agent(unit)
 }
 
 #[tokio::main(flavor = "current_thread")]

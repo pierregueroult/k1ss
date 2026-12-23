@@ -1,17 +1,16 @@
 //! Downloads a published release and stages its binary once the checksum of its
-//! archive matched `SHA256SUMS`.
-
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the update flow, not wired yet")
-)]
+//! archive matched `SHA256SUMS`, and keeps the binaries the controller hands to
+//! its Agents.
 
 use std::{
-    fs::Permissions,
-    io::Read,
-    os::unix::fs::PermissionsExt,
+    collections::HashMap,
+    fs::{self, Permissions},
+    io::{self, Read},
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -19,7 +18,11 @@ use tempfile::NamedTempFile;
 
 use crate::download::{self, Pinned};
 
-const MAX_RELEASE_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_RELEASE_BYTES: u64 = 128 * 1024 * 1024;
+/// How long a failed download or install waits before it is tried again.
+pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+/// The longest reason kept for a failure, which is stored and shown as it is.
+pub(crate) const MAX_REASON: usize = 300;
 const MAX_SUMS_BYTES: u64 = 64 * 1024;
 const BINARY: &str = "k1ss";
 
@@ -67,6 +70,176 @@ pub(crate) fn fetch_binary(
             download::fetch(&archive_pin(&archive, &url, sha256), staging, root)
         },
     )
+}
+
+/// A verified binary of the release cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Cached {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: String,
+    pub(crate) size: u64,
+}
+
+type Fetcher = dyn Fn(&str, &str, &Path) -> Result<Staged> + Send + Sync;
+
+enum Entry {
+    Downloading,
+    Ready(Cached),
+    Failed { reason: String, at: Instant },
+}
+
+/// The binaries of `<directory>/<version>/<architecture>/k1ss`, each verified
+/// against the `SHA256SUMS` of its release when it was downloaded.
+#[derive(Clone)]
+pub(crate) struct Cache {
+    directory: PathBuf,
+    fetch: Arc<Fetcher>,
+    entries: Arc<Mutex<HashMap<(String, String), Entry>>>,
+}
+
+impl Cache {
+    /// A cache downloading from `base`, trusting only `root` when it is set.
+    pub(crate) fn new(directory: PathBuf, base: String, root: Option<PathBuf>) -> Self {
+        Self::with_fetcher(directory, move |version, architecture, staging| {
+            let release = Release {
+                version: version.to_owned(),
+                base: base.clone(),
+                root: root.clone(),
+            };
+            fetch_binary(&release, architecture, staging)
+        })
+    }
+
+    fn with_fetcher(
+        directory: PathBuf,
+        fetch: impl Fn(&str, &str, &Path) -> Result<Staged> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            directory,
+            fetch: Arc::new(fetch),
+            entries: Arc::default(),
+        }
+    }
+
+    /// Answers from memory only, with the binary or the reason it is not
+    /// available. A binary missing from memory is loaded in the background,
+    /// from the disk where an earlier run left it or else from its release, at
+    /// most once at a time per version and architecture; a failure is tried
+    /// again only after [`RETRY_AFTER`].
+    pub(crate) fn lookup(&self, version: &str, architecture: &str) -> Result<Cached, String> {
+        let key = (version.to_owned(), architecture.to_owned());
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        match entries.get(&key) {
+            Some(Entry::Ready(cached)) => return Ok(cached.clone()),
+            Some(Entry::Downloading) => return Err(downloading(version)),
+            Some(Entry::Failed { reason, at }) if at.elapsed() < RETRY_AFTER => {
+                return Err(reason.clone());
+            }
+            _ => {}
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return Err(format!("the release of {version} cannot be downloaded now"));
+        };
+        entries.insert(key.clone(), Entry::Downloading);
+        drop(entries);
+        let cache = self.clone();
+        runtime.spawn_blocking(move || {
+            let (version, architecture) = &key;
+            let entry = match cache.load(version, architecture) {
+                Ok(cached) => Entry::Ready(cached),
+                Err(error) => {
+                    eprintln!("The release of k1ss {version} for {architecture} could not be downloaded: {error:#}");
+                    Entry::Failed {
+                        reason: bounded_reason(&format!(
+                            "the release of {version} could not be downloaded: {error:#}"
+                        )),
+                        at: Instant::now(),
+                    }
+                }
+            };
+            cache
+                .entries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key, entry);
+        });
+        Err(downloading(version))
+    }
+
+    /// Drops a ready binary and deletes its file, so that the next lookup
+    /// downloads it again rather than hashing a file that changed.
+    pub(crate) fn forget(&self, version: &str, architecture: &str) {
+        let key = (version.to_owned(), architecture.to_owned());
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(Entry::Ready(cached)) = entries.get(&key) else {
+            return;
+        };
+        // One unlink, under the lock so that no load of this binary starts
+        // before the file is gone.
+        if let Err(error) = fs::remove_file(&cached.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("Failed to remove {}: {error}", cached.path.display());
+        }
+        entries.remove(&key);
+    }
+
+    fn load(&self, version: &str, architecture: &str) -> Result<Cached> {
+        archive_name(version, architecture)?;
+        let staging = self.directory.join(version).join(architecture);
+        match reuse(&staging.join(BINARY)) {
+            Ok(Some(cached)) => return Ok(cached),
+            Ok(None) => {}
+            Err(error) => eprintln!("The cached k1ss {version} is downloaded again: {error:#}"),
+        }
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&staging)
+            .with_context(|| format!("Failed to create {}", staging.display()))?;
+        let staged = (self.fetch)(version, architecture, &staging)?;
+        let size = fs::metadata(&staged.path)?.len();
+        Ok(Cached {
+            path: staged.path,
+            sha256: staged.sha256,
+            size,
+        })
+    }
+}
+
+fn downloading(version: &str) -> String {
+    format!("downloading the release of {version}")
+}
+
+/// Hashes a binary an earlier run of the cache left, `None` when there is none.
+fn reuse(path: &Path) -> Result<Option<Cached>> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let size = file.metadata()?.len();
+    let sha256 = download::copy_hashing(file, &mut io::sink(), BINARY, MAX_RELEASE_BYTES)?;
+    Ok(Some(Cached {
+        path: path.to_owned(),
+        sha256,
+        size,
+    }))
+}
+
+/// Keeps a reason short and on one line.
+pub(crate) fn bounded_reason(reason: &str) -> String {
+    reason
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(MAX_REASON)
+        .collect()
 }
 
 fn archive_pin<'a>(label: &'a str, url: &'a str, sha256: &'a str) -> Pinned<'a> {
@@ -472,6 +645,167 @@ mod tests {
             }
         });
         base
+    }
+
+    /// A fetcher writing [`CONTENT`] as the binary once `release` lets it,
+    /// counting its calls.
+    fn counting_fetcher(
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        release: Arc<std::sync::Barrier>,
+    ) -> impl Fn(&str, &str, &Path) -> Result<Staged> + Send + Sync + 'static {
+        move |_, _, staging| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            release.wait();
+            let path = staging.join(BINARY);
+            fs::write(&path, CONTENT)?;
+            Ok(Staged {
+                path,
+                sha256: sha256(CONTENT),
+            })
+        }
+    }
+
+    /// Asks the cache until it holds the binary.
+    async fn ready(cache: &Cache, version: &str, architecture: &str) -> Cached {
+        for _ in 0..500 {
+            if let Ok(cached) = cache.lookup(version, architecture) {
+                return cached;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the cache never held k1ss {version} for {architecture}");
+    }
+
+    #[tokio::test]
+    async fn one_download_per_version_and_architecture() {
+        use std::sync::{Barrier, atomic::AtomicUsize, atomic::Ordering};
+
+        let directory = TempDir::new().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(Barrier::new(3));
+        let cache = Cache::with_fetcher(
+            directory.path().to_owned(),
+            counting_fetcher(calls.clone(), release.clone()),
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                cache.lookup("1.2.3", "x86_64"),
+                Err("downloading the release of 1.2.3".to_owned())
+            );
+        }
+        assert!(cache.lookup("1.2.3", "aarch64").is_err());
+        // Both downloads are running: the barrier lets them finish together.
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .unwrap();
+        let cached = ready(&cache, "1.2.3", "x86_64").await;
+        assert_eq!(
+            cached,
+            Cached {
+                path: directory.path().join("1.2.3/x86_64/k1ss"),
+                sha256: sha256(CONTENT),
+                size: CONTENT.len() as u64,
+            }
+        );
+        ready(&cache, "1.2.3", "aarch64").await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // A forgotten binary loses its file, the other one stays.
+        cache.forget("1.2.3", "x86_64");
+        assert!(!cached.path.exists());
+        assert!(directory.path().join("1.2.3/aarch64/k1ss").exists());
+        assert!(cache.lookup("1.2.3", "aarch64").is_ok());
+        // An unknown binary is nothing to forget.
+        cache.forget("4.5.6", "x86_64");
+        let mode = fs::metadata(directory.path().join("1.2.3/x86_64"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o700);
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_binary_is_downloaded_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = TempDir::new().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let cache = Cache::with_fetcher(directory.path().to_owned(), move |_, _, staging| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let path = staging.join(BINARY);
+            fs::write(&path, CONTENT)?;
+            Ok(Staged {
+                path,
+                sha256: sha256(CONTENT),
+            })
+        });
+        let cached = ready(&cache, "1.2.3", "x86_64").await;
+        // The file changed since it was verified: its size no longer matches.
+        fs::write(&cached.path, b"cut").unwrap();
+        cache.forget("1.2.3", "x86_64");
+        assert!(cache.lookup("1.2.3", "x86_64").is_err());
+        assert_eq!(ready(&cache, "1.2.3", "x86_64").await, cached);
+        assert_eq!(fs::read(&cached.path).unwrap(), CONTENT);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_cached_binary_is_reused_after_a_restart() {
+        let directory = TempDir::new().unwrap();
+        let staging = directory.path().join("1.2.3/aarch64");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join(BINARY), CONTENT).unwrap();
+        let cache = Cache::with_fetcher(directory.path().to_owned(), |_, _, _| {
+            bail!("no download expected")
+        });
+        let cached = ready(&cache, "1.2.3", "aarch64").await;
+        assert_eq!(cached.sha256, sha256(CONTENT));
+        assert_eq!(cached.size, CONTENT.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_is_not_retried_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = TempDir::new().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let cache = Cache::with_fetcher(directory.path().to_owned(), move |_, _, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            bail!("the release server is down")
+        });
+        assert!(cache.lookup("1.2.3", "x86_64").is_err());
+        let mut reason = String::new();
+        for _ in 0..500 {
+            reason = cache.lookup("1.2.3", "x86_64").unwrap_err();
+            if !reason.starts_with("downloading") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            reason,
+            "the release of 1.2.3 could not be downloaded: the release server is down"
+        );
+        assert_eq!(cache.lookup("1.2.3", "x86_64"), Err(reason));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // A version unfit for a path is refused before any download.
+        let empty = TempDir::new().unwrap();
+        let invalid = Cache::with_fetcher(empty.path().to_owned(), |_, _, _| {
+            bail!("no download expected")
+        });
+        assert!(invalid.lookup("../1.2.3", "x86_64").is_err());
+        let reason = loop {
+            let reason = invalid.lookup("../1.2.3", "x86_64").unwrap_err();
+            if !reason.starts_with("downloading") {
+                break reason;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert!(reason.contains("Invalid release version"), "{reason}");
+        assert_eq!(fs::read_dir(empty.path()).unwrap().count(), 0);
     }
 
     #[test]

@@ -1,19 +1,21 @@
 use std::{
+    collections::HashSet,
     io,
     net::{IpAddr, SocketAddr},
     os::unix::fs::FileTypeExt,
     path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use sea_orm::DatabaseConnection;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpSocket, UnixListener, UnixStream},
+    net::{TcpListener, TcpSocket, TcpStream, UnixListener, UnixStream},
     task::JoinSet,
-    time::{MissedTickBehavior, interval, timeout},
+    time::{Instant, MissedTickBehavior, interval, timeout, timeout_at},
 };
 
 use super::{
@@ -22,16 +24,22 @@ use super::{
     negotiation::{self, Releases},
     node, reservation,
     state::{self, Answer, Hello, Job, Report},
+    update::{self, Announced, Updater},
 };
 use crate::{
     applications::observability, builds::builder::Builders, exposure::system::Applies,
     network::CONTROLLER_ADDRESS, path::RUNTIME_DIR,
 };
 
-const ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(CONTROLLER_ADDRESS), 5479);
+/// A port below 1024, unassigned in the IANA service registry: no
+/// unprivileged process on the controller can take it while k1ss is down.
+const ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(CONTROLLER_ADDRESS), 937);
 const DEADLINE: Duration = Duration::from_secs(8);
 const MAX_MESSAGE: u32 = 128 * 1024;
 const MAX_CONNECTIONS: usize = 16;
+/// Binary fetches at once, so that most connection slots stay free for the
+/// Job exchanges, which a fetch can outlast by minutes.
+const MAX_FETCHES: usize = 4;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ProvisioningAvailable;
@@ -43,8 +51,10 @@ fn local_path() -> PathBuf {
 pub(crate) fn listeners() -> Result<(TcpListener, UnixListener)> {
     let socket = crate::metrics::transport::wireguard_socket()?;
     socket.set_reuse_address(true)?;
-    socket.bind(&ADDRESS.into())?;
-    socket.listen(MAX_CONNECTIONS as i32)?;
+    socket
+        .bind(&ADDRESS.into())
+        .and_then(|()| socket.listen(MAX_CONNECTIONS as i32))
+        .with_context(|| format!("Failed to listen for the cluster transport on {ADDRESS}"))?;
     let tcp = TcpListener::from_std(socket.into())?;
     let path = local_path();
     match std::fs::symlink_metadata(&path) {
@@ -58,7 +68,8 @@ pub(crate) fn listeners() -> Result<(TcpListener, UnixListener)> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let unix = UnixListener::bind(path)?;
+    let unix = UnixListener::bind(&path)
+        .with_context(|| format!("Failed to listen for the local Agent on {}", path.display()))?;
     Ok((tcp, unix))
 }
 
@@ -72,12 +83,43 @@ pub(crate) struct Services {
     pub(crate) releases: Releases,
 }
 
+/// The slots fetching a binary: at most one fetch per machine and
+/// [`MAX_FETCHES`] in all.
+#[derive(Clone, Default)]
+struct Fetches(Arc<Mutex<HashSet<u16>>>);
+
+struct Fetching {
+    fetches: Fetches,
+    slot: u16,
+}
+
+impl Fetches {
+    fn begin(&self, slot: u16) -> Option<Fetching> {
+        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (slots.len() < MAX_FETCHES && slots.insert(slot)).then(|| Fetching {
+            fetches: self.clone(),
+            slot,
+        })
+    }
+}
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        self.fetches
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.slot);
+    }
+}
+
 pub(crate) async fn controller(
     tcp: TcpListener,
     unix: UnixListener,
     database: DatabaseConnection,
     services: Services,
 ) {
+    let fetches = Fetches::default();
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -88,7 +130,7 @@ pub(crate) async fn controller(
                         let IpAddr::V4(address) = source.ip() else { continue };
                         let Some(slot) = state::address_slot(address).filter(|slot| *slot > 1) else { continue };
                         let database = database.clone();
-                        connections.spawn(serve(socket, database, slot, services.clone()));
+                        connections.spawn(serve(socket, database, slot, services.clone(), fetches.clone()));
                     }
                     Err(error) => {
                         eprintln!("Cluster listener failed: {error}");
@@ -99,7 +141,7 @@ pub(crate) async fn controller(
             accepted = unix.accept(), if connections.len() < MAX_CONNECTIONS => {
                 match accepted {
                     Ok((socket, _)) if socket.peer_cred().is_ok_and(|credentials| credentials.uid() == 0) => {
-                        connections.spawn(serve(socket, database.clone(), 1, services.clone()));
+                        connections.spawn(serve(socket, database.clone(), 1, services.clone(), fetches.clone()));
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -117,6 +159,7 @@ async fn serve(
     database: DatabaseConnection,
     slot: u16,
     services: Services,
+    fetches: Fetches,
 ) {
     let Services {
         broker,
@@ -125,13 +168,45 @@ async fn serve(
         exposures,
         releases,
     } = services;
-    let _ = timeout(DEADLINE, async {
-        greet(&mut socket, &database, slot, &releases)
-            .await
-            .map_err(|error| {
-                eprintln!("Cluster Agent greeting failed: {error:#}");
-                error
-            })?;
+    let started = Instant::now();
+    let greeting = match timeout_at(
+        started + DEADLINE,
+        greet(&mut socket, &database, slot, &releases),
+    )
+    .await
+    {
+        Ok(Ok(greeting)) => greeting,
+        Ok(Err(error)) => {
+            eprintln!("Cluster Agent greeting failed: {error:#}");
+            return;
+        }
+        Err(_) => return,
+    };
+    if let Greeting::Fetch {
+        version,
+        architecture,
+    } = greeting
+    {
+        let sent = timeout_at(
+            started + update::FETCH_DEADLINE,
+            send_binary(
+                &mut socket,
+                slot,
+                &version,
+                &architecture,
+                &releases,
+                &fetches,
+            ),
+        )
+        .await;
+        match sent {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("Cluster Agent fetch of k1ss {version} failed: {error:#}"),
+            Err(_) => eprintln!("Cluster Agent fetch of k1ss {version} timed out"),
+        }
+        return;
+    }
+    let _ = timeout_at(started + DEADLINE, async {
         let mut report = read::<Option<Report>>(&mut socket).await?;
         let observed = report
             .as_mut()
@@ -255,22 +330,50 @@ pub(crate) async fn remote_agent() {
     agent(false, std::env::var("K1SS_WIREGUARD_UNIT").ok()).await;
 }
 
+/// Opens a connection to the controller over WireGuard.
+pub(super) async fn connect() -> Result<TcpStream> {
+    let socket = crate::metrics::transport::wireguard_socket()?;
+    Ok(TcpSocket::from_std_stream(socket.into())
+        .connect(ADDRESS)
+        .await?)
+}
+
 async fn agent(local: bool, wireguard_unit: Option<String>) {
     let mut ticker = interval(Duration::from_secs(5));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut report = None;
+    // The controller's own Agent runs the controller binary: it never updates.
+    let updater = if local {
+        None
+    } else {
+        tokio::task::spawn_blocking(|| {
+            Updater::restore(
+                PathBuf::from(update::STAGING_DIR),
+                std::time::SystemTime::now(),
+                std::time::Instant::now(),
+            )
+        })
+        .await
+        .ok()
+    };
+    let unit = wireguard_unit.as_deref().unwrap_or(update::DEFAULT_UNIT);
     loop {
         ticker.tick().await;
+        let hello = Hello {
+            failure: updater
+                .as_ref()
+                .and_then(|updater| updater.failure(std::time::Instant::now())),
+            ..Hello::current()
+        };
+        // The offer is taken as soon as it is read, even if the Job exchange
+        // that follows fails, for instance on a Job this release cannot read.
+        let on_answer = |answer: Answer| take_offer(answer, updater.as_ref(), unit);
         let result = timeout(DEADLINE, async {
             if local {
                 let mut stream = UnixStream::connect(local_path()).await?;
-                exchange(&mut stream, &report).await
+                exchange(&mut stream, &hello, &report, on_answer).await
             } else {
-                let socket = crate::metrics::transport::wireguard_socket()?;
-                let mut stream = TcpSocket::from_std_stream(socket.into())
-                    .connect(ADDRESS)
-                    .await?;
-                exchange(&mut stream, &report).await
+                exchange(&mut connect().await?, &hello, &report, on_answer).await
             }
         })
         .await;
@@ -315,6 +418,29 @@ async fn agent(local: bool, wireguard_unit: Option<String>) {
             }
             Err(error) => eprintln!("K3s Agent worker failed: {error}"),
         }
+    }
+}
+
+/// Starts the update the controller offers, through the Agent's `unit`.
+fn take_offer(answer: Answer, updater: Option<&Updater>, unit: &str) {
+    let Answer::Update {
+        version,
+        sha256,
+        size,
+    } = answer
+    else {
+        return;
+    };
+    match updater {
+        Some(updater) => updater.offer(
+            Announced {
+                version,
+                sha256,
+                size,
+            },
+            unit.to_owned(),
+        ),
+        None => eprintln!("K3s Agent ignored an update to k1ss {version}"),
     }
 }
 
@@ -573,16 +699,34 @@ fn strip_legacy_gateway_labels(address: std::net::Ipv4Addr, nodes: &[super::kube
     }
 }
 
-/// Reads the Agent's `Hello`, records it and answers it. An invalid `Hello`
-/// closes the connection.
+/// What an Agent connection is for once its `Hello` is read.
+#[derive(Debug, PartialEq, Eq)]
+enum Greeting {
+    /// The Hello was answered: the Report and Job exchange follows.
+    Exchange,
+    /// The Agent wants this binary, and nothing else on this connection.
+    Fetch {
+        version: String,
+        architecture: String,
+    },
+}
+
+/// Reads the Agent's `Hello`, records it and answers it, unless it asks for a
+/// binary. An invalid `Hello` closes the connection.
 async fn greet(
     socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
     database: &DatabaseConnection,
     slot: u16,
     releases: &Releases,
-) -> Result<()> {
+) -> Result<Greeting> {
     let hello = read::<Hello>(socket).await?;
     negotiation::validate(&hello)?;
+    if let Some(version) = hello.fetch {
+        return Ok(Greeting::Fetch {
+            version,
+            architecture: hello.architecture,
+        });
+    }
     let controller = crate::version::VERSION;
     let (answer, state) = negotiation::negotiate(&hello, controller, releases);
     let recorded = negotiation::Recorded {
@@ -594,22 +738,79 @@ async fn greet(
     if let Err(error) = negotiation::record(database, slot, &hello, &recorded).await {
         eprintln!("The Agent version could not be recorded: {error}");
     }
-    write(socket, &answer).await
+    write(socket, &answer).await?;
+    Ok(Greeting::Exchange)
 }
 
+/// Answers a fetch with the cached binary of the controller's own version,
+/// `Proceed` when there is none yet, then closes the connection.
+async fn send_binary(
+    socket: &mut (impl AsyncWrite + Unpin),
+    slot: u16,
+    version: &str,
+    architecture: &str,
+    releases: &Releases,
+    fetches: &Fetches,
+) -> Result<()> {
+    ensure!(
+        slot > 1,
+        "The controller's own Agent never fetches a binary"
+    );
+    // Too many fetches at once is not a failure: the Agent asks again.
+    let fetching = fetches.begin(slot);
+    let controller = crate::version::VERSION;
+    let offer = (fetching.is_some() && version == controller)
+        .then(|| releases.release_for(controller, architecture).ok())
+        .flatten();
+    let Some(offer) = offer else {
+        write(socket, &Answer::Proceed).await?;
+        return socket.shutdown().await.map_err(Into::into);
+    };
+    let file = match tokio::fs::File::open(&offer.path).await {
+        Ok(file) => file,
+        Err(error) => {
+            releases.forget(controller, architecture);
+            return Err(error.into());
+        }
+    };
+    if offer.size > crate::release::MAX_RELEASE_BYTES || file.metadata().await?.len() != offer.size
+    {
+        releases.forget(controller, architecture);
+        bail!("The cached binary of k1ss {controller} changed");
+    }
+    write(
+        socket,
+        &Answer::Binary {
+            version: offer.version,
+            sha256: offer.sha256,
+            size: offer.size,
+        },
+    )
+    .await?;
+    let sent = tokio::io::copy(&mut file.take(offer.size), socket).await?;
+    ensure!(
+        sent == offer.size,
+        "The cached binary of k1ss {controller} was cut short"
+    );
+    socket.shutdown().await?;
+    Ok(())
+}
+
+/// One Job exchange: the Hello, its answer, handed to `on_answer` as soon as
+/// it is read, the last Report, then the Job.
 async fn exchange(
     socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    hello: &Hello,
     report: &Option<Report>,
+    on_answer: impl FnOnce(Answer),
 ) -> Result<Option<Job>> {
-    write(socket, &Hello::current()).await?;
-    if let Answer::Update { version, .. } = read(socket).await? {
-        eprintln!("K3s Agent was offered k1ss {version}, which it cannot install yet");
-    }
+    write(socket, hello).await?;
+    on_answer(read(socket).await?);
     write(socket, report).await?;
     read(socket).await
 }
 
-async fn read<T: DeserializeOwned>(socket: &mut (impl AsyncRead + Unpin)) -> Result<T> {
+pub(super) async fn read<T: DeserializeOwned>(socket: &mut (impl AsyncRead + Unpin)) -> Result<T> {
     let size = socket.read_u32().await?;
     ensure!(
         (1..=MAX_MESSAGE).contains(&size),
@@ -620,7 +821,10 @@ async fn read<T: DeserializeOwned>(socket: &mut (impl AsyncRead + Unpin)) -> Res
     Ok(serde_json::from_slice(&payload)?)
 }
 
-async fn write(socket: &mut (impl AsyncWrite + Unpin), value: &impl Serialize) -> Result<()> {
+pub(super) async fn write(
+    socket: &mut (impl AsyncWrite + Unpin),
+    value: &impl Serialize,
+) -> Result<()> {
     let payload = serde_json::to_vec(value)?;
     ensure!(
         payload.len() <= MAX_MESSAGE as usize,
@@ -653,8 +857,13 @@ mod tests {
             write(&mut controller, &None::<Job>).await?;
             anyhow::Ok((hello, report.is_none()))
         });
-        let job = exchange(&mut agent, &None).await?;
+        let mut answer = None;
+        let job = exchange(&mut agent, &Hello::current(), &None, |read| {
+            answer = Some(read)
+        })
+        .await?;
         let (hello, no_report) = controller.await??;
+        assert_eq!(answer, Some(Answer::Proceed));
         assert!(job.is_none());
         assert!(no_report);
         assert_eq!(
@@ -681,8 +890,48 @@ mod tests {
             let _: Option<Report> = read(&mut controller).await?;
             write(&mut controller, &None::<Job>).await
         });
-        assert!(exchange(&mut agent, &None).await?.is_none());
+        let mut answer = None;
+        let job = exchange(&mut agent, &Hello::current(), &None, |read| {
+            answer = Some(read)
+        })
+        .await?;
+        assert!(matches!(answer, Some(Answer::Update { version, .. }) if version == "0.9.0"));
+        assert!(job.is_none());
         controller.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_is_taken_even_when_the_job_cannot_be_read() -> Result<()> {
+        let offer = Answer::Update {
+            version: "0.9.0".to_owned(),
+            sha256: "0".repeat(64),
+            size: 1,
+        };
+        // A Job from a later release, then a controller that closes after
+        // the Report.
+        let later_job = serde_json::json!({"cluster": "not a job", "unknown": true});
+        for job in [Some(later_job), None] {
+            let (mut agent, mut controller) = tokio::io::duplex(4096);
+            let sent = serde_json::to_value(&offer)?;
+            let controller = tokio::spawn(async move {
+                let _: Hello = read(&mut controller).await?;
+                write(&mut controller, &sent).await?;
+                let _: Option<Report> = read(&mut controller).await?;
+                if let Some(job) = job {
+                    write(&mut controller, &job).await?;
+                }
+                anyhow::Ok(())
+            });
+            let mut answer = None;
+            let result = exchange(&mut agent, &Hello::current(), &None, |read| {
+                answer = Some(read)
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(answer.as_ref(), Some(&offer));
+            controller.await??;
+        }
         Ok(())
     }
 
@@ -697,7 +946,8 @@ mod tests {
             &serde_json::json!({"version": "0.0.1", "architecture": "aarch64", "later": true}),
         )
         .await?;
-        greet(&mut controller, &database, 2, &Releases::unavailable()).await?;
+        let greeting = greet(&mut controller, &database, 2, &Releases::unavailable()).await?;
+        assert_eq!(greeting, Greeting::Exchange);
         let answer = timeout(Duration::from_secs(5), read::<Answer>(&mut agent)).await??;
         assert_eq!(answer, Answer::Proceed);
 
@@ -734,6 +984,205 @@ mod tests {
         drop(controller);
         assert!(read::<Answer>(&mut agent).await.is_err());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_hello_is_neither_answered_nor_recorded() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = crate::database::open(&directory.path().join("k1ss.db")).await?;
+        negotiation::testing::seed_machine(&database, 2, "Auberge de Marnegrise").await?;
+        let (mut agent, mut controller) = tokio::io::duplex(4096);
+        write(
+            &mut agent,
+            &serde_json::json!({"version": "0.0.1", "architecture": "x86_64", "fetch": "0.2.0"}),
+        )
+        .await?;
+        let greeting = greet(&mut controller, &database, 2, &Releases::unavailable()).await?;
+        assert_eq!(
+            greeting,
+            Greeting::Fetch {
+                version: "0.2.0".to_owned(),
+                architecture: "x86_64".to_owned(),
+            }
+        );
+        let machine = negotiation::testing::machine(&database, "Auberge de Marnegrise").await?;
+        assert!(machine.agent_version.is_none());
+        Ok(())
+    }
+
+    fn cached_release(path: PathBuf, bytes: &[u8]) -> Releases {
+        let offer = negotiation::Offer {
+            version: crate::version::VERSION.to_owned(),
+            sha256: "a".repeat(64),
+            size: bytes.len() as u64,
+            path,
+        };
+        Releases::with(move |version, architecture| {
+            (version == crate::version::VERSION && architecture == "x86_64")
+                .then(|| offer.clone())
+                .ok_or_else(|| "missing".to_owned())
+        })
+    }
+
+    #[tokio::test]
+    async fn fetch_streams_the_cached_binary_then_closes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("k1ss");
+        let bytes = b"cached binary".as_slice();
+        std::fs::write(&path, bytes)?;
+        let releases = cached_release(path, bytes);
+        let fetches = Fetches::default();
+        let (mut agent, mut controller) = tokio::io::duplex(4096);
+        let version = crate::version::VERSION;
+        send_binary(&mut controller, 2, version, "x86_64", &releases, &fetches).await?;
+        drop(controller);
+        assert_eq!(
+            read::<Answer>(&mut agent).await?,
+            Answer::Binary {
+                version: version.to_owned(),
+                sha256: "a".repeat(64),
+                size: bytes.len() as u64,
+            }
+        );
+        let mut received = Vec::new();
+        agent.read_to_end(&mut received).await?;
+        assert_eq!(received, bytes);
+        assert!(fetches.0.lock().unwrap().is_empty());
+
+        // Another version or architecture has no binary: Proceed, nothing else.
+        for (version, architecture) in [("0.0.1", "x86_64"), (version, "aarch64")] {
+            let (mut agent, mut controller) = tokio::io::duplex(4096);
+            send_binary(
+                &mut controller,
+                2,
+                version,
+                architecture,
+                &releases,
+                &fetches,
+            )
+            .await?;
+            drop(controller);
+            assert_eq!(read::<Answer>(&mut agent).await?, Answer::Proceed);
+            assert_eq!(agent.read(&mut [0; 1]).await?, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_beyond_the_limit_is_put_off_without_a_failure() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("k1ss");
+        let bytes = b"cached binary".as_slice();
+        std::fs::write(&path, bytes)?;
+        let releases = cached_release(path, bytes);
+        let fetches = Fetches::default();
+        let _running = (2..2 + MAX_FETCHES as u16)
+            .map(|slot| fetches.begin(slot))
+            .collect::<Option<Vec<_>>>()
+            .unwrap();
+        let (mut agent, mut controller) = tokio::io::duplex(4096);
+        let version = crate::version::VERSION;
+        send_binary(&mut controller, 9, version, "x86_64", &releases, &fetches).await?;
+        drop(controller);
+        let answer = read::<Answer>(&mut agent).await?;
+        assert_eq!(answer, Answer::Proceed);
+
+        // The Agent stages nothing and records no failure.
+        let staging = tempfile::tempdir()?;
+        let announced = Announced {
+            version: "9.9.9".to_owned(),
+            sha256: "a".repeat(64),
+            size: bytes.len() as u64,
+        };
+        let received = update::receive(&mut agent, answer, &announced, staging.path()).await?;
+        assert!(received.is_none());
+        assert_eq!(std::fs::read_dir(staging.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_of_a_changed_cached_binary_forgets_it() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("k1ss");
+        std::fs::write(&path, b"cached binary")?;
+        let offer = negotiation::Offer {
+            version: crate::version::VERSION.to_owned(),
+            sha256: "a".repeat(64),
+            size: 4,
+            path: path.clone(),
+        };
+        let forgotten = Arc::new(Mutex::new(Vec::new()));
+        let recorded = forgotten.clone();
+        let releases = Releases::forgetting(
+            move |_, _| Ok(offer.clone()),
+            move |version, architecture| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((version.to_owned(), architecture.to_owned()))
+            },
+        );
+        let version = crate::version::VERSION;
+        for _ in 0..2 {
+            let (mut agent, mut controller) = tokio::io::duplex(4096);
+            let sent = send_binary(
+                &mut controller,
+                2,
+                version,
+                "x86_64",
+                &releases,
+                &Fetches::default(),
+            )
+            .await;
+            assert!(sent.is_err());
+            drop(controller);
+            // Nothing is announced for a binary that is not the offered one.
+            assert!(read::<Answer>(&mut agent).await.is_err());
+            std::fs::remove_file(&path).ok();
+        }
+        let expected = (version.to_owned(), "x86_64".to_owned());
+        assert_eq!(*forgotten.lock().unwrap(), [expected.clone(), expected]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetches_are_bounded_per_machine_and_in_all() -> Result<()> {
+        let fetches = Fetches::default();
+        let first = fetches.begin(2);
+        assert!(first.is_some());
+        assert!(fetches.begin(2).is_none());
+        let others = (3..3 + MAX_FETCHES as u16 - 1)
+            .map(|slot| fetches.begin(slot))
+            .collect::<Option<Vec<_>>>();
+        assert!(others.is_some());
+        assert!(fetches.begin(100).is_none());
+        drop(first);
+        assert!(fetches.begin(2).is_some());
+
+        // The controller's own Agent never fetches.
+        let (_agent, mut controller) = tokio::io::duplex(4096);
+        let releases = Releases::unavailable();
+        let version = crate::version::VERSION;
+        assert!(
+            send_binary(
+                &mut controller,
+                1,
+                version,
+                "x86_64",
+                &releases,
+                &Fetches::default()
+            )
+            .await
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cluster_transport_uses_a_privileged_port() {
+        // Only root, or k1ss with CAP_NET_BIND_SERVICE, can bind it.
+        assert!(ADDRESS.port() < 1024);
+        assert_ne!(ADDRESS.port(), crate::tls::RELAY.port());
     }
 
     #[test]

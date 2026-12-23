@@ -9,3 +9,4 @@ pub(crate) mod reservation;
 pub(crate) mod retirement;
 pub(crate) mod state;
 pub(crate) mod transport;
+pub(crate) mod update;

@@ -38,7 +38,7 @@ const LISTEN_BACKLOG: i32 = 1024;
 /// controller's TLS connections through to it when the controller machine is
 /// a public entry. Bound by address only, without `SO_BINDTODEVICE`, so that
 /// pods on the controller machine reach it through the host's local route.
-/// Port 5479 already serves the cluster Agents on the same address. Every
+/// Port 937 already serves the cluster Agents on the same address. Every
 /// relayed connection starts with a PROXY protocol v2 header from a trusted
 /// peer ([`crate::proxy_protocol`]), the public port never reads one.
 pub(crate) const RELAY: SocketAddr = SocketAddr::new(

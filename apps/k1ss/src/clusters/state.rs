@@ -156,6 +156,15 @@ pub(super) struct Report {
 pub(super) struct Hello {
     pub(super) version: String,
     pub(super) architecture: String,
+    /// Opens a connection that only fetches the binary of this version: the
+    /// controller answers [`Answer::Binary`] and its bytes, or `Proceed` when
+    /// it has no such binary, then closes the connection. No Job follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) fetch: Option<String>,
+    /// The last update the Agent could not complete, sent until it tries that
+    /// version again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) failure: Option<Failure>,
 }
 
 impl Hello {
@@ -163,19 +172,39 @@ impl Hello {
         Self {
             version: crate::version::VERSION.to_owned(),
             architecture: crate::version::architecture().to_owned(),
+            fetch: None,
+            failure: None,
         }
     }
+}
+
+/// An update an Agent could not complete, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Failure {
+    pub(super) version: String,
+    pub(super) reason: String,
 }
 
 /// The controller's reply to a `Hello`: go on with the Job exchange, or
 /// replace the binary with the given release first. It follows the same
 /// stability rule as `Hello`: no `deny_unknown_fields`, the existing tags and
-/// fields never change, and any field added later must be optional.
+/// fields never change, and any field added later must be optional. A variant
+/// added later is only ever sent to an Agent whose `Hello` asked for it, so
+/// that an older Agent never reads a tag it does not know.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "answer", rename_all = "snake_case")]
 pub(super) enum Answer {
     Proceed,
     Update {
+        version: String,
+        sha256: String,
+        size: u64,
+    },
+    /// Only in reply to a `Hello` with `fetch`: exactly `size` raw bytes of
+    /// the binary follow this message, outside the message framing, then the
+    /// controller closes the connection. `size` is at most
+    /// [`crate::release::MAX_RELEASE_BYTES`].
+    Binary {
         version: String,
         sha256: String,
         size: u64,
