@@ -14,6 +14,7 @@ import type { FleetNode, FleetSite } from "../schemas";
 import { ConfirmAction } from "./confirm-action";
 import { EditNode } from "./edit-node";
 import { NodeNetworkMenu } from "./node-network-menu";
+import { NodeVersion } from "./node-version";
 
 function PublicAddress({ address }: { address: FleetNode["publicIpv4"] }) {
   if (!address) return null;
@@ -29,10 +30,12 @@ export function NodesTable({
   nodes,
   sites,
   canManage,
+  controllerVersion,
 }: {
   nodes: FleetNode[];
   sites: FleetSite[];
   canManage: boolean;
+  controllerVersion: string;
 }) {
   return (
     <div className="min-w-0 rounded-xl border">
@@ -43,6 +46,7 @@ export function NodesTable({
             <TableHead>Site</TableHead>
             <TableHead>Private IP</TableHead>
             <TableHead>Public IP</TableHead>
+            <TableHead>Version</TableHead>
             <TableHead>Roles</TableHead>
             {canManage && <TableHead className="text-end">Actions</TableHead>}
           </TableRow>
@@ -51,7 +55,7 @@ export function NodesTable({
           {nodes.length === 0 && (
             <TableRow>
               <TableCell
-                colSpan={canManage ? 6 : 5}
+                colSpan={canManage ? 7 : 6}
                 className="text-muted-foreground py-8 text-center"
               >
                 No machines enrolled yet.
@@ -77,6 +81,9 @@ export function NodesTable({
                     <span className="text-muted-foreground text-xs">-</span>
                   )}
                 </div>
+              </TableCell>
+              <TableCell>
+                <NodeVersion node={node} controllerVersion={controllerVersion} />
               </TableCell>
               <TableCell>
                 <div className="flex flex-wrap gap-1">

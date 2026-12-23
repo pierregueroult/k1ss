@@ -53,7 +53,12 @@ export function FleetOverview() {
                 <EnrollmentDialog sites={data.sites} />
               )}
             </div>
-            <NodesTable nodes={data.nodes} sites={data.sites} canManage={canManage} />
+            <NodesTable
+              nodes={data.nodes}
+              sites={data.sites}
+              canManage={canManage}
+              controllerVersion={data.controllerVersion}
+            />
           </section>
           <SitesList sites={data.sites} nodes={data.nodes} canManage={canManage} />
         </div>

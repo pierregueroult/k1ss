@@ -3,10 +3,6 @@ pub(crate) const VERSION: &str = match option_env!("K1SS_BUILD_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by the update flow, not wired yet")
-)]
 pub(crate) fn architecture() -> &'static str {
     std::env::consts::ARCH
 }

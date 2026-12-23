@@ -43,6 +43,8 @@ Sessions returned by `GET /api/auth/list-sessions` carry `ipAddress`, the client
 
 ### Fleet node routes
 
+`GET /api/fleet` returns `controllerVersion`, the version the controller runs, and for each node `version` and `architecture` as its agent last announced them (`null` until it does) and `updateState`: `null` when unknown, `{"state": "upToDate"}`, `{"state": "updating"}`, or `{"state": "noRelease", "reason": "..."}` and `{"state": "failed", "reason": "..."}` when the machine stays on another version. A reason recorded while the controller ran another version is dropped (`null`).
+
 | Method and suffix under `/api/fleet/nodes/{id}` | Purpose                                                                                          |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `PATCH /public-addresses`                       | Replace both public address overrides. `null` clears one. Non-public addresses are rejected      |

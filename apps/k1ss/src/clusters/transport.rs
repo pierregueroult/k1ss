@@ -18,8 +18,10 @@ use tokio::{
 
 use super::{
     access::Broker,
-    distribution, node, reservation,
-    state::{self, Job, Report},
+    distribution,
+    negotiation::{self, Releases},
+    node, reservation,
+    state::{self, Answer, Hello, Job, Report},
 };
 use crate::{
     applications::observability, builds::builder::Builders, exposure::system::Applies,
@@ -60,14 +62,21 @@ pub(crate) fn listeners() -> Result<(TcpListener, UnixListener)> {
     Ok((tcp, unix))
 }
 
+/// What the controller side of the transport hands to every connection.
+#[derive(Clone)]
+pub(crate) struct Services {
+    pub(crate) broker: Broker,
+    pub(crate) observations: observability::Broker,
+    pub(crate) builders: Builders,
+    pub(crate) exposures: Applies,
+    pub(crate) releases: Releases,
+}
+
 pub(crate) async fn controller(
     tcp: TcpListener,
     unix: UnixListener,
     database: DatabaseConnection,
-    broker: Broker,
-    observations: observability::Broker,
-    builders: Builders,
-    exposures: Applies,
+    services: Services,
 ) {
     let mut connections = JoinSet::new();
     loop {
@@ -79,7 +88,7 @@ pub(crate) async fn controller(
                         let IpAddr::V4(address) = source.ip() else { continue };
                         let Some(slot) = state::address_slot(address).filter(|slot| *slot > 1) else { continue };
                         let database = database.clone();
-                        connections.spawn(serve(socket, database, slot, broker.clone(), observations.clone(), builders.clone(), exposures.clone()));
+                        connections.spawn(serve(socket, database, slot, services.clone()));
                     }
                     Err(error) => {
                         eprintln!("Cluster listener failed: {error}");
@@ -90,7 +99,7 @@ pub(crate) async fn controller(
             accepted = unix.accept(), if connections.len() < MAX_CONNECTIONS => {
                 match accepted {
                     Ok((socket, _)) if socket.peer_cred().is_ok_and(|credentials| credentials.uid() == 0) => {
-                        connections.spawn(serve(socket, database.clone(), 1, broker.clone(), observations.clone(), builders.clone(), exposures.clone()));
+                        connections.spawn(serve(socket, database.clone(), 1, services.clone()));
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -107,12 +116,22 @@ async fn serve(
     mut socket: impl AsyncRead + AsyncWrite + Unpin,
     database: DatabaseConnection,
     slot: u16,
-    broker: Broker,
-    observations: observability::Broker,
-    builders: Builders,
-    exposures: Applies,
+    services: Services,
 ) {
+    let Services {
+        broker,
+        observations,
+        builders,
+        exposures,
+        releases,
+    } = services;
     let _ = timeout(DEADLINE, async {
+        greet(&mut socket, &database, slot, &releases)
+            .await
+            .map_err(|error| {
+                eprintln!("Cluster Agent greeting failed: {error:#}");
+                error
+            })?;
         let mut report = read::<Option<Report>>(&mut socket).await?;
         let observed = report
             .as_mut()
@@ -554,10 +573,38 @@ fn strip_legacy_gateway_labels(address: std::net::Ipv4Addr, nodes: &[super::kube
     }
 }
 
+/// Reads the Agent's `Hello`, records it and answers it. An invalid `Hello`
+/// closes the connection.
+async fn greet(
+    socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    database: &DatabaseConnection,
+    slot: u16,
+    releases: &Releases,
+) -> Result<()> {
+    let hello = read::<Hello>(socket).await?;
+    negotiation::validate(&hello)?;
+    let controller = crate::version::VERSION;
+    let (answer, state) = negotiation::negotiate(&hello, controller, releases);
+    let recorded = negotiation::Recorded {
+        controller: controller.to_owned(),
+        state,
+    };
+    // The version is an observation: a failed write must not keep the Agent
+    // from its Job.
+    if let Err(error) = negotiation::record(database, slot, &hello, &recorded).await {
+        eprintln!("The Agent version could not be recorded: {error}");
+    }
+    write(socket, &answer).await
+}
+
 async fn exchange(
     socket: &mut (impl AsyncRead + AsyncWrite + Unpin),
     report: &Option<Report>,
 ) -> Result<Option<Job>> {
+    write(socket, &Hello::current()).await?;
+    if let Answer::Update { version, .. } = read(socket).await? {
+        eprintln!("K3s Agent was offered k1ss {version}, which it cannot install yet");
+    }
     write(socket, report).await?;
     read(socket).await
 }
@@ -594,6 +641,99 @@ mod tests {
                 "address":"10.77.0.2","server":"10.77.0.1","pod_cidr":"10.42.0.0/16",
                 "service_cidr":"10.43.0.0/16","dedicated":false,"token":null,"installed":true}"#,
         )?)
+    }
+
+    #[tokio::test]
+    async fn hello_is_sent_before_the_job() -> Result<()> {
+        let (mut agent, mut controller) = tokio::io::duplex(4096);
+        let controller = tokio::spawn(async move {
+            let hello: serde_json::Value = read(&mut controller).await?;
+            write(&mut controller, &Answer::Proceed).await?;
+            let report: Option<Report> = read(&mut controller).await?;
+            write(&mut controller, &None::<Job>).await?;
+            anyhow::Ok((hello, report.is_none()))
+        });
+        let job = exchange(&mut agent, &None).await?;
+        let (hello, no_report) = controller.await??;
+        assert!(job.is_none());
+        assert!(no_report);
+        assert_eq!(
+            hello,
+            serde_json::json!({
+                "version": crate::version::VERSION,
+                "architecture": crate::version::architecture(),
+            })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_answer_still_leads_to_the_job() -> Result<()> {
+        let (mut agent, mut controller) = tokio::io::duplex(4096);
+        let controller = tokio::spawn(async move {
+            let _: Hello = read(&mut controller).await?;
+            let offer = Answer::Update {
+                version: "0.9.0".to_owned(),
+                sha256: "0".repeat(64),
+                size: 1,
+            };
+            write(&mut controller, &offer).await?;
+            let _: Option<Report> = read(&mut controller).await?;
+            write(&mut controller, &None::<Job>).await
+        });
+        assert!(exchange(&mut agent, &None).await?.is_none());
+        controller.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_answers_and_records_the_hello() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = crate::database::open(&directory.path().join("k1ss.db")).await?;
+        negotiation::testing::seed_machine(&database, 2, "Hôtel Vaulnaire").await?;
+        let (mut agent, mut controller) = tokio::io::duplex(4096);
+        write(
+            &mut agent,
+            &serde_json::json!({"version": "0.0.1", "architecture": "aarch64", "later": true}),
+        )
+        .await?;
+        greet(&mut controller, &database, 2, &Releases::unavailable()).await?;
+        let answer = timeout(Duration::from_secs(5), read::<Answer>(&mut agent)).await??;
+        assert_eq!(answer, Answer::Proceed);
+
+        let machine = negotiation::testing::machine(&database, "Hôtel Vaulnaire").await?;
+        assert_eq!(machine.agent_version.as_deref(), Some("0.0.1"));
+        assert_eq!(machine.agent_architecture.as_deref(), Some("aarch64"));
+        let recorded: negotiation::Recorded =
+            serde_json::from_str(machine.update_state.as_deref().unwrap_or_default())?;
+        assert_eq!(recorded.controller, crate::version::VERSION);
+        assert_eq!(
+            recorded.state,
+            negotiation::UpdateState::NoRelease {
+                reason: format!("no release of {} is available", crate::version::VERSION),
+            }
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn controller_refuses_an_invalid_hello() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = crate::database::open(&directory.path().join("k1ss.db")).await?;
+        let (mut agent, mut controller) = tokio::io::duplex(4096);
+        write(
+            &mut agent,
+            &serde_json::json!({"version": "0.1.0; rm", "architecture": "x86_64"}),
+        )
+        .await?;
+        assert!(
+            greet(&mut controller, &database, 2, &Releases::unavailable())
+                .await
+                .is_err()
+        );
+        drop(controller);
+        assert!(read::<Answer>(&mut agent).await.is_err());
+        Ok(())
     }
 
     #[test]

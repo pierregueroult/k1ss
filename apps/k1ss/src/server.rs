@@ -176,13 +176,16 @@ pub(crate) async fn run(
                     tcp,
                     unix,
                     database.clone(),
-                    broker,
-                    observations,
-                    builders,
-                    crate::exposure::system::Applies::new(
-                        tls.map(|config| config.domain.as_str()),
-                        exposure,
-                    ),
+                    crate::clusters::transport::Services {
+                        broker,
+                        observations,
+                        builders,
+                        exposures: crate::exposure::system::Applies::new(
+                            tls.map(|config| config.domain.as_str()),
+                            exposure,
+                        ),
+                        releases: crate::clusters::negotiation::Releases::unavailable(),
+                    },
                 )));
             }
             Err(error) => eprintln!("Cluster provisioning is unavailable: {error:#}"),

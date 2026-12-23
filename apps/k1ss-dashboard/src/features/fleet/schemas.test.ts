@@ -13,6 +13,9 @@ const node = {
   publicIpv4: { address: "203.0.113.7", source: "observed" },
   publicIpv6: { address: "2001:db8::7", source: "override" },
   applicationPlacement: "auto",
+  version: "0.1.0",
+  architecture: "x86_64",
+  updateState: { state: "upToDate" },
   roles: ["gateway"],
   revoked: false,
 };
@@ -22,6 +25,19 @@ describe("nodesSchema", () => {
     const [parsed] = nodesSchema.parse([node]);
     expect(parsed?.publicIpv4?.source).toBe("observed");
     expect(parsed?.publicIpv6?.source).toBe("override");
+  });
+
+  it("parses a machine that never reported its version", () => {
+    const [parsed] = nodesSchema.parse([
+      { ...node, version: null, architecture: null, updateState: null },
+    ]);
+    expect(parsed?.version).toBeNull();
+  });
+
+  it("requires the reason of a version gap", () => {
+    expect(nodesSchema.safeParse([{ ...node, updateState: { state: "noRelease" } }]).success).toBe(
+      false,
+    );
   });
 
   it("rejects an unknown placement value", () => {

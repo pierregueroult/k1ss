@@ -16,6 +16,8 @@ The **Public entry** switch, in the **Network** menu of a node, assigns or remov
 
 ## Agent versions
 
-The controller and every agent must run the same k1ss release. Upgrade the controller and all agents together, and do not leave machines on a previous release.
+The controller and every agent must run the same k1ss release. Each agent announces its k1ss version and architecture at the start of every connection to the controller, about every 5 seconds, and the **Version** column shows them. A machine that has not connected since it was enrolled, or runs a release that does not announce its version, shows _Unknown_.
+
+When a machine's version differs from the controller's, in either direction, the column adds a _Controller runs `<version>`_ badge and the reason the machine has not moved to that version yet. _No release of `<version>` is available_ means the controller found no published release of its own version for the machine's architecture, as with a local build or the lab: the agent keeps working with its own version meanwhile. The reason is kept only while the controller runs the version it was found under: after the controller changes version, a machine shows the badge without a reason until it connects again, or is up to date if it already runs the new version. A revoked machine shows its last version without a badge. Until agents update themselves, upgrade the controller and all agents together.
 
 Open **Operations → Observability** for Fleet Monitoring. Agents collect physical CPU, memory, disk, temperature, network, WireGuard, uptime, load, and system information. The controller persists samples for history and the dashboard renders charts. Sensor availability depends on the machine. Kubernetes workload consumption is shown separately.

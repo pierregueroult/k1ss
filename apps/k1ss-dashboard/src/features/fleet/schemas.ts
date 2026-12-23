@@ -7,6 +7,14 @@ export const publicAddressSchema = z
 export const placementSchema = z.enum(["auto", "allow"]);
 export const fleetSchema = z.object({ name: z.string() });
 export const siteSchema = z.object({ id: z.uuid(), name: z.string() });
+export const updateStateSchema = z
+  .discriminatedUnion("state", [
+    z.object({ state: z.literal("upToDate") }),
+    z.object({ state: z.literal("updating") }),
+    z.object({ state: z.literal("noRelease"), reason: z.string() }),
+    z.object({ state: z.literal("failed"), reason: z.string() }),
+  ])
+  .nullable();
 
 export const nodesSchema = z.array(
   z.object({
@@ -19,6 +27,9 @@ export const nodesSchema = z.array(
     publicIpv4: publicAddressSchema,
     publicIpv6: publicAddressSchema,
     applicationPlacement: placementSchema,
+    version: z.string().nullable(),
+    architecture: z.string().nullable(),
+    updateState: updateStateSchema,
     roles: z.array(nodeRoleSchema),
     revoked: z.boolean(),
   }),
@@ -29,6 +40,7 @@ export const inventorySchema = z.object({
   sites: z.array(siteSchema),
   nodes: nodesSchema,
   enrollmentAvailable: z.boolean(),
+  controllerVersion: z.string(),
 });
 
 export const nameInputSchema = z.object({
