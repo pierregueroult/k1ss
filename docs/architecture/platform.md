@@ -32,6 +32,10 @@ The controller machine also runs the private image registry, `k1ss-registry.serv
 
 Each K3s cluster gets a rootless BuildKit Deployment in its `k1ss-system` namespace, reconciled by the cluster's server agent. The controller runs a pinned `buildctl` against it over mutual TLS for each build, then deploys the pushed image by digest. [Git repositories and builds](../guides/repositories.md) describes the placement rules, limits, variables, secrets and the isolation trade-offs.
 
+### First install settings
+
+`sudo k1ss configure [--domain <domain>] [--acme-contact mailto:<address>] [--staging]` writes the first install settings in `/etc/k1ss/config.toml`, creating it with the defaults when it does not exist yet, so it can run before the first `sudo k1ss start`. `--domain` sets `[server.tls] domain` and is required while the file has no `[server.tls]` table. `--acme-contact` sets `acme_contact` in both `[server.tls]` and `[exposure]`. `--staging` points the `acme_directory` of both tables at Let's Encrypt staging; running the command again without it removes that value, which restores production, and any other directory is left alone. Other keys keep their values, but comments and key order are lost. The result is validated like at startup and written atomically with mode `0600`; on error the file is not changed. The command requires root and restarts nothing: apply the change with `sudo k1ss restart`, or `sudo k1ss start` on a first install.
+
 ### Controller HTTPS
 
 Add a `[server.tls]` table to let the controller obtain and renew its own certificate through ACME TLS-ALPN-01. The domain must resolve to the controller and be reachable on the TLS port from the ACME server.

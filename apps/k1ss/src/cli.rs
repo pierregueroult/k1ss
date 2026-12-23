@@ -10,6 +10,22 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     Start,
+    /// Set the first install settings of the controller. Comments and key order
+    /// of /etc/k1ss/config.toml are not kept.
+    Configure {
+        #[arg(long, help = "Public domain the controller serves over HTTPS")]
+        domain: Option<String>,
+        #[arg(
+            long,
+            help = "Contact of the ACME accounts, such as mailto:ops@example.com"
+        )]
+        acme_contact: Option<String>,
+        #[arg(
+            long,
+            help = "Use the Let's Encrypt staging directory; run again without it to go back to production"
+        )]
+        staging: bool,
+    },
     InitOwner {
         #[arg(long)]
         name: String,
