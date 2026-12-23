@@ -19,3 +19,11 @@ export const issuedTokenSchema = tokenSchema.extend({
   token: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
 });
 export type Token = z.infer<typeof tokenSchema>;
+/** A component the server proposes for a Dockerfile of a branch; nothing is saved. */
+export const proposalSchema = z.object({
+  name: z.string(),
+  context: z.string(),
+  dockerfile: z.string(),
+  port: z.number().int().min(1).max(65535).nullable(),
+});
+export type Proposal = z.infer<typeof proposalSchema>;

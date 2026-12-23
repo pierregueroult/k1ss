@@ -1,26 +1,40 @@
 import { Button } from "@k1ss/components/button";
 import { Input } from "@k1ss/components/input";
 
-import type { Component, Network } from "../schemas";
+import { POSTGRES_PORT, type Component, type Connection, type Network } from "../schemas";
+import { ConnectionVariables } from "./connection-variables";
 
 type Props = {
   components: Component[];
   network: Network;
+  /** Save errors to show under a connection, by connection ID. */
+  connectionErrors: ReadonlyMap<string, string>;
   onChange: (network: Network) => void;
 };
 
 const selectClass = "bg-background block h-9 w-full rounded-md border px-2";
 
-export function NetworkingFields({ components, network, onChange }: Props) {
+export function NetworkingFields({ components, network, connectionErrors, onChange }: Props) {
+  const databaseOf = (componentId: string) =>
+    components.find(({ id, postgres }) => id === componentId && postgres);
+
   function changeEndpoint(endpoint: Network["endpoints"][number]) {
+    const previous = network.endpoints.find(({ id }) => id === endpoint.id);
+    const moved = previous?.componentId !== endpoint.componentId;
+    // A database listens on TCP 5432 only.
+    const next = databaseOf(endpoint.componentId)
+      ? { ...endpoint, port: POSTGRES_PORT, protocol: "tcp" as const }
+      : endpoint;
     onChange({
-      endpoints: network.endpoints.map((current) =>
-        current.id === endpoint.id ? endpoint : current,
-      ),
-      connections: network.connections.filter(
-        (connection) =>
-          connection.endpointId !== endpoint.id || connection.sourceId !== endpoint.componentId,
-      ),
+      endpoints: network.endpoints.map((current) => (current.id === next.id ? next : current)),
+      connections: network.connections
+        .filter(
+          (connection) =>
+            connection.endpointId !== next.id || connection.sourceId !== next.componentId,
+        )
+        .map((connection) =>
+          moved && connection.endpointId === next.id ? reset(connection) : connection,
+        ),
     });
   }
 
@@ -31,11 +45,16 @@ export function NetworkingFields({ components, network, onChange }: Props) {
     });
   }
 
-  function changeConnection(connection: Network["connections"][number]) {
+  /** A connection that changes ends starts again from the default variables. */
+  function changeConnection(connection: Connection) {
     onChange({
       ...network,
       connections: network.connections.map((current) =>
-        current.id === connection.id ? connection : current,
+        current.id !== connection.id
+          ? current
+          : current.sourceId !== connection.sourceId || current.endpointId !== connection.endpointId
+            ? reset(connection)
+            : connection,
       ),
     });
   }
@@ -67,70 +86,79 @@ export function NetworkingFields({ components, network, onChange }: Props) {
           Add endpoint
         </Button>
       </div>
-      {network.endpoints.map((endpoint) => (
-        <div
-          key={endpoint.id}
-          className="grid items-end gap-3 rounded-lg border p-4 md:grid-cols-5"
-        >
-          <label className="space-y-1 text-sm">
-            Endpoint name
-            <Input
-              required
-              maxLength={128}
-              value={endpoint.name}
-              onChange={(event) => changeEndpoint({ ...endpoint, name: event.target.value })}
-            />
-          </label>
-          <label className="space-y-1 text-sm">
-            Destination component
-            <select
-              className={selectClass}
-              required
-              value={endpoint.componentId}
-              onChange={(event) => changeEndpoint({ ...endpoint, componentId: event.target.value })}
-            >
-              <option value="">Select a component</option>
-              {components.map((component) => (
-                <option key={component.id} value={component.id}>
-                  {component.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="space-y-1 text-sm">
-            Port
-            <Input
-              required
-              type="number"
-              min={1}
-              max={65535}
-              value={Number.isNaN(endpoint.port) ? "" : String(endpoint.port)}
-              onChange={(event) =>
-                changeEndpoint({ ...endpoint, port: event.target.valueAsNumber })
-              }
-            />
-          </label>
-          <label className="space-y-1 text-sm">
-            Protocol
-            <select
-              className={selectClass}
-              value={endpoint.protocol}
-              onChange={(event) =>
-                changeEndpoint({
-                  ...endpoint,
-                  protocol: event.target.value === "udp" ? "udp" : "tcp",
-                })
-              }
-            >
-              <option value="tcp">TCP</option>
-              <option value="udp">UDP</option>
-            </select>
-          </label>
-          <Button type="button" variant="outline" onClick={() => removeEndpoint(endpoint.id)}>
-            Remove endpoint
-          </Button>
-        </div>
-      ))}
+      {network.endpoints.map((endpoint) => {
+        const database = Boolean(databaseOf(endpoint.componentId));
+        return (
+          <div
+            key={endpoint.id}
+            className="grid items-end gap-3 rounded-lg border p-4 md:grid-cols-5"
+          >
+            <label className="space-y-1 text-sm">
+              Endpoint name
+              <Input
+                required
+                maxLength={128}
+                value={endpoint.name}
+                onChange={(event) => changeEndpoint({ ...endpoint, name: event.target.value })}
+              />
+            </label>
+            <label className="space-y-1 text-sm">
+              Destination component
+              <select
+                className={selectClass}
+                required
+                value={endpoint.componentId}
+                onChange={(event) =>
+                  changeEndpoint({ ...endpoint, componentId: event.target.value })
+                }
+              >
+                <option value="">Select a component</option>
+                {components.map((component) => (
+                  <option key={component.id} value={component.id}>
+                    {component.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="space-y-1 text-sm">
+              Port
+              <Input
+                required
+                type="number"
+                min={1}
+                max={65535}
+                // The server requires TCP 5432 on a database endpoint.
+                disabled={database}
+                aria-readonly={database || undefined}
+                value={Number.isNaN(endpoint.port) ? "" : String(endpoint.port)}
+                onChange={(event) =>
+                  changeEndpoint({ ...endpoint, port: event.target.valueAsNumber })
+                }
+              />
+            </label>
+            <label className="space-y-1 text-sm">
+              Protocol
+              <select
+                className={selectClass}
+                disabled={database}
+                value={endpoint.protocol}
+                onChange={(event) =>
+                  changeEndpoint({
+                    ...endpoint,
+                    protocol: event.target.value === "udp" ? "udp" : "tcp",
+                  })
+                }
+              >
+                <option value="tcp">TCP</option>
+                <option value="udp">UDP</option>
+              </select>
+            </label>
+            <Button type="button" variant="outline" onClick={() => removeEndpoint(endpoint.id)}>
+              Remove endpoint
+            </Button>
+          </div>
+        );
+      })}
       <div className="flex items-center justify-between gap-3">
         <h2 className="font-medium">Allowed connections</h2>
         <Button
@@ -156,6 +184,8 @@ export function NetworkingFields({ components, network, onChange }: Props) {
         const destination = network.endpoints.find(
           ({ id }) => id === connection.endpointId,
         )?.componentId;
+        const database = destination ? databaseOf(destination) : undefined;
+        const source = components.find(({ id }) => id === connection.sourceId);
         return (
           <div
             key={connection.id}
@@ -213,9 +243,22 @@ export function NetworkingFields({ components, network, onChange }: Props) {
             >
               Remove connection
             </Button>
+            {database?.postgres && (
+              <ConnectionVariables
+                connection={connection}
+                postgres={database.postgres}
+                buildable={Boolean(source?.git)}
+                error={connectionErrors.get(connection.id) ?? null}
+                onChange={changeConnection}
+              />
+            )}
           </div>
         );
       })}
     </section>
   );
+}
+
+function reset({ variables: _variables, ...connection }: Connection): Connection {
+  return connection;
 }

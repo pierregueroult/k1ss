@@ -1,3 +1,4 @@
+import { Badge } from "@k1ss/components/badge";
 import { Button } from "@k1ss/components/button";
 import { Input } from "@k1ss/components/input";
 import { useState, type FormEvent } from "react";
@@ -9,11 +10,19 @@ import type { Environment, Secret } from "../schemas";
 type Props = {
   applicationId: string;
   environments: Environment[];
+  /** The password secrets of the PostgreSQL databases: they cannot be rotated. */
+  generated: ReadonlySet<string>;
   secrets: Secret[];
   onChange: () => Promise<void>;
 };
 
-export function ApplicationSecrets({ applicationId, environments, secrets, onChange }: Props) {
+export function ApplicationSecrets({
+  applicationId,
+  environments,
+  generated,
+  secrets,
+  onChange,
+}: Props) {
   const [rotation, setRotation] = useState<Secret | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -55,23 +64,33 @@ export function ApplicationSecrets({ applicationId, environments, secrets, onCha
         <ul className="space-y-1">
           {secrets.map((secret) => (
             <li className="flex flex-wrap items-center justify-between gap-2" key={secret.id}>
-              <span>
-                {secret.name} ·{" "}
-                {environments.find(({ id }) => id === secret.environmentId)?.name ?? "Application"}{" "}
-                · v{secret.version}
+              <span className="flex min-w-0 flex-wrap items-center gap-2">
+                <span className="break-all">
+                  {secret.name} ·{" "}
+                  {environments.find(({ id }) => id === secret.environmentId)?.name ??
+                    "Application"}{" "}
+                  · v{secret.version}
+                </span>
+                {generated.has(secret.id) && <Badge variant="secondary">Generated</Badge>}
               </span>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={() => {
-                  setRotation(secret);
-                  setError(null);
-                }}
-              >
-                Rotate {secret.name}
-              </Button>
+              {generated.has(secret.id) ? (
+                <span className="text-muted-foreground text-xs">
+                  Database password, not rotatable
+                </span>
+              ) : (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => {
+                    setRotation(secret);
+                    setError(null);
+                  }}
+                >
+                  Rotate {secret.name}
+                </Button>
+              )}
             </li>
           ))}
         </ul>

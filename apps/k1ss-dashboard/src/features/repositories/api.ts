@@ -7,6 +7,7 @@ import {
   accessSchema,
   branchSchema,
   issuedTokenSchema,
+  proposalSchema,
   repositorySchema,
   tokenSchema,
 } from "./schemas";
@@ -28,6 +29,27 @@ export const branchesQuery = (sessionId: string, name: string) =>
       }),
     gcTime: 0,
     refetchInterval: 10_000,
+  });
+
+/**
+ * Detects the Dockerfiles at the head of a branch. Run on demand only: the
+ * server allows two detections at once and each one reads the whole tree.
+ */
+export const dockerfilesQuery = (sessionId: string, name: string, branch: string) =>
+  queryOptions({
+    queryKey: ["repositories", sessionId, "dockerfiles", name, branch],
+    queryFn: ({ signal }) =>
+      request(
+        `/repositories/${encodeURIComponent(name)}/dockerfiles?branch=${encodeURIComponent(branch)}`,
+        z.array(proposalSchema),
+        { signal },
+      ),
+    enabled: Boolean(name && branch),
+    gcTime: 0,
+    // Never refetched behind the user's back: "Detect Dockerfiles" refetches.
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+    retry: false,
   });
 
 export const tokensQuery = (sessionId: string) =>

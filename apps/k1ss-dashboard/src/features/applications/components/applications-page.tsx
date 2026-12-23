@@ -27,6 +27,7 @@ import {
   routesQuery,
   secretsQuery,
 } from "../api";
+import { passwordSecretIds } from "../databases";
 import type { Configuration, Revision } from "../schemas";
 import { ApplicationForm } from "./application-form";
 import { ApplicationGraph } from "./application-graph";
@@ -145,13 +146,14 @@ export function ApplicationsPage() {
             <CardTitle>{editing === "new" ? "New application" : "Edit configuration"}</CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
-            <RequestError error={save.error ?? clusters.error ?? domains.error} />
+            <RequestError error={clusters.error ?? domains.error} />
             <ApplicationForm
               revision={editing === "new" ? undefined : editing}
               clusters={clusters.data?.clusters ?? []}
               busy={save.isPending}
               secrets={editing === "new" ? [] : (secrets.data ?? [])}
               domains={domains.data ?? []}
+              error={save.error}
               onSave={save.mutate}
               onCancel={() => edit(null)}
             />
@@ -372,6 +374,7 @@ export function ApplicationsPage() {
                       key={selected.applicationId}
                       applicationId={selected.applicationId}
                       environments={selected.configuration.environments}
+                      generated={passwordSecretIds(selected.configuration)}
                       secrets={secrets.data ?? []}
                       onChange={() => client.invalidateQueries({ queryKey: query.queryKey })}
                     />

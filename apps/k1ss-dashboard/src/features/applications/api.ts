@@ -165,6 +165,14 @@ export const secretsApi = {
     }),
 };
 
+/** A draft refused by the client-side rules, before any request. */
+export class ConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigurationError";
+  }
+}
+
 export const applicationsApi = {
   saveLayout: (id: string, layout: ApplicationLayout) =>
     request(`/applications/${id}/layout`, layoutSchema, {
@@ -205,7 +213,7 @@ export const applicationsApi = {
     const parsed = configurationSchema.safeParse(draft);
     if (!parsed.success)
       return Promise.reject(
-        new Error(parsed.error.issues[0]?.message ?? "Check the configuration."),
+        new ConfigurationError(parsed.error.issues[0]?.message ?? "Check the configuration."),
       );
     const configuration = parsed.data;
     return revision

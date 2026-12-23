@@ -286,3 +286,316 @@ describe("environmentRoutesSchema", () => {
     ).toBe(false);
   });
 });
+
+const DB = "b195aec3-d2e6-4bf8-8c3d-8e9fa0b1c2d3";
+const PG = "c2a6bfd4-e3f7-4c09-9d4e-9fa0b1c2d3e4";
+const DATA = "d3b7c0e5-f408-4d1a-8e5f-a0b1c2d3e4f5";
+const LINK = "e4c8d1f6-0519-4e2b-9f60-b1c2d3e4f5a6";
+
+function withDatabase(
+  connection: Record<string, unknown> = {},
+  environment: Record<string, unknown> = {},
+  postgres: Record<string, unknown> = {},
+  database: Record<string, unknown> = {},
+) {
+  const base = configuration(environment);
+  return {
+    ...base,
+    components: [
+      ...base.components,
+      {
+        id: DB,
+        name: "database",
+        kind: "stateful",
+        image: null,
+        replicas: 1,
+        postgres: { version: 18, database: "marnegrise", user: "marnegrise", ...postgres },
+        ...database,
+      },
+    ],
+    network: {
+      endpoints: [
+        ...base.network.endpoints,
+        { id: PG, name: "database", componentId: DB, port: 5432, protocol: "tcp" },
+      ],
+      connections: [{ id: LINK, sourceId: API, endpointId: PG, ...connection }],
+    },
+    volumes: [
+      {
+        id: DATA,
+        name: "database-data",
+        sizeMib: 1024,
+        mount: { componentId: DB, path: "/var/lib/postgresql/data", readOnly: false },
+      },
+    ],
+  };
+}
+
+function firstIssue(value: unknown) {
+  return configurationSchema.safeParse(value).error?.issues[0]?.message;
+}
+
+describe("postgres components", () => {
+  it("keeps the postgres block and its password secret", () => {
+    const parsed = configurationSchema.parse(withDatabase({}, {}, { passwordSecretId: SECRET }));
+    expect(parsed.components[2]?.postgres).toEqual({
+      version: 18,
+      database: "marnegrise",
+      user: "marnegrise",
+      passwordSecretId: SECRET,
+    });
+  });
+
+  it("accepts versions 15 to 19 only", () => {
+    const at = (version: number) => withDatabase({}, {}, { version });
+    expect(configurationSchema.safeParse(at(15)).success).toBe(true);
+    expect(configurationSchema.safeParse(at(19)).success).toBe(true);
+    expect(firstIssue(at(14))).toBe("PostgreSQL versions 15 to 19 are supported");
+    expect(firstIssue(at(20))).toBe("PostgreSQL versions 15 to 19 are supported");
+  });
+
+  it("refuses a database name that PostgreSQL would quote", () => {
+    expect(firstIssue(withDatabase({}, {}, { database: "1hotel" }))).toBe(
+      "A PostgreSQL database or user name has 1 to 63 lowercase letters, digits or _ and does not start with a digit",
+    );
+  });
+
+  it("needs a writable volume mounted on the data directory", () => {
+    const value = withDatabase();
+    value.volumes = [];
+    expect(firstIssue(value)).toBe(
+      "A PostgreSQL component needs one replica and a writable volume mounted at /var/lib/postgresql/data",
+    );
+  });
+
+  it("needs its endpoint on TCP port 5432", () => {
+    const value = withDatabase();
+    const endpoint = value.network.endpoints[2];
+    if (endpoint) endpoint.port = 5433;
+    expect(firstIssue(value)).toBe("The endpoint of a PostgreSQL component uses TCP port 5432");
+  });
+
+  it("refuses the variables that k1ss sets on the database", () => {
+    expect(
+      firstIssue(
+        withDatabase({}, { variables: [{ componentId: DB, name: "PGDATA", value: "x" }] }),
+      ),
+    ).toBe(
+      "POSTGRES_PASSWORD, POSTGRES_USER, POSTGRES_DB and PGDATA are set by k1ss on a PostgreSQL component",
+    );
+  });
+});
+
+describe("connection variables", () => {
+  const variable = (key: string, name: string, enabled = true, build = false) => ({
+    key,
+    name,
+    enabled,
+    build,
+  });
+
+  it("keeps a connection without overrides free of the variables key", () => {
+    const parsed = configurationSchema.parse(withDatabase());
+    expect(parsed.network.connections[0]).toEqual({ id: LINK, sourceId: API, endpointId: PG });
+  });
+
+  it("keeps the overrides of a connection", () => {
+    const variables = [variable("password", "DB_PASSWORD")];
+    const parsed = configurationSchema.parse(withDatabase({ variables }));
+    expect(parsed.network.connections[0]?.variables).toEqual(variables);
+  });
+
+  it("refuses an unknown key", () => {
+    expect(
+      configurationSchema.safeParse(withDatabase({ variables: [variable("socket", "PGSOCKET")] }))
+        .success,
+    ).toBe(false);
+  });
+
+  it("refuses a key used twice or an invalid name", () => {
+    const message =
+      "Each connection variable needs a key used once and a valid environment variable name";
+    expect(
+      firstIssue(withDatabase({ variables: [variable("host", "A"), variable("host", "B")] })),
+    ).toBe(message);
+    expect(firstIssue(withDatabase({ variables: [variable("host", "1HOST")] }))).toBe(message);
+  });
+
+  it("needs the password variable for DATABASE_URL", () => {
+    expect(
+      firstIssue(withDatabase({ variables: [variable("password", "PGPASSWORD", false)] })),
+    ).toBe("DATABASE_URL needs the password variable of its connection");
+    expect(
+      configurationSchema.safeParse(
+        withDatabase({
+          variables: [
+            variable("password", "PGPASSWORD", false),
+            variable("databaseUrl", "DATABASE_URL", false),
+          ],
+        }),
+      ).success,
+    ).toBe(true);
+  });
+
+  it("needs a Git source on the source component for build variables", () => {
+    const value = withDatabase({ variables: [variable("host", "PGHOST", true, true)] });
+    const connection = value.network.connections[0];
+    if (connection) connection.sourceId = WEB;
+    expect(firstIssue(value)).toBe("Build variables need a Git source");
+  });
+
+  it("refuses variables on a connection to another component", () => {
+    const value = withDatabase({ variables: [variable("host", "PGHOST")] });
+    const connection = value.network.connections[0];
+    if (connection) connection.endpointId = HTTP;
+    expect(firstIssue(value)).toBe(
+      "Connection variables need an endpoint of a PostgreSQL component",
+    );
+  });
+
+  it("refuses a name the source already gets from an environment", () => {
+    expect(
+      firstIssue(
+        withDatabase({}, { variables: [{ componentId: API, name: "PGHOST", value: "x" }] }),
+      ),
+    ).toBe("PGHOST is already defined for api");
+  });
+
+  it("ignores a disabled variable whose name is taken", () => {
+    expect(
+      configurationSchema.safeParse(
+        withDatabase(
+          { variables: [variable("host", "PGHOST", false)] },
+          { variables: [{ componentId: API, name: "PGHOST", value: "x" }] },
+        ),
+      ).success,
+    ).toBe(true);
+  });
+});
+
+describe("fix round 1: pre-lot 4 configurations and database rules", () => {
+  it("round-trips a configuration saved before databases byte for byte", () => {
+    // Keys in the order the server serializes them.
+    const { name, description, components, environments } = configuration({
+      variables: [],
+      secretBindings: [],
+      routes: [],
+    });
+    const old = {
+      name,
+      description,
+      components,
+      environments,
+      network: {
+        endpoints: [{ id: HTTP, name: "http", componentId: WEB, port: 8080, protocol: "tcp" }],
+        connections: [{ id: LINK, sourceId: API, endpointId: HTTP }],
+      },
+      volumes: [],
+    };
+    const serialized = JSON.parse(JSON.stringify(configurationSchema.parse(old)));
+    expect(serialized).toStrictEqual(old);
+    expect(JSON.stringify(configurationSchema.parse(old))).toBe(JSON.stringify(old));
+  });
+
+  it("needs a Stateful database without image", () => {
+    const shape =
+      "A PostgreSQL component is Stateful, without image, Git source or readiness probe";
+    expect(firstIssue(withDatabase({}, {}, {}, { image: "postgres:18" }))).toBe(shape);
+    expect(firstIssue(withDatabase({}, {}, {}, { kind: "service" }))).toBe(shape);
+  });
+
+  it("refuses several replicas, in the component or in an environment", () => {
+    const message =
+      "A PostgreSQL component needs one replica and a writable volume mounted at /var/lib/postgresql/data";
+    expect(firstIssue(withDatabase({}, {}, {}, { replicas: 2 }))).toBe(message);
+    expect(
+      firstIssue(withDatabase({}, { overrides: { [DB]: { image: null, replicas: 3 } } })),
+    ).toBe(
+      "An environment cannot change the image of a PostgreSQL component or give it several replicas",
+    );
+  });
+
+  it("refuses a name injected twice into one source by two connections", () => {
+    const value = withDatabase();
+    const OTHER = "f5d9e207-162a-4f3c-a071-c2d3e4f5a6b7";
+    const OTHER_PG = "06eaf318-273b-4a4d-b182-d3e4f5a6b7c8";
+    const OTHER_DATA = "17fb0429-384c-4b5e-8293-e4f5a6b7c8d9";
+    value.components.push({
+      id: OTHER,
+      name: "archive",
+      kind: "stateful",
+      image: null,
+      replicas: 1,
+      postgres: { version: 18, database: "archive", user: "archive" },
+    });
+    value.network.endpoints.push({
+      id: OTHER_PG,
+      name: "archive",
+      componentId: OTHER,
+      port: 5432,
+      protocol: "tcp",
+    });
+    value.network.connections.push({
+      id: "28005b3a-495d-4c6f-93a4-f5a6b7c8d9e0",
+      sourceId: API,
+      endpointId: OTHER_PG,
+    });
+    value.volumes.push({
+      id: OTHER_DATA,
+      name: "archive-data",
+      sizeMib: 1024,
+      mount: { componentId: OTHER, path: "/var/lib/postgresql/data", readOnly: false },
+    });
+    expect(firstIssue(value)).toBe("DATABASE_URL is already defined for api");
+  });
+
+  it("refuses POSTGRES_* names on a database that connects to another one", () => {
+    const ARCHIVE = "f5d9e207-162a-4f3c-a071-c2d3e4f5a6b7";
+    const ARCHIVE_PG = "06eaf318-273b-4a4d-b182-d3e4f5a6b7c8";
+    const value = withDatabase({
+      sourceId: DB,
+      endpointId: ARCHIVE_PG,
+      variables: [{ key: "user", name: "POSTGRES_USER", enabled: true, build: false }],
+    });
+    value.components.push({
+      id: ARCHIVE,
+      name: "archive",
+      kind: "stateful",
+      image: null,
+      replicas: 1,
+      postgres: { version: 18, database: "archive", user: "archive" },
+    });
+    value.network.endpoints.push({
+      id: ARCHIVE_PG,
+      name: "archive",
+      componentId: ARCHIVE,
+      port: 5432,
+      protocol: "tcp",
+    });
+    value.volumes.push({
+      id: "17fb0429-384c-4b5e-8293-e4f5a6b7c8d9",
+      name: "archive-data",
+      sizeMib: 1024,
+      mount: { componentId: ARCHIVE, path: "/var/lib/postgresql/data", readOnly: false },
+    });
+    expect(firstIssue(value)).toBe("POSTGRES_USER is already defined for database");
+  });
+
+  it("caps a connection at six variables", () => {
+    const keys = ["databaseUrl", "host", "port", "user", "password", "database", "host"];
+    const result = configurationSchema.safeParse(
+      withDatabase({
+        variables: keys.map((key, index) => ({
+          key,
+          name: `NAME_${index}`,
+          enabled: true,
+          build: false,
+        })),
+      }),
+    );
+    expect(result.error?.issues[0]).toMatchObject({
+      code: "too_big",
+      path: ["network", "connections", 0, "variables"],
+    });
+  });
+});

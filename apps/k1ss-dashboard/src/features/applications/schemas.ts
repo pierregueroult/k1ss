@@ -8,6 +8,33 @@ const BINDING = "Each secret binding needs a component, a secret and a unique en
 export const nameSchema = z.string().trim().min(1).max(128);
 const replicasSchema = z.number().int().min(0).max(65535);
 const imageSchema = z.string().regex(/^[a-zA-Z0-9./_:@-]{1,512}$/);
+
+export const POSTGRES_VERSIONS = [15, 16, 17, 18, 19] as const;
+export const POSTGRES_PORT = 5432;
+export const POSTGRES_DATA_PATH = "/var/lib/postgresql/data";
+/** The variables k1ss sets on a database container itself. */
+const POSTGRES_DERIVED = ["POSTGRES_PASSWORD", "POSTGRES_USER", "POSTGRES_DB", "PGDATA"];
+const POSTGRES_IDENTIFIER =
+  "A PostgreSQL database or user name has 1 to 63 lowercase letters, digits or _ and does not start with a digit";
+const postgresIdentifierSchema = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/, POSTGRES_IDENTIFIER);
+
+const postgresSchema = z.object({
+  version: z
+    .number()
+    .int()
+    .min(POSTGRES_VERSIONS[0], "PostgreSQL versions 15 to 19 are supported")
+    .max(
+      POSTGRES_VERSIONS[POSTGRES_VERSIONS.length - 1],
+      "PostgreSQL versions 15 to 19 are supported",
+    ),
+  database: postgresIdentifierSchema,
+  user: postgresIdentifierSchema,
+  // Filled in by the server on the first save, then frozen.
+  passwordSecretId: z.uuid().optional(),
+});
+
+export type Postgres = z.output<typeof postgresSchema>;
+
 const componentSchema = z.object({
   id: z.uuid(),
   name: nameSchema,
@@ -27,6 +54,7 @@ const componentSchema = z.object({
   readiness: z
     .object({ port: z.number().int().min(1).max(65535), path: z.string().startsWith("/") })
     .optional(),
+  postgres: postgresSchema.optional(),
 });
 
 const overrideSchema = z.object({
@@ -34,7 +62,7 @@ const overrideSchema = z.object({
   replicas: replicasSchema.nullable(),
 });
 
-const variableName = /^[A-Za-z_][A-Za-z_0-9]{0,127}$/;
+export const variableName = /^[A-Za-z_][A-Za-z_0-9]{0,127}$/;
 const USAGE = "A variable must be used at build time, at run time or both";
 const ARGUMENT = "Only a secret used at build time can be passed as a build argument";
 
@@ -114,11 +142,62 @@ const endpointSchema = z.object({
   protocol: z.enum(["tcp", "udp"]),
 });
 
+const CONNECTION_VARIABLE =
+  "Each connection variable needs a key used once and a valid environment variable name";
+
+export const connectionKeySchema = z.enum([
+  "databaseUrl",
+  "host",
+  "port",
+  "user",
+  "password",
+  "database",
+]);
+
+export type ConnectionKey = z.output<typeof connectionKeySchema>;
+
+const connectionVariableSchema = z.object({
+  key: connectionKeySchema,
+  name: z.string().regex(variableName, CONNECTION_VARIABLE),
+  enabled: z.boolean(),
+  build: z.boolean(),
+});
+
+export type ConnectionVariable = z.output<typeof connectionVariableSchema>;
+
 const connectionSchema = z.object({
   id: z.uuid(),
   sourceId: z.uuid(),
   endpointId: z.uuid(),
+  // Absent when every variable keeps its default: an untouched connection
+  // serializes exactly as before connection variables existed.
+  variables: z.array(connectionVariableSchema).max(6, CONNECTION_VARIABLE).optional(),
 });
+
+export type Connection = z.output<typeof connectionSchema>;
+
+/** Every connection key with its default name, in the order the server lists them. */
+export const CONNECTION_DEFAULTS: readonly { key: ConnectionKey; name: string }[] = [
+  { key: "databaseUrl", name: "DATABASE_URL" },
+  { key: "host", name: "PGHOST" },
+  { key: "port", name: "PGPORT" },
+  { key: "user", name: "PGUSER" },
+  { key: "password", name: "PGPASSWORD" },
+  { key: "database", name: "PGDATABASE" },
+];
+
+/**
+ * The six variables of a connection to a database: a key without override
+ * keeps its default name, is enabled and is set at run time only.
+ */
+export function connectionSettings(connection: Connection): ConnectionVariable[] {
+  return CONNECTION_DEFAULTS.map(({ key, name }) => {
+    const override = connection.variables?.find((variable) => variable.key === key);
+    return override
+      ? { ...override, build: override.enabled && override.build }
+      : { key, name, enabled: true, build: false };
+  });
+}
 
 const networkSchema = z.object({
   endpoints: z.array(endpointSchema).max(30),
@@ -142,14 +221,19 @@ const volumeSchema = z.object({
 
 export type Volume = z.output<typeof volumeSchema>;
 
-export const configurationSchema = z
-  .object({
-    name: nameSchema,
-    description: z.string().max(2000),
-    components: z.array(componentSchema).max(100),
-    environments: z.array(environmentSchema).max(30),
-    network: networkSchema.default({ endpoints: [], connections: [] }),
-    volumes: z.array(volumeSchema).max(20).default([]),
+const configurationBaseSchema = z.object({
+  name: nameSchema,
+  description: z.string().max(2000),
+  components: z.array(componentSchema).max(100),
+  environments: z.array(environmentSchema).max(30),
+  network: networkSchema.default({ endpoints: [], connections: [] }),
+  volumes: z.array(volumeSchema).max(20).default([]),
+});
+
+export const configurationSchema = configurationBaseSchema
+  .superRefine((configuration, context) => {
+    validateDatabases(configuration, context);
+    validateConnectionVariables(configuration, context);
   })
   .superRefine(({ components, environments, network }, context) => {
     const sources = new Set(components.filter(({ git }) => git).map(({ id }) => id));
@@ -207,6 +291,118 @@ export const configurationSchema = z
       }
     });
   });
+
+type RawConfiguration = z.output<typeof configurationBaseSchema>;
+
+const DATABASE_SHAPE =
+  "A PostgreSQL component is Stateful, without image, Git source or readiness probe";
+const DATABASE_VOLUME =
+  "A PostgreSQL component needs one replica and a writable volume mounted at /var/lib/postgresql/data";
+
+/** Mirrors the server rules on PostgreSQL components (postgres.rs). */
+function validateDatabases(
+  { components, environments, network, volumes }: RawConfiguration,
+  context: z.RefinementCtx,
+) {
+  components.forEach((component, index) => {
+    if (!component.postgres) return;
+    const path = ["components", index, "postgres"];
+    const issue = (message: string) => context.addIssue({ code: "custom", path, message });
+    if (component.kind !== "stateful" || component.image || component.git || component.readiness)
+      issue(DATABASE_SHAPE);
+    if (
+      network.endpoints.some(
+        ({ componentId, port, protocol }) =>
+          componentId === component.id && (port !== POSTGRES_PORT || protocol !== "tcp"),
+      )
+    )
+      issue("The endpoint of a PostgreSQL component uses TCP port 5432");
+    for (const environment of environments) {
+      const override = environment.overrides[component.id];
+      if (override && (override.image || (override.replicas ?? 0) > 1))
+        issue(
+          "An environment cannot change the image of a PostgreSQL component or give it several replicas",
+        );
+      const names = [
+        ...environment.variables.filter(({ componentId }) => componentId === component.id),
+        ...environment.secretBindings
+          .filter(({ componentId }) => componentId === component.id)
+          .map(({ variable }) => ({ name: variable })),
+      ].map(({ name }) => name);
+      if (names.some((name) => POSTGRES_DERIVED.includes(name)))
+        issue(
+          "POSTGRES_PASSWORD, POSTGRES_USER, POSTGRES_DB and PGDATA are set by k1ss on a PostgreSQL component",
+        );
+    }
+    const data = volumes.filter(
+      ({ mount }) =>
+        mount?.componentId === component.id && mount.path === POSTGRES_DATA_PATH && !mount.readOnly,
+    ).length;
+    if (data !== 1 || component.replicas > 1) issue(DATABASE_VOLUME);
+  });
+}
+
+/** Whether `component` already gets `name` from an environment or, as a database, from k1ss. */
+function definedName(configuration: RawConfiguration, componentId: string, name: string) {
+  const database = configuration.components.some(
+    ({ id, postgres }) => id === componentId && postgres,
+  );
+  return (
+    (database && POSTGRES_DERIVED.includes(name)) ||
+    configuration.environments.some(
+      (environment) =>
+        environment.variables.some(
+          (variable) => variable.componentId === componentId && variable.name === name,
+        ) ||
+        environment.secretBindings.some(
+          (binding) => binding.componentId === componentId && binding.variable === name,
+        ),
+    )
+  );
+}
+
+/** Mirrors the server rules on connection variables (connection_variables.rs). */
+function validateConnectionVariables(configuration: RawConfiguration, context: z.RefinementCtx) {
+  const { components, network } = configuration;
+  const databases = new Set(components.filter(({ postgres }) => postgres).map(({ id }) => id));
+  const sources = new Set(components.filter(({ git }) => git).map(({ id }) => id));
+  const owners = new Map(network.endpoints.map(({ id, componentId }) => [id, componentId]));
+  const injected = new Map<string, Set<string>>();
+  network.connections.forEach((connection, index) => {
+    const path = ["network", "connections", index, "variables"];
+    const issue = (message: string) => context.addIssue({ code: "custom", path, message });
+    const owner = owners.get(connection.endpointId);
+    if (!owner || !databases.has(owner)) {
+      if (connection.variables?.length)
+        issue("Connection variables need an endpoint of a PostgreSQL component");
+      return;
+    }
+    const keys = new Set<string>();
+    if (connection.variables?.some(({ key }) => keys.size === keys.add(key).size)) {
+      issue(CONNECTION_VARIABLE);
+      return;
+    }
+    const settings = connectionSettings(connection);
+    const enabled = (key: ConnectionKey) =>
+      settings.some((setting) => setting.key === key && setting.enabled);
+    if (enabled("databaseUrl") && !enabled("password"))
+      issue("DATABASE_URL needs the password variable of its connection");
+    const names = injected.get(connection.sourceId) ?? new Set<string>();
+    injected.set(connection.sourceId, names);
+    for (const setting of settings.filter(({ enabled }) => enabled)) {
+      if (setting.build && !sources.has(connection.sourceId))
+        issue("Build variables need a Git source");
+      if (
+        names.has(setting.name) ||
+        definedName(configuration, connection.sourceId, setting.name)
+      ) {
+        const component = components.find(({ id }) => id === connection.sourceId)?.name ?? "";
+        issue(`${setting.name} is already defined for ${component}`);
+      }
+      names.add(setting.name);
+    }
+  });
+}
 
 export const revisionSchema = z.object({
   applicationId: z.uuid(),
