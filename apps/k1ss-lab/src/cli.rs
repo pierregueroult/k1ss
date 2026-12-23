@@ -67,6 +67,16 @@ pub(crate) enum Commands {
         )]
         keep: bool,
     },
+    #[command(
+        about = "Deploy a monorepo with a PostgreSQL database and check isolation, restarts and data"
+    )]
+    StackTest {
+        #[arg(
+            long,
+            help = "Leave the application running for a manual check in the dashboard"
+        )]
+        keep: bool,
+    },
     #[command(about = "Delete both VMs and their data")]
     Destroy,
 }
