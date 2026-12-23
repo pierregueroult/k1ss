@@ -12,7 +12,9 @@
 
 use std::{
     collections::BTreeSet,
+    io::Write,
     net::Ipv4Addr,
+    process::{Output, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -25,7 +27,8 @@ use uuid::Uuid;
 use super::{
     api::{Api, Rejected},
     demo::{self, Seeded, lab_cluster},
-    port, tls, up,
+    port, tls,
+    up::{self, LAB_OWNER_EMAIL, LAB_OWNER_PASSWORD},
 };
 use crate::{
     lima::{AGENT, CONTROLLER, Lima},
@@ -50,7 +53,6 @@ const CONTROLLER_NODE: &str = "lima-k1ss-lab";
 /// The demo components serve the nginx welcome page on this port.
 const DEMO_PORT: u16 = 8080;
 const PAGE: &str = "Welcome to nginx";
-const RELAY_PORT: u16 = 5480;
 const ISSUER_LIMIT: Duration = Duration::from_secs(300);
 const ROLE_LIMIT: Duration = Duration::from_secs(300);
 const ROUTE_LIMIT: Duration = Duration::from_secs(300);
@@ -58,7 +60,17 @@ const SERVE_LIMIT: Duration = Duration::from_secs(90);
 /// The controller probes the routes when it starts, then every 10 minutes:
 /// the test restarts it, so the first probe comes within this limit.
 const PROBE_LIMIT: Duration = Duration::from_secs(90);
-const CHECKS: usize = 8;
+const CHECKS: usize = 9;
+/// The lab owner's sign-in through the passthrough waits out `Retry-After`
+/// at most this many times.
+const SIGN_IN_WAITS: usize = 2;
+const WRONG_PASSWORD: &str = "k1ss-lab-wrong-password";
+/// Ten failures from one address are allowed, the eleventh is refused.
+const MAX_FAILURES: usize = 11;
+/// After ten failures the address gets one attempt back every 60 seconds.
+const LONGEST_WAIT: u64 = 60;
+const LIMIT_MESSAGE: &str = "Too many failed attempts. Try again in 1 minute.";
+const PLAIN_BASE: &str = "http://127.0.0.1:5477";
 
 /// Runs `kubectl` as the cluster admin from the controller VM.
 const KUBE: &str = r#"set -euo pipefail
@@ -580,13 +592,18 @@ fn checks(lab: &Lab, resources: &mut Resources<'_>) -> Result<()> {
         }
     })?;
 
+    let mut limit = None;
     check(7, "controller domain passed through Traefik", || {
         resources.grant(&lab.controller_node)?;
         let pod = poll("Traefik on the controller VM", ROLE_LIMIT, || {
             traefik_ready(lima, paths, CONTROLLER_NODE)
         })?;
         let relayed = tls::run_shared(lima, paths, |controller| {
-            relay(lima, paths, lab, controller)
+            let relayed = relayed_sign_in(lima, paths, lab, controller)?;
+            // Check 8 needs the Controller to serve HTTPS too; it is reported
+            // after check 7.
+            limit = Some(sign_in_limit(lima, paths, controller));
+            Ok(relayed)
         })?;
         Ok((
             format!("{pod} on {CONTROLLER_NODE}, {relayed}, tls-test checks passed"),
@@ -594,7 +611,12 @@ fn checks(lab: &Lab, resources: &mut Resources<'_>) -> Result<()> {
         ))
     })?;
 
-    check(8, "route removal takes it down", || {
+    check(8, "sign-in limit behind the passthrough", || {
+        let detail = limit.context("the check did not run")??;
+        Ok((detail, ()))
+    })?;
+
+    check(9, "route removal takes it down", || {
         edit_routes(api, demo, |routes| {
             routes.retain(|item| item["id"] != json!(route));
         })?;
@@ -1221,10 +1243,145 @@ printf '%s %s\n' "$(code "$exposed")" "$(code "$hidden")""#,
     ))
 }
 
+/// Signs in to the Controller API at `$2` with the JSON body read from the
+/// standard input; the arguments after `$3` go to curl. `owner` signs in
+/// once and prints the HTTP status and `Retry-After`, then the response
+/// body; after a success it also prints the session list and signs out.
+/// `failures` signs in again while the answer is 401, at most `$3` times,
+/// prints the status and `Retry-After` of each attempt, then the last body.
+const SIGN_IN: &str = r#"action=$1 base=$2 count=$3
+shift 3
+options=("$@")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+: > "$work/cookies"
+cat > "$work/request"
+call() {
+    path=$1
+    shift
+    curl -sS --max-time 10 "${options[@]}" -b "$work/cookies" -c "$work/cookies" \
+        -D "$work/headers" -o "$work/body" -w '%{http_code}' "$@" "$base/api/auth/$path"
+}
+sign_in() {
+    code=$(call sign-in/email -H 'Content-Type: application/json' --data-binary "@$work/request")
+    retry=$(grep -i '^retry-after:' "$work/headers" | tr -dc '0-9')
+    printf '%s %s\n' "$code" "${retry:--}"
+}
+body() {
+    tr -d '\r\n' < "$work/body"
+    printf '\n'
+}
+case $action in
+owner)
+    sign_in
+    body
+    if [ "$code" = 200 ]; then
+        if [ "$(call list-sessions)" != 200 ]; then
+            echo "Listing the sessions failed" >&2
+            exit 1
+        fi
+        body
+        if [ "$(call sign-out -X POST)" != 200 ]; then
+            echo "Signing out failed" >&2
+            exit 1
+        fi
+    fi
+    ;;
+failures)
+    for _ in $(seq "$count"); do
+        sign_in
+        if [ "$code" != 401 ]; then
+            break
+        fi
+    done
+    body
+    ;;
+*)
+    echo "Unknown action $action" >&2
+    exit 1
+    ;;
+esac
+"#;
+
+/// The first line printed by [`SIGN_IN`] for one attempt.
+struct Answer {
+    status: String,
+    retry_after: Option<u64>,
+}
+
+impl Answer {
+    fn parse(line: &str) -> Result<Self> {
+        let (status, retry_after) = line
+            .split_once(' ')
+            .with_context(|| format!("Unexpected sign-in output: {line}"))?;
+        Ok(Self {
+            status: status.to_owned(),
+            retry_after: match retry_after {
+                "-" => None,
+                seconds => Some(seconds.parse().context("Unexpected Retry-After")?),
+            },
+        })
+    }
+}
+
+/// The `message` of an API error body, never the body itself: a successful
+/// sign-in body holds the session token.
+fn message(body: &str) -> String {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|body| body["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "no message".to_owned())
+}
+
+/// Runs [`SIGN_IN`] in `machine` with the sign-in body of `password`.
+fn sign_in(
+    lima: &Lima<'_>,
+    paths: &Paths,
+    machine: &str,
+    action: &str,
+    password: &str,
+    base: &str,
+    options: &[&str],
+) -> Result<String> {
+    let body = json!({"email":LAB_OWNER_EMAIL,"password":password,"rememberMe":false});
+    let count = MAX_FAILURES.to_string();
+    let mut args = vec![action, base, &count];
+    args.extend_from_slice(options);
+    capture_input(
+        lima,
+        paths,
+        machine,
+        SIGN_IN,
+        &args,
+        body.to_string().as_bytes(),
+    )
+}
+
+/// The curl options that reach the Controller domain through `controller`,
+/// the controller VM's public address, as a browser would.
+fn through_passthrough(controller: Ipv4Addr) -> [String; 6] {
+    [
+        "--cacert".to_owned(),
+        format!("{}/issuer-root.pem", tls::PEBBLE_STATE),
+        "--resolve".to_owned(),
+        format!("{}:443:{controller}", tls::DOMAIN),
+        "-H".to_owned(),
+        format!("Origin: https://{}", tls::DOMAIN),
+    ]
+}
+
 /// While the controller serves its certificate: the passthrough route
-/// exists, and a request to the controller's public address arrives on the
-/// relay listener from a pod, which only Traefik's passthrough does.
-fn relay(lima: &Lima<'_>, paths: &Paths, lab: &Lab, controller: Ipv4Addr) -> Result<String> {
+/// exists, and the lab owner signs in from the agent VM through the
+/// controller VM's public address. Traefik passes the connection to the
+/// relay listener with a PROXY header, so the new session records the agent
+/// VM's address; without the passthrough and the header it would be a pod,
+/// WireGuard or loopback address, or the request would fail.
+fn relayed_sign_in(
+    lima: &Lima<'_>,
+    paths: &Paths,
+    lab: &Lab,
+    controller: Ipv4Addr,
+) -> Result<String> {
     let expected = format!("HostSNI(`{}`)", tls::DOMAIN);
     let rule = poll(
         "the passthrough route of the Controller",
@@ -1240,43 +1397,170 @@ fn relay(lima: &Lima<'_>, paths: &Paths, lab: &Lab, controller: Ipv4Addr) -> Res
             Ok(Some(rule))
         },
     )?;
-    let peers = || {
-        capture(
+    let options = through_passthrough(controller);
+    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+    let base = format!("https://{}", tls::DOMAIN);
+    let mut waits = 0;
+    let output = loop {
+        let output = sign_in(
             lima,
             paths,
-            CONTROLLER,
-            r#"ss -Htn state all "( sport = :$1 )" | awk '{ print $NF }' | sort -u"#,
-            &[&RELAY_PORT.to_string()],
-        )
-        .map(|output| {
-            output
-                .lines()
-                .map(str::to_owned)
-                .collect::<BTreeSet<String>>()
-        })
+            AGENT,
+            "owner",
+            LAB_OWNER_PASSWORD,
+            &base,
+            &options,
+        )?;
+        let mut lines = output.lines();
+        let answer = Answer::parse(lines.next().unwrap_or_default())?;
+        match (answer.status.as_str(), answer.retry_after) {
+            ("200", _) => break output,
+            ("429", Some(seconds)) if waits < SIGN_IN_WAITS => {
+                waits += 1;
+                println!(
+                    "The owner's sign-in from the agent VM is limited, retrying in {seconds} s ..."
+                );
+                thread::sleep(Duration::from_secs(seconds + 1));
+            }
+            (status, _) => bail!(
+                "the owner's sign-in through {} answered {status}: {}",
+                lab.controller,
+                message(lines.next().unwrap_or_default())
+            ),
+        }
     };
-    let before = peers()?;
-    let answer = capture(
+    let mut lines = output.lines().skip(1);
+    let recorded = session_address(
+        lines.next().unwrap_or_default(),
+        lines.next().unwrap_or_default(),
+    )?;
+    recorded_by_agent(&recorded, lab.agent)?;
+    Ok(format!(
+        "{rule} passthrough, the owner signed in to https://{} via {} and the session records {recorded}, the agent VM",
+        tls::DOMAIN,
+        lab.controller
+    ))
+}
+
+/// The address recorded for the session of a sign-in body, read from the
+/// session list.
+fn session_address(signed_in: &str, sessions: &str) -> Result<String> {
+    let signed_in: Value = serde_json::from_str(signed_in).context("Invalid sign-in response")?;
+    let id = signed_in["session"]["id"]
+        .as_str()
+        .context("The sign-in response has no session")?;
+    let sessions: Vec<Value> = serde_json::from_str(sessions).context("Invalid session list")?;
+    let session = sessions
+        .iter()
+        .find(|session| session["id"] == id)
+        .context("The new session is not listed")?;
+    Ok(session["ipAddress"]
+        .as_str()
+        .unwrap_or("no address")
+        .to_owned())
+}
+
+/// Fails unless the session records the agent VM's address, and names what
+/// another address means.
+fn recorded_by_agent(recorded: &str, agent: Ipv4Addr) -> Result<()> {
+    if recorded == agent.to_string() {
+        return Ok(());
+    }
+    let reason = match recorded.parse::<Ipv4Addr>() {
+        Ok(address) if address.octets()[0] == 172 => {
+            ": a pod address, the relay used Traefik's address and not the PROXY source"
+        }
+        Ok(address) if address.octets()[..2] == [10, 77] => {
+            ": a WireGuard address, the request did not come from the agent VM"
+        }
+        Ok(address) if address.is_loopback() => {
+            ": loopback, the request did not go through Traefik"
+        }
+        _ => "",
+    };
+    bail!("the session records {recorded}, not the agent VM {agent}{reason}")
+}
+
+/// From the agent VM through the passthrough, wrong passwords are refused
+/// with 429 within the allowed failures, while the owner still signs in from
+/// the controller VM's loopback address.
+fn sign_in_limit(lima: &Lima<'_>, paths: &Paths, controller: Ipv4Addr) -> Result<String> {
+    let options = through_passthrough(controller);
+    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+    let output = sign_in(
         lima,
         paths,
         AGENT,
-        r#"curl -fsS --max-time 10 --cacert "$1/issuer-root.pem" --resolve "$2:443:$3" "https://$2/api/status""#,
-        &[tls::PEBBLE_STATE, tls::DOMAIN, &controller.to_string()],
+        "failures",
+        WRONG_PASSWORD,
+        &format!("https://{}", tls::DOMAIN),
+        &options,
     )?;
-    let after = peers()?;
-    let new = after
-        .difference(&before)
-        .find(|peer| !peer.starts_with(&format!("{CONTROLLER_ADDRESS}:")) && !peer.ends_with(":*"))
-        .with_context(|| {
-            format!(
-                "no new connection reached the relay {CONTROLLER_ADDRESS}:{RELAY_PORT}: the request to {} did not go through Traefik",
-                lab.controller
-            )
-        })?;
+    let limited = limited(&output)?;
+    let local = sign_in(
+        lima,
+        paths,
+        CONTROLLER,
+        "owner",
+        LAB_OWNER_PASSWORD,
+        PLAIN_BASE,
+        &[],
+    )?;
+    let mut lines = local.lines();
+    let answer = Answer::parse(lines.next().unwrap_or_default())?;
+    ensure!(
+        answer.status == "200",
+        "after the limit, the owner's sign-in at {PLAIN_BASE} from the controller VM answered {}: {}",
+        answer.status,
+        message(lines.next().unwrap_or_default())
+    );
     Ok(format!(
-        "{rule} passthrough, https://{}/api/status via {} answered {answer} through the relay from {new}",
-        tls::DOMAIN,
-        lab.controller
+        "{limited}; the owner still signs in at {PLAIN_BASE} from the controller VM"
+    ))
+}
+
+/// Checks the attempts printed by [`SIGN_IN`] `failures`: 401 at least once,
+/// then 429 within [`MAX_FAILURES`] attempts with a `Retry-After` of at most
+/// [`LONGEST_WAIT`] seconds and the limit message.
+fn limited(output: &str) -> Result<String> {
+    let lines: Vec<&str> = output.lines().collect();
+    let (body, attempts) = lines
+        .split_last()
+        .context("The failed sign-ins printed nothing")?;
+    let answers = attempts
+        .iter()
+        .map(|line| Answer::parse(line))
+        .collect::<Result<Vec<_>>>()?;
+    let (last, failures) = answers
+        .split_last()
+        .context("No failed sign-in was attempted")?;
+    ensure!(
+        failures.iter().all(|answer| answer.status == "401"),
+        "a wrong password was not refused with 401 before the limit"
+    );
+    ensure!(
+        last.status == "429",
+        "{} wrong passwords in a row were not limited, the last answered {}: {}",
+        answers.len(),
+        last.status,
+        message(body)
+    );
+    ensure!(
+        !failures.is_empty(),
+        "the first wrong password was already limited"
+    );
+    let seconds = last
+        .retry_after
+        .context("the 429 answer has no Retry-After")?;
+    ensure!(
+        (1..=LONGEST_WAIT).contains(&seconds),
+        "the 429 answer asks to retry after {seconds} s"
+    );
+    let text = message(body);
+    ensure!(text == LIMIT_MESSAGE, "the 429 answer says \"{text}\"");
+    Ok(format!(
+        "{} wrong passwords answered 401, the next 429 with Retry-After {seconds} and \"{text}\"",
+        failures.len()
     ))
 }
 
@@ -1331,6 +1615,41 @@ fn capture(
         .args(args)
         .output()
         .context("Failed to launch limactl")?;
+    stdout(&output)
+}
+
+/// Runs `script` as root in `machine` with `input` on its standard input and
+/// returns its standard output.
+fn capture_input(
+    lima: &Lima<'_>,
+    paths: &Paths,
+    machine: &str,
+    script: &str,
+    args: &[&str],
+    input: &[u8],
+) -> Result<String> {
+    let mut child = lima
+        .shell(machine, &paths.root)
+        .args(["sudo", "-n", "bash", "-ec", script, "k1ss-lab"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to launch limactl")?;
+    let sent = child
+        .stdin
+        .take()
+        .context("Missing Lima input pipe")?
+        .write_all(input);
+    let output = child.wait_with_output()?;
+    sent?;
+    stdout(&output)
+}
+
+/// The standard output of a script that succeeded, or the last line of its
+/// error output.
+fn stdout(output: &Output) -> Result<String> {
     ensure!(
         output.status.success(),
         "{}",
@@ -1471,6 +1790,79 @@ mod tests {
         assert!(!within_domain(
             &json!({"hostname":"www.not-hotel-vaulnaire.k1ss.test"})
         ));
+    }
+
+    const LIMITED: &str = r#"{"message":"Too many failed attempts. Try again in 1 minute."}"#;
+
+    #[test]
+    fn the_limit_needs_401s_then_a_429_with_its_wait_and_message() -> Result<()> {
+        let tenth = format!("{}429 60\n{LIMITED}", "401 -\n".repeat(10));
+        assert_eq!(
+            limited(&tenth)?,
+            format!(
+                "10 wrong passwords answered 401, the next 429 with Retry-After 60 and \"{LIMIT_MESSAGE}\""
+            )
+        );
+        limited(&format!("401 -\n429 1\n{LIMITED}"))?;
+
+        let unlimited = format!(
+            "{}{{\"message\":\"Invalid credentials or expired session\"}}",
+            "401 -\n".repeat(MAX_FAILURES)
+        );
+        let missing = limited(&unlimited).unwrap_err().to_string();
+        assert!(missing.contains("were not limited"), "{missing}");
+        for refused in [
+            format!("429 30\n{LIMITED}"),
+            format!("401 -\n429 -\n{LIMITED}"),
+            format!("401 -\n429 0\n{LIMITED}"),
+            format!("401 -\n429 61\n{LIMITED}"),
+            "401 -\n429 30\n{\"message\":\"Invalid credentials or expired session\"}".to_owned(),
+            format!("401 -\n403 -\n429 30\n{LIMITED}"),
+            "401 -\n429 30".to_owned(),
+        ] {
+            assert!(limited(&refused).is_err(), "{refused}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_session_of_the_sign_in_must_record_the_agent_vm() -> Result<()> {
+        let signed_in = r#"{"user":{"id":"u1"},"session":{"id":"s2","token":"s2"}}"#;
+        let sessions =
+            r#"[{"id":"s1","ipAddress":"127.0.0.1"},{"id":"s2","ipAddress":"192.168.104.3"}]"#;
+        let recorded = session_address(signed_in, sessions)?;
+        assert_eq!(recorded, "192.168.104.3");
+        let agent = Ipv4Addr::new(192, 168, 104, 3);
+        recorded_by_agent(&recorded, agent)?;
+
+        for (recorded, reason) in [
+            ("172.16.0.53", "pod address"),
+            ("10.77.0.1", "WireGuard"),
+            ("127.0.0.1", "loopback"),
+            ("192.168.104.1", "not the agent VM"),
+            ("no address", "not the agent VM"),
+        ] {
+            let error = recorded_by_agent(recorded, agent).unwrap_err().to_string();
+            assert!(error.contains(reason), "{recorded}: {error}");
+        }
+        assert!(
+            session_address(signed_in, r#"[{"id":"s1","ipAddress":"192.168.104.3"}]"#).is_err()
+        );
+        assert_eq!(
+            session_address(signed_in, r#"[{"id":"s2","ipAddress":null}]"#)?,
+            "no address"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn errors_show_the_api_message_and_never_the_body() {
+        assert_eq!(message(LIMITED), LIMIT_MESSAGE);
+        assert_eq!(
+            message(r#"{"user":{"id":"u1"},"session":{"token":"secret"}}"#),
+            "no message"
+        );
+        assert_eq!(message("<html>"), "no message");
     }
 
     #[test]
