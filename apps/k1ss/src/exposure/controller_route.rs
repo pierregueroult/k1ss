@@ -11,6 +11,16 @@
 //! Traefik picks the EndpointSlice port by the Service port name and skips
 //! endpoints whose `ready` condition is not `true`
 //! (<https://github.com/traefik/traefik/blob/v3.7.19/pkg/provider/kubernetes/crd/kubernetes_tcp.go>).
+//!
+//! The relay needs the real client address, which a passed-through TLS
+//! connection does not carry: the route's `ServersTransportTCP` makes Traefik
+//! open each backend connection with a PROXY protocol v2 header
+//! (<https://doc.traefik.io/traefik/v3.7/reference/routing-configuration/kubernetes/crd/tcp/serverstransporttcp/>).
+//! The service names the transport by `serversTransport`, looked up in the
+//! service's namespace
+//! (<https://doc.traefik.io/traefik/v3.7/reference/routing-configuration/kubernetes/crd/tcp/ingressroutetcp/>),
+//! rather than by the service-level `proxyProtocol`, deprecated since v3.5.2
+//! (<https://doc.traefik.io/traefik/v3.6/migrate/v3/>).
 
 use std::net::Ipv4Addr;
 
@@ -22,8 +32,9 @@ use crate::clusters::kubernetes;
 pub(crate) const NAME: &str = "k1ss-controller";
 const PORT_NAME: &str = "https";
 
-/// The Namespace, Service, EndpointSlice and IngressRouteTCP that send TLS
-/// connections for `domain` on the `websecure` entry point to the relay.
+/// The Namespace, Service, EndpointSlice, ServersTransportTCP and
+/// IngressRouteTCP that send TLS connections for `domain` on the `websecure`
+/// entry point to the relay, each behind a PROXY protocol v2 header.
 pub(crate) fn manifests(domain: &str) -> Vec<Value> {
     let relay = crate::tls::RELAY;
     let namespace = kubernetes::SYSTEM_NAMESPACE;
@@ -63,13 +74,19 @@ pub(crate) fn manifests(domain: &str) -> Vec<Value> {
         }),
         json!({
             "apiVersion": "traefik.io/v1alpha1",
+            "kind": "ServersTransportTCP",
+            "metadata": {"name": NAME, "namespace": namespace},
+            "spec": {"proxyProtocol": {"version": 2}}
+        }),
+        json!({
+            "apiVersion": "traefik.io/v1alpha1",
             "kind": "IngressRouteTCP",
             "metadata": {"name": NAME, "namespace": namespace},
             "spec": {
                 "entryPoints": ["websecure"],
                 "routes": [{
                     "match": format!("HostSNI(`{domain}`)"),
-                    "services": [{"name": NAME, "port": 443}]
+                    "services": [{"name": NAME, "port": 443, "serversTransport": NAME}]
                 }],
                 "tls": {"passthrough": true}
             }
@@ -86,9 +103,10 @@ pub(crate) fn listed(items: &[Value]) -> bool {
 
 /// Runs on the server Agent: deletes the passthrough objects, once the
 /// controller has no HTTPS domain or is not a member of the cluster. The
-/// Namespace stays, it also holds the builder. The route is deleted on its
-/// own: a cluster where the Traefik CRDs are not installed has no route to
-/// delete, and any other failure is returned so that the apply is retried.
+/// Namespace stays, it also holds the builder. The route and its transport
+/// are deleted on their own: a cluster where the Traefik CRDs are not
+/// installed has neither to delete, and any other failure is returned so
+/// that the apply is retried.
 pub(crate) fn remove(address: Ipv4Addr) -> Result<()> {
     delete(
         address,
@@ -97,7 +115,13 @@ pub(crate) fn remove(address: Ipv4Addr) -> Result<()> {
             &format!("endpointslice.discovery.k8s.io/{NAME}"),
         ],
     )?;
-    match delete(address, &[&format!("ingressroutetcp.traefik.io/{NAME}")]) {
+    match delete(
+        address,
+        &[
+            &format!("ingressroutetcp.traefik.io/{NAME}"),
+            &format!("serverstransporttcp.traefik.io/{NAME}"),
+        ],
+    ) {
         Err(Delete::Failed(stderr)) if crd_absent(&stderr) => Ok(()),
         result => result.map_err(anyhow::Error::from),
     }
@@ -158,7 +182,7 @@ mod tests {
     #[test]
     fn route_passes_the_controller_domain_through_to_the_relay() {
         let items = manifests("dash.example.com");
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         assert_eq!(items[0], kubernetes::system_namespace());
 
         let route = find(&items, "IngressRouteTCP");
@@ -173,7 +197,11 @@ mod tests {
                 "entryPoints": ["websecure"],
                 "routes": [{
                     "match": "HostSNI(`dash.example.com`)",
-                    "services": [{"name": "k1ss-controller", "port": 443}]
+                    "services": [{
+                        "name": "k1ss-controller",
+                        "port": 443,
+                        "serversTransport": "k1ss-controller"
+                    }]
                 }],
                 "tls": {"passthrough": true}
             })
@@ -206,7 +234,36 @@ mod tests {
         );
 
         assert!(listed(&items));
-        assert!(!listed(&items[..3]));
+        assert!(!listed(&items[..4]));
+    }
+
+    #[test]
+    fn the_route_sends_a_proxy_protocol_header_to_the_relay() {
+        let items = manifests("dash.example.com");
+        let position = |kind: &str| {
+            items
+                .iter()
+                .position(|item| item["kind"] == kind)
+                .unwrap_or_else(|| panic!("{kind} is rendered"))
+        };
+        assert!(position("ServersTransportTCP") < position("IngressRouteTCP"));
+
+        let transport = find(&items, "ServersTransportTCP");
+        assert_eq!(
+            transport,
+            &json!({
+                "apiVersion": "traefik.io/v1alpha1",
+                "kind": "ServersTransportTCP",
+                "metadata": {"name": "k1ss-controller", "namespace": "k1ss-system"},
+                "spec": {"proxyProtocol": {"version": 2}}
+            })
+        );
+        assert_eq!(transport["spec"]["proxyProtocol"]["version"], 2);
+        let route = find(&items, "IngressRouteTCP");
+        assert_eq!(
+            route["spec"]["routes"][0]["services"][0]["serversTransport"],
+            "k1ss-controller"
+        );
     }
 
     #[test]

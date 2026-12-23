@@ -235,10 +235,10 @@ impl Cluster for Kubectl {
 
 /// Applies the hashed HelmChartConfig last, once everything else took: a
 /// live hash then proves the whole list is applied. An apply of the
-/// IngressRouteTCP fails until K3s has installed the Traefik CRDs, and is
-/// sent again a minute later instead of being skipped for good. Server-side
-/// apply never deletes what left the list, so a route that is no longer
-/// listed is deleted before the hash is written.
+/// IngressRouteTCP and its ServersTransportTCP fails until K3s has installed
+/// the Traefik CRDs, and is sent again a minute later instead of being
+/// skipped for good. Server-side apply never deletes what left the list, so
+/// a route that is no longer listed is deleted before the hash is written.
 fn apply(cluster: &mut impl Cluster, manifests: &[Value]) -> Result<()> {
     let Some((head, rest)) = manifests.split_first() else {
         return Ok(());
@@ -505,7 +505,7 @@ mod tests {
         assert_eq!(
             cluster.calls,
             [
-                "apply Namespace,HelmChart,Namespace,Service,EndpointSlice,IngressRouteTCP",
+                "apply Namespace,HelmChart,Namespace,Service,EndpointSlice,ServersTransportTCP,IngressRouteTCP",
                 head
             ],
             "a listed route is applied, never removed"

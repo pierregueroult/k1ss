@@ -357,26 +357,27 @@ async fn serve(
             }
             connection = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                 let (stream, peer) = connection.map_err(ServerError::Accept)?;
-                let service = ClientService::new(&routers.plain, peer.ip());
+                let service = ClientService::new(&routers.plain, peer.ip().to_canonical());
                 let connection = http.serve_connection(TokioIo::new(stream), service);
                 let connection = graceful.watch(connection);
                 connections.spawn(async move {
                     let _ = connection.await;
                 });
             }
-            (handshake, peer) = async {
+            handshake = async {
                 match &secure {
                     Some(secure) => secure.accept().await,
                     None => std::future::pending().await,
                 }
             }, if secure_connections.len() < MAX_SECURE_CONNECTIONS => {
-                // Until the relay reads the PROXY protocol header, a relayed
-                // connection carries the address of the relaying proxy.
-                let service = ClientService::new(&routers.secure, peer.ip());
+                let router = routers.secure.clone();
                 let http = http.clone();
                 let watcher = graceful.watcher();
                 secure_connections.spawn(async move {
-                    if let Some(stream) = handshake.complete().await {
+                    // The client is the TCP peer on the public port and the
+                    // PROXY protocol source on the relay.
+                    if let Some((stream, client)) = handshake.complete().await {
+                        let service = ClientService::new(&router, client);
                         let connection = http.serve_connection(TokioIo::new(stream), service);
                         let _ = watcher.watch(connection).await;
                     }
