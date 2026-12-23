@@ -44,7 +44,7 @@ struct Version {
 
 async fn version() -> Json<Version> {
     Json(Version {
-        version: env!("CARGO_PKG_VERSION"),
+        version: crate::version::VERSION,
     })
 }
 

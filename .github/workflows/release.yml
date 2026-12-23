@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+    branches:
+      - "**"
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/install.sh"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and check the archives without publishing a release
+        type: boolean
+        default: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the tag matches the workspace version
+        id: version
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml)
+          if [[ -z "$version" ]]; then
+            echo "::error::No version found in [workspace.package] of Cargo.toml"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version of Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun run --filter k1ss-dashboard build
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Build the release binary
+        env:
+          K1SS_BUILD_VERSION: ${{ needs.check.outputs.version }}
+        run: cargo build --release --locked -p k1ss
+      - name: Check the required glibc version
+        run: |
+          highest=$(objdump -T target/release/k1ss | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1 || true)
+          echo "Highest glibc symbol version: $highest"
+          if [[ -z "$highest" || "$(printf '%s\n' "$highest" GLIBC_2.35 | sort -V | tail -n 1)" != GLIBC_2.35 ]]; then
+            echo "::error::The binary must not require more than GLIBC_2.35"
+            exit 1
+          fi
+      - name: Run the binary on Debian 12
+        run: |
+          output=$(docker run --rm -v "$PWD/target/release:/k:ro" debian:12 /k/k1ss --version)
+          echo "$output"
+          [[ "$output" == "k1ss $VERSION" ]]
+      - name: Package the binary
+        run: |
+          [[ "$(uname -m)" == "$ARCH" ]]
+          tar -C target/release -czf "k1ss-$VERSION-$ARCH-linux.tar.gz" k1ss
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: k1ss-${{ matrix.arch }}
+          path: k1ss-${{ needs.check.outputs.version }}-${{ matrix.arch }}-linux.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [check, build]
+    if: github.ref_type == 'tag' && !inputs.dry_run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: k1ss-*
+          path: dist
+          merge-multiple: true
+      - name: Compute the checksums
+        working-directory: dist
+        run: |
+          sha256sum "k1ss-$VERSION-x86_64-linux.tar.gz" "k1ss-$VERSION-aarch64-linux.tar.gz" > SHA256SUMS
+      - name: Attest the build provenance of the archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            "${prerelease[@]}" \
+            --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            "dist/k1ss-$VERSION-x86_64-linux.tar.gz" \
+            "dist/k1ss-$VERSION-aarch64-linux.tar.gz" \
+            dist/SHA256SUMS \
+            scripts/install.sh
