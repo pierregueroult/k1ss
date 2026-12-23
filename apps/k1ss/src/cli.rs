@@ -39,6 +39,11 @@ pub enum Commands {
         command: AgentCommand,
     },
     Stop,
+    /// Restart the k1ss service, installing this binary and its units first.
+    ///
+    /// `sudo k1ss update` of earlier releases runs `<new binary> restart` to
+    /// install a release: keep its name, its lack of flags and its meaning.
+    #[command(long_about = None)]
     Restart,
     /// Replace the controller's binary with a published release, or put the
     /// previous one back. The agents then move to its version on their own.
@@ -112,6 +117,10 @@ pub enum AgentCommand {
         state_dir: std::path::PathBuf,
     },
     /// Install this binary as the Agent's and restart the Agent's unit.
+    ///
+    /// The Agent of earlier releases runs `<new binary> agent install --unit
+    /// <unit>` to install the binary the controller sent: keep its name, its
+    /// flags and their meaning.
     #[command(hide = true)]
     Install {
         #[arg(long)]

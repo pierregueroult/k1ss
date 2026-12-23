@@ -40,6 +40,9 @@ const BINARY: &str = "/usr/local/libexec/k1ss/k1ss";
 const PREVIOUS: &str = "/usr/local/libexec/k1ss/k1ss.previous";
 const UPDATE_DIRECTORY: &str = "/var/lib/k1ss-update";
 const RELEASES: &str = "/var/lib/k1ss/releases";
+/// Where `k1ss update` keeps the SHA256SUMS of the releases it verified, which
+/// the Controller then checks the releases it hands to the Agent against.
+const VERIFIED_SUMS: &str = "/etc/k1ss/releases";
 /// Appended to the lab build's version to name the fake release.
 const SUFFIX: &str = "lab.1";
 const MAX_RELEASE_BYTES: &str = "134217728";
@@ -75,6 +78,11 @@ struct Before {
     agent_update_directory: bool,
     /// The entries of the release cache, `None` when it did not exist.
     releases: Option<Vec<String>>,
+    /// The entries of [`VERIFIED_SUMS`] on the Controller VM, `None` when it
+    /// did not exist, as in the state an older run saved, which never
+    /// created it.
+    #[serde(default)]
+    verified_sums: Option<Vec<String>>,
     /// `sha256sum` of the k1ss units of each VM.
     units: String,
     agent_units: String,
@@ -212,6 +220,7 @@ fn exercise(
     ensure_installed(lima, paths, CONTROLLER, &release)?;
     timed("Agent update", || follow(&release))?;
     ensure_installed(lima, paths, AGENT, &release)?;
+    ensure_vetted_sums_used(lima, paths, &release)?;
     check_applications(lima, paths, demo, &pods)?;
 
     timed("Controller rollback", || {
@@ -250,8 +259,8 @@ fn as_root(
 /// What the lab holds now, which must be the lab build on both machines,
 /// up to date, with no `[update]` of its own.
 fn read_before(lima: &Lima<'_>, paths: &Paths, api: &Api) -> Result<Before> {
-    let facts = r#"binary=$1 previous=$2 updates=$3 releases=$4
-shift 4
+    let facts = r#"binary=$1 previous=$2 updates=$3 releases=$4 sums=$5
+shift 5
 sha256sum "$binary" | cut -d ' ' -f 1
 "$binary" --version | sed 's/^k1ss //'
 uname -m
@@ -262,15 +271,16 @@ sha256sum /etc/systemd/system/k1ss*.service | tr '\n' ';'
 echo
 systemctl is-active "$@" | tr '\n' ' '
 systemctl list-units --all --plain --no-legend 'k1ss-update-*' | wc -l
+if test -d "$sums"; then ls -A "$sums" | tr '\n' ' '; echo; else echo absent; fi
 "#;
     let agent_unit = network::agent_unit(lima, paths)?;
     let read = |machine, services: &[&str]| -> Result<Vec<String>> {
-        let mut arguments = vec![BINARY, PREVIOUS, UPDATE_DIRECTORY, RELEASES];
+        let mut arguments = vec![BINARY, PREVIOUS, UPDATE_DIRECTORY, RELEASES, VERIFIED_SUMS];
         arguments.extend_from_slice(services);
         let facts = as_root(lima, paths, machine, facts, &arguments)?;
         let lines: Vec<String> = facts.lines().map(str::to_owned).collect();
         ensure!(
-            lines.len() == 8,
+            lines.len() == 9,
             "Unexpected answer while reading the state of {machine}: {facts}"
         );
         Ok(lines)
@@ -316,10 +326,7 @@ systemctl list-units --all --plain --no-legend 'k1ss-update-*' | wc -l
         parsed.get("update").is_none(),
         "The lab configuration has its own [update] table, which update-test would replace"
     );
-    let releases = match controller[5].trim() {
-        "absent" => None,
-        entries => Some(entries.split_whitespace().map(str::to_owned).collect()),
-    };
+    let releases = entries(&controller[5]);
     Ok(Before {
         version,
         binary: controller[0].clone(),
@@ -328,12 +335,21 @@ systemctl list-units --all --plain --no-legend 'k1ss-update-*' | wc -l
         update_directory: controller[4] == "yes",
         agent_update_directory: agent[4] == "yes",
         releases,
+        verified_sums: entries(&controller[8]),
         units: controller[6].clone(),
         agent_units: agent[6].clone(),
         services: controller[7].clone(),
         agent_services: agent[7].clone(),
         config,
     })
+}
+
+/// The entries a fact lists, `None` for a directory that is absent.
+fn entries(fact: &str) -> Option<Vec<String>> {
+    match fact.trim() {
+        "absent" => None,
+        entries => Some(entries.split_whitespace().map(str::to_owned).collect()),
+    }
 }
 
 fn agent_machine(fleet: &Fleet) -> Result<&Machine> {
@@ -508,7 +524,8 @@ install -m 0644 ca.pem "$root"
 systemd-run --quiet --unit="$unit" --property=NoNewPrivileges=yes --property=ProtectHome=yes \
     --property=ProtectSystem=strict python3 -I -c "$server" "$release/www" "$release/cert.pem" "$release/key.pem" "$port"
 for attempt in {1..40}; do
-    if curl -fsS --cacert ca.pem -o /dev/null "https://127.0.0.1:$port/v$version/SHA256SUMS" 2> /dev/null; then
+    # A HEAD request, which the GET downloads counted after the update leave out.
+    if curl -fsSI --cacert ca.pem -o /dev/null "https://127.0.0.1:$port/v$version/SHA256SUMS" 2> /dev/null; then
         cat "www/v$version/SHA256SUMS" "www/v$base/SHA256SUMS"
         exit 0
     fi
@@ -553,6 +570,33 @@ fn update(lima: &Lima<'_>, paths: &Paths, arguments: &[&str]) -> Result<()> {
             .args(arguments),
         "update the Controller",
     )
+}
+
+/// Checks that the Controller handed `version` to the Agent checked against
+/// the SHA256SUMS that `k1ss update` kept, which it fetched once: the
+/// service downloads the archive again, never its SHA256SUMS.
+fn ensure_vetted_sums_used(lima: &Lima<'_>, paths: &Paths, version: &str) -> Result<()> {
+    let counts = as_root(
+        lima,
+        paths,
+        CONTROLLER,
+        r#"unit=$1 version=$2 sums=$3 arch=$(uname -m)
+cmp "$sums/$version.SHA256SUMS" "$4/release/www/v$version/SHA256SUMS"
+invocation=$(systemctl show -p InvocationID --value "$unit")
+requests=$(journalctl --no-pager -o cat _SYSTEMD_INVOCATION_ID="$invocation")
+count() { printf '%s\n' "$requests" | grep -cF "GET /v$version/$1 HTTP" || true; }
+echo "$(count SHA256SUMS) $(count "k1ss-$version-$arch-linux.tar.gz")"
+"#,
+        &[SERVER_UNIT, version, VERIFIED_SUMS, STATE],
+    )?;
+    ensure!(
+        counts == "1 2",
+        "Expected 1 download of the SHA256SUMS of {version} and 2 of its archive, by `k1ss update` then the Controller service, got {counts}"
+    );
+    println!(
+        "The Controller checked the release it handed to the Agent against the SHA256SUMS kept by `k1ss update`"
+    );
+    Ok(())
 }
 
 fn ensure_installed(lima: &Lima<'_>, paths: &Paths, machine: &str, version: &str) -> Result<()> {
@@ -706,15 +750,12 @@ fn check_cluster(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
 /// only removes what the test added.
 fn restore(lima: &Lima<'_>, paths: &Paths, before: &Before) -> Result<()> {
     println!("Putting the lab back as it was ...");
-    let kept = before
-        .releases
-        .as_ref()
-        .map_or_else(|| "absent".to_owned(), |entries| entries.join(" "));
+    let kept = listed(&before.releases);
     let mode = as_root(
         lima,
         paths,
         CONTROLLER,
-        r#"state=$1 unit=$2 root=$3 binary=$4 previous=$5 updates=$6 releases=$7 original=$8 had_previous=$9 had_updates=${10} kept=${11}
+        r#"state=$1 unit=$2 root=$3 binary=$4 previous=$5 updates=$6 releases=$7 original=$8 had_previous=$9 had_updates=${10} kept=${11} sums=${12} release=${13} had_sums=${14}
 systemctl stop "$unit" 2> /dev/null || true
 systemctl reset-failed "$unit" 2> /dev/null || true
 rm -f "$root"
@@ -749,6 +790,11 @@ elif test -d "$releases"; then
     done
 fi
 if test "$had_updates" = false; then rm -rf "$updates"; fi
+case " $had_sums " in
+    *" $release.SHA256SUMS "*) ;;
+    *) rm -f "$sums/$release.SHA256SUMS" ;;
+esac
+if test "$had_sums" = absent && test -d "$sums"; then rmdir --ignore-fail-on-non-empty "$sums"; fi
 echo "$mode"
 "#,
         &[
@@ -763,6 +809,9 @@ echo "$mode"
             flag(before.previous.is_some()),
             flag(before.update_directory),
             &kept,
+            VERIFIED_SUMS,
+            &before.release(),
+            &listed(&before.verified_sums),
         ],
     )?;
     let rebuilt = mode == "rebuilt";
@@ -833,7 +882,7 @@ if test -d "$(dirname "$1")"; then rmdir --ignore-fail-on-non-empty "$(dirname "
         )?;
     }
     if rebuilt {
-        check_cleaned(lima, paths)
+        check_cleaned(lima, paths, before)
     } else {
         check_restored(lima, paths, before)
     }
@@ -846,7 +895,7 @@ fn without_update(source: &str) -> Result<Option<String>> {
 }
 
 /// Checks that nothing the test adds is left, for a lab rebuilt since.
-fn check_cleaned(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
+fn check_cleaned(lima: &Lima<'_>, paths: &Paths, before: &Before) -> Result<()> {
     let config: toml_edit::DocumentMut = up::read_config(lima, paths)?
         .parse()
         .context("Invalid Controller TOML")?;
@@ -854,17 +903,34 @@ fn check_cleaned(lima: &Lima<'_>, paths: &Paths) -> Result<()> {
         config.get("update").is_none(),
         "The Controller configuration still has an [update] table"
     );
+    let sums = format!("{}.SHA256SUMS", before.release());
+    let mut added = vec![ROOT.to_owned(), STATE.to_owned()];
+    if !before
+        .verified_sums
+        .as_ref()
+        .is_some_and(|entries| entries.contains(&sums))
+    {
+        added.push(format!("{VERIFIED_SUMS}/{sums}"));
+    }
+    let added: Vec<&str> = added.iter().map(String::as_str).collect();
     let left = as_root(
         lima,
         paths,
         CONTROLLER,
         r#"for path in "$@"; do if test -e "$path"; then echo "$path"; fi; done
 systemctl is-active --quiet k1ss-lab-release.service && echo k1ss-lab-release.service || true"#,
-        &[ROOT, STATE],
+        &added,
     )?;
     ensure!(left.is_empty(), "The test left: {left}");
     println!("Removed what the interrupted run added; the lab keeps its new build");
     Ok(())
+}
+
+/// Entries as a restore script reads them, `absent` for no directory.
+fn listed(entries: &Option<Vec<String>>) -> String {
+    entries
+        .as_ref()
+        .map_or_else(|| "absent".to_owned(), |entries| entries.join(" "))
 }
 
 fn present(sum: &str) -> Option<String> {
@@ -924,6 +990,10 @@ fn check_restored(lima: &Lima<'_>, paths: &Paths, before: &Before) -> Result<()>
             ),
             ("Controller configuration", now.config == before.config),
             ("release cache", now.releases == before.releases),
+            (
+                "verified SHA256SUMS",
+                now.verified_sums == before.verified_sums,
+            ),
         ]
         .into_iter()
         .filter(|(_, same)| !same)

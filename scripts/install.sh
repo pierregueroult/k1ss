@@ -6,10 +6,15 @@ export LC_ALL=C
 
 repository=https://github.com/pierregueroult/k1ss
 destination=/usr/local/bin/k1ss
+# The controller service checks the releases it hands to its agents against
+# the SHA256SUMS kept here, rather than against a copy downloaded again.
+sums_dir=/etc/k1ss/releases
+guide=https://github.com/pierregueroult/k1ss/blob/main/docs/getting-started/install.md
 # Largest archive and binary accepted, 128 MiB.
 max_bytes=134217728
 work=
 staged=
+staged_sums=
 
 fail() {
     echo "install.sh: $*" >&2
@@ -18,6 +23,7 @@ fail() {
 
 cleanup() {
     if [ -n "$staged" ]; then rm -f "$staged"; fi
+    if [ -n "$staged_sums" ]; then rm -f "$staged_sums"; fi
     if [ -n "$work" ]; then rm -rf "$work"; fi
 }
 
@@ -93,7 +99,8 @@ main() {
     work=$(mktemp -d)
     cd "$work"
 
-    fetch "$base/v$version/SHA256SUMS" SHA256SUMS || fail "cannot download SHA256SUMS of $version"
+    fetch "$base/v$version/SHA256SUMS" SHA256SUMS --max-filesize 65536 ||
+        fail "cannot download SHA256SUMS of $version"
     awk -v name="$archive" '$0 == $1 "  " name' SHA256SUMS >archive.sum
     [ "$(wc -l <archive.sum)" -eq 1 ] || fail "SHA256SUMS lists no archive for $arch"
     fetch "$base/v$version/$archive" "$archive" --max-filesize "$max_bytes" ||
@@ -114,16 +121,28 @@ main() {
     mv -f "$staged" "$destination"
     staged=
 
+    [ -d "${sums_dir%/*}" ] || mkdir -m 0755 "${sums_dir%/*}"
+    [ -d "$sums_dir" ] || mkdir -m 0755 "$sums_dir"
+    staged_sums=$(mktemp "$sums_dir/.SHA256SUMS.XXXXXX")
+    cp SHA256SUMS "$staged_sums"
+    chmod 0644 "$staged_sums"
+    mv -f "$staged_sums" "$sums_dir/$version.SHA256SUMS"
+    staged_sums=
+
     cat <<NEXT
 k1ss $version is installed in $destination.
 
-On the controller:
-  sudo k1ss configure --domain <domain> --acme-contact mailto:<address>
+On the controller, as the guide explains:
+  sudo k1ss configure --domain <domain> --acme-contact mailto:<address> --staging
+  add the [wireguard] endpoint "<public address>:<port>" to /etc/k1ss/config.toml
+  sudo k1ss start
+  sudo k1ss configure && sudo k1ss restart, once the staging certificate is ready
   sudo k1ss init-owner --name <name> --email <email>
-init-owner also starts the service, or restarts it when it already runs.
 
 On a server joining a controller:
   sudo k1ss agent join --controller <url> --name <name> --hostname <hostname>
+
+Guide: $guide
 NEXT
 }
 

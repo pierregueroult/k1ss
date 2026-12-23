@@ -38,8 +38,9 @@ const DEADLINE: Duration = Duration::from_secs(8);
 const MAX_MESSAGE: u32 = 128 * 1024;
 const MAX_CONNECTIONS: usize = 16;
 /// Binary fetches at once, so that most connection slots stay free for the
-/// Job exchanges, which a fetch can outlast by minutes.
-const MAX_FETCHES: usize = 4;
+/// Job exchanges, which a fetch can outlast by minutes, and so that a slow
+/// uplink is not split between more fetches than it can carry.
+const MAX_FETCHES: usize = 2;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ProvisioningAvailable;
@@ -188,7 +189,7 @@ async fn serve(
     } = greeting
     {
         let sent = timeout_at(
-            started + update::FETCH_DEADLINE,
+            started + update::FETCH_LIMIT,
             send_binary(
                 &mut socket,
                 slot,
@@ -196,6 +197,7 @@ async fn serve(
                 &architecture,
                 &releases,
                 &fetches,
+                update::FETCH_IDLE,
             ),
         )
         .await;
@@ -743,7 +745,8 @@ async fn greet(
 }
 
 /// Answers a fetch with the cached binary of the controller's own version,
-/// `Proceed` when there is none yet, then closes the connection.
+/// `Proceed` when there is none yet, then closes the connection. Gives up
+/// once the Agent took no byte for `idle`.
 async fn send_binary(
     socket: &mut (impl AsyncWrite + Unpin),
     slot: u16,
@@ -751,6 +754,7 @@ async fn send_binary(
     architecture: &str,
     releases: &Releases,
     fetches: &Fetches,
+    idle: Duration,
 ) -> Result<()> {
     ensure!(
         slot > 1,
@@ -787,12 +791,16 @@ async fn send_binary(
         },
     )
     .await?;
-    let sent = tokio::io::copy(&mut file.take(offer.size), socket).await?;
+    let sent = update::copy_idle(&mut file.take(offer.size), socket, idle)
+        .await
+        .context("The Agent stopped taking the binary")?;
     ensure!(
         sent == offer.size,
         "The cached binary of k1ss {controller} was cut short"
     );
-    socket.shutdown().await?;
+    timeout(idle, socket.shutdown())
+        .await
+        .context("The Agent did not take the end of the binary")??;
     Ok(())
 }
 
@@ -1010,6 +1018,8 @@ mod tests {
         Ok(())
     }
 
+    const IDLE: Duration = update::FETCH_IDLE;
+
     fn cached_release(path: PathBuf, bytes: &[u8]) -> Releases {
         let offer = negotiation::Offer {
             version: crate::version::VERSION.to_owned(),
@@ -1034,7 +1044,16 @@ mod tests {
         let fetches = Fetches::default();
         let (mut agent, mut controller) = tokio::io::duplex(4096);
         let version = crate::version::VERSION;
-        send_binary(&mut controller, 2, version, "x86_64", &releases, &fetches).await?;
+        send_binary(
+            &mut controller,
+            2,
+            version,
+            "x86_64",
+            &releases,
+            &fetches,
+            IDLE,
+        )
+        .await?;
         drop(controller);
         assert_eq!(
             read::<Answer>(&mut agent).await?,
@@ -1059,12 +1078,42 @@ mod tests {
                 architecture,
                 &releases,
                 &fetches,
+                IDLE,
             )
             .await?;
             drop(controller);
             assert_eq!(read::<Answer>(&mut agent).await?, Answer::Proceed);
             assert_eq!(agent.read(&mut [0; 1]).await?, 0);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_to_an_agent_that_stopped_reading_gives_up() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("k1ss");
+        let bytes = vec![7; 64 * 1024];
+        std::fs::write(&path, &bytes)?;
+        let releases = cached_release(path, &bytes);
+        let fetches = Fetches::default();
+        // The Agent reads nothing: the binary fills the connection's buffer.
+        let (_agent, mut controller) = tokio::io::duplex(1024);
+        let version = crate::version::VERSION;
+        let sent = send_binary(
+            &mut controller,
+            2,
+            version,
+            "x86_64",
+            &releases,
+            &fetches,
+            Duration::from_millis(200),
+        );
+        let error = timeout(Duration::from_secs(10), sent)
+            .await
+            .expect("the controller gives up on its own")
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("No byte moved"), "{error:#}");
+        assert!(fetches.0.lock().unwrap().is_empty());
         Ok(())
     }
 
@@ -1082,7 +1131,16 @@ mod tests {
             .unwrap();
         let (mut agent, mut controller) = tokio::io::duplex(4096);
         let version = crate::version::VERSION;
-        send_binary(&mut controller, 9, version, "x86_64", &releases, &fetches).await?;
+        send_binary(
+            &mut controller,
+            9,
+            version,
+            "x86_64",
+            &releases,
+            &fetches,
+            IDLE,
+        )
+        .await?;
         drop(controller);
         let answer = read::<Answer>(&mut agent).await?;
         assert_eq!(answer, Answer::Proceed);
@@ -1094,7 +1152,8 @@ mod tests {
             sha256: "a".repeat(64),
             size: bytes.len() as u64,
         };
-        let received = update::receive(&mut agent, answer, &announced, staging.path()).await?;
+        let received =
+            update::receive(&mut agent, answer, &announced, staging.path(), IDLE).await?;
         assert!(received.is_none());
         assert_eq!(std::fs::read_dir(staging.path())?.count(), 0);
         Ok(())
@@ -1132,6 +1191,7 @@ mod tests {
                 "x86_64",
                 &releases,
                 &Fetches::default(),
+                IDLE,
             )
             .await;
             assert!(sent.is_err());
@@ -1170,7 +1230,8 @@ mod tests {
                 version,
                 "x86_64",
                 &releases,
-                &Fetches::default()
+                &Fetches::default(),
+                IDLE,
             )
             .await
             .is_err()

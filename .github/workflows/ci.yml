@@ -105,6 +105,7 @@ jobs:
                 fi
                 grep "checksum verification" /tmp/error
                 test ! -e /usr/local/bin/k1ss
+                test ! -e /etc/k1ss/releases
                 if K1SS_RELEASE_BASE=file:///release sh /scripts/install.sh --version "" 2>/tmp/error; then
                   echo "An empty version was accepted" >&2
                   exit 1
@@ -114,5 +115,9 @@ jobs:
                 K1SS_RELEASE_BASE=file:///release sh /scripts/install.sh --version 0.0.0-test
                 test "$(/usr/local/bin/k1ss --version)" = "k1ss 0.0.0-test"
                 test "$(stat -c %a /usr/local/bin/k1ss)" = 755
+                cmp /etc/k1ss/releases/0.0.0-test.SHA256SUMS /release/v0.0.0-test/SHA256SUMS
+                test "$(stat -c %a /etc/k1ss/releases/0.0.0-test.SHA256SUMS)" = 644
+                test "$(stat -c %a /etc/k1ss/releases)" = 755
+                test "$(ls -A /etc/k1ss/releases)" = 0.0.0-test.SHA256SUMS
               '
           done
