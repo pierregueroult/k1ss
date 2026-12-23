@@ -18,7 +18,7 @@ curl -fsS http://127.0.0.1:5477/api/version
 | `GET /api/status`                        | Controller status, including the `tls` certificate state                                              |
 | `/api/fleet`                             | Inventory, sites, node changes, revocation, and enrollment                                            |
 | `GET /api/monitoring/nodes/{id}/history` | Persisted machine metrics                                                                             |
-| `/api/repositories`                      | Repository list, branches, and access tokens                                                          |
+| `/api/repositories`                      | Repository list, branches, Dockerfile proposals, and access tokens                                    |
 | `/git/{repository}.git`                  | Git discovery and upload/receive pack                                                                 |
 | `/api/clusters`                          | Provisioning, inventory, retries, namespaces, workers, maintenance, deletion and kubeconfig           |
 | `/api/applications`                      | Application configuration, environments, layout, revisions, secrets, builds, releases and deployments |

@@ -13,6 +13,17 @@ The first authorized push creates the bare repository. Subsequent pushes can upd
 
 An application component can select a local repository, branch, build context, and Dockerfile. The controller polls the selected Git reference every 12 seconds and captures the exact commit. Build records track the source commit and execution result. An image override on an environment replaces the build for that component.
 
+`GET /api/repositories/{name}/dockerfiles?branch=<branch>` reads the head of a branch and proposes one component per Dockerfile, for any signed-in user. Nothing is saved: the proposals fill the application form. A Dockerfile is a file named `Dockerfile`, `Dockerfile.<suffix>` or `<prefix>.Dockerfile`, outside `node_modules/`, `vendor/` and `.git/`, whose path uses only letters, digits, `/`, `.`, `_` and `-`. Each proposal has:
+
+| Field        | Rule                                                                                                                                                                                                                                |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`       | `<x>` for `<x>.Dockerfile`, `<folder>-<x>` for `Dockerfile.<x>`, the folder for `Dockerfile` (the repository name stands for the folder at the root), reduced to lowercase letters, digits and `-`; a repeated name gets `-2`, `-3` |
+| `context`    | The Dockerfile folder, or `.` when a `COPY` or `ADD` source is missing from that folder but present at the root (`COPY package.json pnpm-lock.yaml ./` in `apps/web/Dockerfile`, for example)                                       |
+| `dockerfile` | Path from the repository root                                                                                                                                                                                                       |
+| `port`       | First numeric port of the last `EXPOSE` in the last stage (`8080/tcp` gives 8080); `null` when there is none, when it is a variable such as `$PORT`, or when the Dockerfile is over 64 KiB                                          |
+
+Sources copied from a stage or an image (`--from`), wildcards, variables, URLs and here-documents do not move the context. A branch gives at most 32 proposals, shallowest Dockerfiles first, and a branch whose file list is over 16 MiB is refused with 422. An unknown repository or branch returns 404 (`Branch not found` for the branch). At most two detections run at once; a third gets 503.
+
 Each build has an identity: a SHA-256 over the application, the Git source, the commit and the build inputs of the component in that environment. A new commit, a changed build variable, a changed build secret binding or a rotated build secret gives a new identity and queues one build. A change that only touches runtime settings, such as a runtime variable, replicas or resources, keeps the identity and redeploys the image already built.
 
 A ready build is deployed by digest. The image is pushed as `10.77.0.1:5000/k1ss/<application-id>/<component-id>:<first 16 characters of the build ID>`, and the release records `10.77.0.1:5000/k1ss/<application-id>/<component-id>@sha256:<digest>`.

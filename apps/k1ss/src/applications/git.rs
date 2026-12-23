@@ -39,19 +39,7 @@ pub(super) struct Source {
 impl Source {
     pub(super) fn validate(&self) -> Result<(), Error> {
         if !repositories::valid_name(&self.repository)
-            || self.branch.is_empty()
-            || self.branch.len() > 200
-            || self.branch.contains("..")
-            || self.branch.split('/').any(|part| {
-                part.is_empty()
-                    || part.starts_with('.')
-                    || part.ends_with('.')
-                    || part.ends_with(".lock")
-            })
-            || !self
-                .branch
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+            || !repositories::valid_branch(&self.branch)
             || self.context != "." && !relative(&self.context)
             || !relative(&self.dockerfile)
         {
@@ -63,7 +51,7 @@ impl Source {
     }
 }
 
-fn relative(value: &str) -> bool {
+pub(super) fn relative(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 240
         && value

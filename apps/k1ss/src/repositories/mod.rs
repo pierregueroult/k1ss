@@ -1,5 +1,6 @@
 pub(crate) mod protocol;
 pub(crate) mod tokens;
+pub(crate) mod tree;
 
 use std::{
     io::ErrorKind,
@@ -14,6 +15,7 @@ use serde::Serialize;
 use tempfile::TempDir;
 use tokio::{
     fs,
+    io::AsyncReadExt,
     process::Command,
     sync::{Mutex, Semaphore},
     time::timeout,
@@ -24,6 +26,7 @@ pub(crate) struct Store {
     root: Arc<PathBuf>,
     pushes: Arc<Mutex<()>>,
     requests: Arc<Semaphore>,
+    detections: Arc<Semaphore>,
 }
 
 #[derive(Serialize)]
@@ -38,7 +41,14 @@ impl Store {
             root: Arc::new(root),
             pushes: Arc::new(Mutex::new(())),
             requests: Arc::new(Semaphore::new(8)),
+            detections: Arc::new(Semaphore::new(2)),
         }
+    }
+
+    /// A slot for one Dockerfile detection, or `None` while two are running:
+    /// each detection starts up to 66 git processes.
+    pub(crate) fn detection(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.detections.clone().try_acquire_owned().ok()
     }
 
     pub(crate) fn path(&self, name: &str) -> PathBuf {
@@ -110,6 +120,23 @@ pub(crate) fn valid_name(name: &str) -> bool {
         })
 }
 
+/// Whether `branch` is a branch name an application may track: the rules of
+/// `git check-ref-format` for the characters k1ss accepts.
+pub(crate) fn valid_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= 200
+        && !branch.contains("..")
+        && branch.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && !part.ends_with('.')
+                && !part.ends_with(".lock")
+        })
+        && branch
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+}
+
 pub(crate) fn command() -> Command {
     let mut command = Command::new("git");
     command
@@ -130,4 +157,32 @@ pub(crate) async fn git_output(command: &mut Command) -> Result<Vec<u8>> {
         output.status
     );
     Ok(output.stdout)
+}
+
+/// Runs git like [`git_output`] but reads its output while it runs: past
+/// `limit` bytes git is killed and the result is `None`, so at most
+/// `limit + 1` bytes are ever held in memory.
+pub(crate) async fn git_bounded(command: &mut Command, limit: u64) -> Result<Option<Vec<u8>>> {
+    let work = async {
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let stdout = child.stdout.take().context("Git has no output")?;
+        let mut output = Vec::new();
+        stdout
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut output)
+            .await?;
+        if output.len() as u64 > limit {
+            // Git may already have exited; it is reaped either way.
+            let _ = child.start_kill();
+            child.wait().await?;
+            return Ok(None);
+        }
+        let status = child.wait().await?;
+        ensure!(status.success(), "Git command failed ({status})");
+        Ok(Some(output))
+    };
+    timeout(Duration::from_secs(10), work).await?
 }

@@ -1430,3 +1430,92 @@ async fn routes_are_read_by_members_and_reserve_their_hostname() -> Result<()> {
     assert_eq!(loser["message"], "Hostname is already used");
     Ok(())
 }
+
+#[tokio::test]
+async fn dockerfiles_are_proposed_to_signed_in_users() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = owner_database(&directory).await?;
+    let store = crate::repositories::Store::new(directory.path().join("repositories"));
+    let mut large = b"FROM node:22\nEXPOSE 4000\n".to_vec();
+    large.resize(70 * 1024, b'#');
+    crate::repositories::tree::tests::fixture(
+        &store,
+        "vaulnaire",
+        &[
+            ("package.json", b"{}"),
+            ("pnpm-lock.yaml", b""),
+            (
+                "apps/api/Dockerfile",
+                b"FROM rust:1\nCOPY . .\nEXPOSE 8080/tcp\n",
+            ),
+            (
+                "apps/web/Dockerfile",
+                b"FROM node:22\nCOPY package.json pnpm-lock.yaml ./\nEXPOSE 3000\n",
+            ),
+            ("apps/docs/Dockerfile", &large),
+        ],
+    )
+    .await?;
+    let router = http::router(database, store, true);
+    let (cookie, _) = sign_in(&router, "owner@example.test", PASSWORD).await?;
+    let get = async |path: &str, cookie: Option<&str>| {
+        send(&router, Method::GET, path, cookie, None, None).await
+    };
+
+    let (status, _, body) = get(
+        "/api/repositories/vaulnaire/dockerfiles?branch=main",
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!([
+            {"name": "api", "context": "apps/api", "dockerfile": "apps/api/Dockerfile", "port": 8080},
+            {"name": "docs", "context": "apps/docs", "dockerfile": "apps/docs/Dockerfile", "port": null},
+            {"name": "web", "context": ".", "dockerfile": "apps/web/Dockerfile", "port": 3000},
+        ])
+    );
+
+    let (status, _, body) = get(
+        "/api/repositories/vaulnaire/dockerfiles?branch=feature",
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::NOT_FOUND,
+            json!({"message": "Branch not found"})
+        )
+    );
+    let (status, _, body) = get(
+        "/api/repositories/vaulnaire/dockerfiles?branch=..",
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::NOT_FOUND,
+            json!({"message": "Branch not found"})
+        )
+    );
+    let (status, _, body) = get(
+        "/api/repositories/marnegrise/dockerfiles?branch=main",
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::NOT_FOUND,
+            json!({"message": "Repository not found"})
+        )
+    );
+    let (status, _, _) = get("/api/repositories/vaulnaire/dockerfiles", Some(&cookie)).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _, _) = get("/api/repositories/vaulnaire/dockerfiles?branch=main", None).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    Ok(())
+}
