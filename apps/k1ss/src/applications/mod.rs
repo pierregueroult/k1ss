@@ -5,6 +5,7 @@ pub(crate) mod git;
 pub(crate) mod layout;
 mod networking;
 pub(crate) mod observability;
+pub(crate) mod postgres;
 pub(crate) mod routes;
 pub(crate) mod secrets;
 mod volumes;
@@ -115,12 +116,36 @@ pub(crate) async fn save(
     id: Uuid,
     previous: Option<i32>,
     author_id: String,
+    configuration: Configuration,
+    controller_domain: Option<&str>,
+) -> Result<Revision, Error> {
+    save_with_vault(
+        db,
+        std::path::Path::new(crate::path::DATA_DIR),
+        id,
+        previous,
+        author_id,
+        configuration,
+        controller_domain,
+    )
+    .await
+}
+
+/// [`save`], with the directory that holds the application secret key, where
+/// the generated PostgreSQL passwords are encrypted.
+pub(crate) async fn save_with_vault(
+    db: &DatabaseTransaction,
+    vault: &std::path::Path,
+    id: Uuid,
+    previous: Option<i32>,
+    author_id: String,
     mut configuration: Configuration,
     controller_domain: Option<&str>,
 ) -> Result<Revision, Error> {
     configuration.validate()?;
     secrets::validate_scope(db, id, &configuration).await?;
     let now = DateTimeUtc::from(std::time::SystemTime::now());
+    let mut saved = None;
     let number = match previous {
         Some(previous) => {
             let current = application_revision::Entity::find_by_id((id, previous))
@@ -142,6 +167,7 @@ pub(crate) async fn save(
                 }
                 deployment::validate_volume_changes(db, &current.configuration, &configuration)
                     .await?;
+                saved = Some(current.configuration);
             }
             let next = previous
                 .checked_add(1)
@@ -174,6 +200,7 @@ pub(crate) async fn save(
             1
         }
     };
+    postgres::prepare(db, vault, id, saved.as_ref(), &mut configuration).await?;
     sync_environments(db, id, &configuration).await?;
     routes::sync(db, id, &configuration, controller_domain).await?;
     application_revision::ActiveModel {

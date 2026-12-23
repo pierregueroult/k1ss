@@ -197,7 +197,29 @@ fn workload_resource(plan: &Plan, workload: &Workload) -> Value {
     }
     super::storage::mount(plan, workload.id, &mut object["spec"]["template"]);
     super::runtime_secrets::inject(plan, workload.id, &mut object["spec"]["template"]);
+    if let Some(postgres) = &workload.postgres {
+        postgres_settings(postgres, &mut object["spec"]["template"]["spec"]);
+    }
     object
+}
+
+/// Runs the official image as its `postgres` account, which owns the data
+/// directory it creates under the volume, and reports ready once the server
+/// accepts connections. Every other workload keeps the rendering it had.
+fn postgres_settings(postgres: &crate::applications::postgres::PostgresRuntime, pod: &mut Value) {
+    use crate::applications::postgres::UID;
+
+    let context = &mut pod["securityContext"];
+    context["runAsUser"] = json!(UID);
+    context["runAsGroup"] = json!(UID);
+    context["fsGroup"] = json!(UID);
+    // One second, the default, is too tight for a busy node.
+    pod["containers"][0]["readinessProbe"] = json!({
+        "exec":{"command":[
+            "pg_isready", "-U", postgres.user, "-d", postgres.database, "-h", "127.0.0.1"
+        ]},
+        "timeoutSeconds":5
+    });
 }
 
 pub(super) fn owned(address: Ipv4Addr, plan: &Plan, auth: &[&str], object: &Value) -> Result<()> {
@@ -554,6 +576,131 @@ mod tests {
         })));
         Ok(())
     }
+    const PRE_LOT4_PLAN: &str = include_str!("../testdata/pre-lot4-plan.json");
+    /// What the code rendered from `PRE_LOT4_PLAN` with one public route
+    /// before PostgreSQL components existed, captured at 2bc397a.
+    const PRE_LOT4_MANIFESTS: &str = include_str!("../testdata/pre-lot4-manifests.json");
+
+    #[test]
+    fn a_plan_without_postgres_renders_what_it_did_before_lot4() -> anyhow::Result<()> {
+        let plan: Plan = serde_json::from_str(PRE_LOT4_PLAN)?;
+        let serialized = serde_json::to_string(&plan)?;
+        assert_eq!(serialized, PRE_LOT4_PLAN.trim_end());
+        assert!(!serialized.contains("postgres"));
+        let route: crate::applications::routes::ActiveRoute = serde_json::from_value(json!({
+            "route": {"id": "5bde05c7-a0bb-40a1-b1b2-beff7f7ec279",
+                "endpointId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+                "hostname": "reservations.hotel-brumelonde.test", "path": "/"},
+            "port": 8080, "service": "endpoint-a1b2c3d4e5f64a7b8c9d0e1f2a3b4c5d"
+        }))?;
+        let expected: Vec<Value> = serde_json::from_str(PRE_LOT4_MANIFESTS)?;
+        assert_eq!(objects(&plan, &[route]), expected);
+        Ok(())
+    }
+
+    /// A PostgreSQL component `db` with its data volume and its password
+    /// secret, as saved, in environment `environment`.
+    fn postgres_configuration(
+        db: uuid::Uuid,
+        environment: uuid::Uuid,
+        secret: uuid::Uuid,
+    ) -> anyhow::Result<crate::applications::Configuration> {
+        Ok(serde_json::from_value(json!({
+            "name": "Hôtel Vaulnaire", "description": "",
+            "components": [{"id": db, "name": "db", "kind": "stateful", "image": null,
+                "replicas": 1, "postgres": {"version": 17, "database": "vaulnaire",
+                "user": "reservations", "passwordSecretId": secret}}],
+            "environments": [{"id": environment, "name": "Production",
+                "clusterId": uuid::Uuid::new_v4(), "namespace": "vaulnaire", "overrides": {}}],
+            "volumes": [{"id": uuid::Uuid::new_v4(), "name": "data", "sizeMib": 1024,
+                "mount": {"componentId": db, "path": "/var/lib/postgresql/data", "readOnly": false}}]
+        }))?)
+    }
+
+    #[test]
+    fn a_postgres_component_renders_a_restricted_statefulset() -> anyhow::Result<()> {
+        let db = uuid::Uuid::new_v4();
+        let environment = uuid::Uuid::new_v4();
+        let secret = uuid::Uuid::new_v4();
+        let config = postgres_configuration(db, environment, secret)?;
+        let target = &config.environments[0];
+        let bindings = crate::applications::postgres::password_bindings(&config)?
+            .into_iter()
+            .map(|binding| crate::applications::secrets::Resolved {
+                component: binding.component_id,
+                variable: binding.variable,
+                secret: binding.secret_id,
+                version: 1,
+            })
+            .collect::<Vec<_>>();
+        let plan: Plan = serde_json::from_value(json!({
+            "environment": environment, "namespace": "vaulnaire",
+            "workloads": [{"id": db, "kind": "stateful",
+                "image": "docker.io/library/postgres@sha256:0000000000000000000000000000000000000000000000000000000000000003",
+                "replicas": 1, "cpu_millis": null, "memory_mib": null, "readiness": null,
+                "resolved": true,
+                "postgres": {"version": 17, "database": "vaulnaire", "user": "reservations"}}],
+            "volumes": config.volumes,
+            "bindings": bindings,
+            "variables": super::super::plan_variables(&config, target),
+        }))?;
+        let resource = workload_resource(&plan, &plan.workloads[0]);
+        assert_eq!(resource["kind"], "StatefulSet");
+        let pod = &resource["spec"]["template"]["spec"];
+        assert_eq!(
+            pod["securityContext"],
+            json!({"runAsNonRoot": true, "runAsUser": 999, "runAsGroup": 999, "fsGroup": 999,
+                "seccompProfile": {"type": "RuntimeDefault"}})
+        );
+        let container = &pod["containers"][0];
+        assert_eq!(
+            container["readinessProbe"],
+            json!({"exec": {"command": ["pg_isready", "-U", "reservations", "-d", "vaulnaire",
+                "-h", "127.0.0.1"]}, "timeoutSeconds": 5})
+        );
+        assert_eq!(
+            container["volumeMounts"][0]["mountPath"],
+            "/var/lib/postgresql/data"
+        );
+        assert_eq!(
+            container["env"],
+            json!([
+                {"name": "POSTGRES_PASSWORD", "valueFrom": {"secretKeyRef":
+                    {"name": format!("secret-{}", secret.simple()), "key": "value"}}},
+                {"name": "POSTGRES_USER", "value": "reservations"},
+                {"name": "POSTGRES_DB", "value": "vaulnaire"},
+                {"name": "PGDATA", "value": "/var/lib/postgresql/data/pgdata"}
+            ])
+        );
+        // The rendered workload and the stored plan name the secret, never a
+        // value.
+        for text in [
+            serde_json::to_string(&resource)?,
+            serde_json::to_string(&plan)?,
+        ] {
+            assert_eq!(text.matches("POSTGRES_PASSWORD").count(), 1);
+            assert!(!text.contains("\"POSTGRES_PASSWORD\",\"value\""));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_postgres_workload_uses_the_official_image_of_its_version() -> anyhow::Result<()> {
+        let db = uuid::Uuid::new_v4();
+        let environment = uuid::Uuid::new_v4();
+        let config = postgres_configuration(db, environment, uuid::Uuid::new_v4())?;
+        let workload = super::super::workload(
+            &config.components[0],
+            &config.environments[0],
+            &Default::default(),
+        )?;
+        assert_eq!(workload.image, "postgres:17");
+        assert!(workload.kind == Kind::Stateful);
+        assert!(!workload.resolved);
+        assert!(workload.postgres.is_some());
+        Ok(())
+    }
+
     const PRE_LOT2_MANIFESTS: &str = include_str!("../testdata/pre-lot2-manifests.json");
 
     #[test]

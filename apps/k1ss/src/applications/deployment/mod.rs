@@ -119,6 +119,25 @@ fn runtime_variables(environment: &super::configuration::Environment) -> Vec<Var
         .collect()
 }
 
+/// The variables set at run time on each component: those of the environment,
+/// then those derived from PostgreSQL components.
+fn plan_variables(
+    configuration: &Configuration,
+    environment: &super::configuration::Environment,
+) -> Vec<Variable> {
+    let mut variables = runtime_variables(environment);
+    variables.extend(
+        super::postgres::derived_variables(configuration)
+            .into_iter()
+            .map(|(component, name, value)| Variable {
+                component,
+                name: name.to_owned(),
+                value,
+            }),
+    );
+    variables
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Action {
@@ -165,6 +184,9 @@ struct Workload {
     resolved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_commit: Option<String>,
+    /// Absent for every other workload, so that older plans keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    postgres: Option<super::postgres::PostgresRuntime>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -293,55 +315,19 @@ pub(super) async fn enqueue_with_artifacts(
     }
     let workloads = configuration
         .components
-        .into_iter()
-        .map(|component| {
-            let overrides = environment.overrides.get(&component.id);
-            let override_image = overrides.and_then(|override_| override_.image.clone());
-            let artifact = if component.git.is_some() && override_image.is_none() {
-                Some(builds.get(&component.id).ok_or(Error::Conflict(
-                    "The Git image is still waiting for a verified build",
-                ))?)
-            } else {
-                None
-            };
-            let image = match artifact {
-                Some(artifact) => Some(artifact.image.clone())
-                    .filter(|image| registry::built_reference(image).is_some()),
-                None => override_image
-                    .or(component.image)
-                    .filter(|image| registry::reference(image).is_some()),
-            }
-            .ok_or(Error::Invalid("Every component needs a supported image"))?;
-            let replicas = overrides
-                .and_then(|override_| override_.replicas)
-                .unwrap_or(component.replicas);
-            if replicas > 20 {
-                return Err(Error::Invalid(
-                    "OCI deployment supports at most 20 replicas per component",
-                ));
-            }
-            Ok(Workload {
-                id: component.id,
-                kind: component.kind,
-                image,
-                replicas,
-                cpu_millis: component.cpu_millis,
-                memory_mib: component.memory_mib,
-                readiness: component.readiness,
-                resolved: artifact.is_some(),
-                git_commit: artifact.map(|artifact| artifact.commit.clone()),
-            })
-        })
+        .iter()
+        .map(|component| workload(component, environment, builds))
         .collect::<Result<Vec<_>, Error>>()?;
-    let bindings = super::secrets::resolve(db, app, environment).await?;
+    let passwords = super::postgres::password_bindings(&configuration)?;
+    let bindings = super::secrets::resolve(db, app, environment, &passwords).await?;
     let mut plan = Plan {
         environment: target,
         namespace: environment.namespace.clone(),
         workloads,
+        variables: plan_variables(&configuration, environment),
         network: configuration.network,
         volumes: configuration.volumes,
         bindings,
-        variables: runtime_variables(environment),
         action: Action::Deploy,
         suspended: false,
     };
@@ -372,6 +358,62 @@ pub(super) async fn enqueue_with_artifacts(
         return queue(db, app, target, generation, Some(release), &plan).await;
     }
     queue(db, app, target, generation, None, &plan).await
+}
+
+/// The workload of `component` in `environment`, with its built image when
+/// it has a Git source.
+fn workload(
+    component: &super::configuration::Component,
+    environment: &super::configuration::Environment,
+    builds: &std::collections::BTreeMap<Uuid, super::git::Artifact>,
+) -> Result<Workload, Error> {
+    let overrides = environment.overrides.get(&component.id);
+    let override_image = overrides.and_then(|override_| override_.image.clone());
+    let artifact = if component.git.is_some() && override_image.is_none() {
+        Some(builds.get(&component.id).ok_or(Error::Conflict(
+            "The Git image is still waiting for a verified build",
+        ))?)
+    } else {
+        None
+    };
+    let image = match artifact {
+        Some(artifact) => {
+            Some(artifact.image.clone()).filter(|image| registry::built_reference(image).is_some())
+        }
+        None => override_image
+            .or_else(|| component.image.clone())
+            .or_else(|| {
+                component
+                    .postgres
+                    .as_ref()
+                    .map(super::postgres::Postgres::image)
+            })
+            .filter(|image| registry::reference(image).is_some()),
+    }
+    .ok_or(Error::Invalid("Every component needs a supported image"))?;
+    let replicas = overrides
+        .and_then(|override_| override_.replicas)
+        .unwrap_or(component.replicas);
+    if replicas > 20 {
+        return Err(Error::Invalid(
+            "OCI deployment supports at most 20 replicas per component",
+        ));
+    }
+    Ok(Workload {
+        id: component.id,
+        kind: component.kind,
+        image,
+        replicas,
+        cpu_millis: component.cpu_millis,
+        memory_mib: component.memory_mib,
+        readiness: component.readiness.clone(),
+        resolved: artifact.is_some(),
+        git_commit: artifact.map(|artifact| artifact.commit.clone()),
+        postgres: component
+            .postgres
+            .as_ref()
+            .map(super::postgres::Postgres::runtime),
+    })
 }
 
 pub(super) fn git_matches(

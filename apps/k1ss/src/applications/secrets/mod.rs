@@ -190,12 +190,16 @@ pub(super) async fn scoped(
         ))
 }
 
+/// The run-time bindings of `target` followed by `derived`, those the
+/// controller adds such as PostgreSQL passwords, at their current versions.
 pub(super) async fn resolve(
     db: &DatabaseTransaction,
     app: Uuid,
     target: &super::configuration::Environment,
+    derived: &[Binding],
 ) -> Result<Vec<Resolved>, Error> {
-    if target.runtime_bindings().next().is_some() {
+    let bindings = target.runtime_bindings().chain(derived).collect::<Vec<_>>();
+    if !bindings.is_empty() {
         let local = db.query_one_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             "SELECT 1 FROM cluster_nodes JOIN node_network USING (node_id)
@@ -209,7 +213,7 @@ pub(super) async fn resolve(
         }
     }
     let mut result = Vec::new();
-    for binding in target.runtime_bindings() {
+    for binding in bindings {
         let secret = scoped(db, app, target.id, binding.secret_id).await?;
         result.push(Resolved {
             component: binding.component_id,
@@ -232,8 +236,34 @@ pub(crate) async fn list(db: &impl ConnectionTrait, app: Uuid) -> Result<Vec<Met
         .collect())
 }
 
+impl Metadata {
+    pub(super) fn id(&self) -> Uuid {
+        self.id
+    }
+}
+
 pub(crate) async fn create(
     db: &DatabaseTransaction,
+    app: Uuid,
+    environment_id: Option<Uuid>,
+    name: String,
+    value: String,
+) -> Result<Metadata, Error> {
+    create_in(
+        db,
+        Path::new(crate::path::DATA_DIR),
+        app,
+        environment_id,
+        name,
+        value,
+    )
+    .await
+}
+
+/// [`create`], with the key kept in `directory`.
+pub(super) async fn create_in(
+    db: &DatabaseTransaction,
+    directory: &Path,
     app: Uuid,
     environment_id: Option<Uuid>,
     mut name: String,
@@ -261,8 +291,7 @@ pub(crate) async fn create(
     }
     let id = Uuid::new_v4();
     let can_initialize = secret::Entity::find().one(db).await?.is_none();
-    let key =
-        vault::key(Path::new(crate::path::DATA_DIR), can_initialize).map_err(|_| Error::Vault)?;
+    let key = vault::key(directory, can_initialize).map_err(|_| Error::Vault)?;
     let ciphertext = vault::encrypt(&key, &aad(id, app, environment_id, 1), value.into_bytes())
         .map_err(|_| Error::Vault)?;
     let model = secret::ActiveModel {
@@ -302,6 +331,9 @@ pub(crate) async fn rotate(
         .one(db)
         .await?
         .ok_or(Error::NotFound)?;
+    if super::postgres::password_in_use(db, app, id).await? {
+        return Err(Error::Conflict(super::postgres::IN_USE));
+    }
     if current.version != expected {
         return Err(Error::Conflict(
             "The secret changed. Reload before rotating.",
@@ -442,4 +474,24 @@ fn aad(id: Uuid, application: Uuid, environment: Option<Uuid>, version: i32) -> 
 
 fn now() -> DateTimeUtc {
     DateTimeUtc::from(std::time::SystemTime::now())
+}
+
+/// The plain value of a stored secret, read with the key in `directory`.
+/// Errors never carry the value.
+pub(super) fn plain_value(directory: &Path, secret: &secret::Model) -> Result<String, Error> {
+    let key = vault::key(directory, false).map_err(|_| Error::Vault)?;
+    vault::decrypt(
+        &key,
+        &aad(
+            secret.id,
+            secret.application_id,
+            secret.environment_id,
+            secret.version,
+        ),
+        &secret.ciphertext,
+    )
+    .ok()
+    .and_then(|encoded| STANDARD.decode(encoded).ok())
+    .and_then(|bytes| String::from_utf8(bytes).ok())
+    .ok_or(Error::Vault)
 }

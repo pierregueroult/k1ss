@@ -4,7 +4,7 @@ From **Delivery → Applications**, create an application and describe its workl
 
 ## Design and deploy
 
-1. Add a Service component for a Deployment, or a Stateful component for a StatefulSet. Choose a public Docker Hub image or configure a [Git source](repositories.md).
+1. Add a Service component for a Deployment, or a Stateful component for a StatefulSet. Choose a public Docker Hub image, configure a [Git source](repositories.md), or make it a [PostgreSQL database](#postgresql-databases).
 2. Configure replicas, CPU and memory, and an HTTP readiness check as needed.
 3. Attach a persistent volume to a Stateful component where required. Available storage depends on the target cluster. Keep data when retiring a workload.
 4. Add an internal endpoint and a directed network connection if another component needs access. k1ss generates Services and NetworkPolicies for the declared topology.
@@ -13,6 +13,16 @@ From **Delivery → Applications**, create an application and describe its workl
 The React Flow editor visualizes components, volumes, endpoints, and connections. It uses the application configuration and persists positions separately. Moving a node does not create a deployment. Use the configuration panels to edit runtime settings and save them for backend validation.
 
 Create secrets at application or environment scope and bind them to component environment variables. k1ss encrypts secret values at rest, exposes metadata through the application API, and injects values through Kubernetes Secrets. Use a target cluster with K3s secrets encryption enabled. Rotation reconciles the affected running environment.
+
+## PostgreSQL databases
+
+A PostgreSQL database is a Stateful component with a `postgres` block: a major version from 15 to 19 (18 is suggested), a database name and a user name, each 1 to 63 lowercase letters, digits or `_`, not starting with a digit. k1ss runs the official `postgres:<version>` image from Docker Hub, so the component has no image, no Git source and no readiness check of its own. It needs one replica and exactly one writable volume mounted at `/var/lib/postgresql/data`; the data lives in its `pgdata` subdirectory. Add an endpoint on TCP port 5432 for the components that connect to it.
+
+When you save a new database, k1ss generates a password of 32 letters and digits and stores it as an application secret named `<component> PostgreSQL password`, shared by every environment, then writes its ID in the configuration. The API never returns the value. Each environment keeps its own data in its own volume with the same password. You may instead name an existing application secret shared by every environment whose value uses only letters, digits and `.`, `_`, `~` or `-`, so that connection URLs carry it unescaped.
+
+The image creates the database and its user only on the first start, on an empty data directory. Once a database is saved, its version, database name, user and password secret cannot change, and its password cannot be rotated. To change them, remove the component and add a new one: the retained volume and the password secret stay in the application.
+
+At run time k1ss sets `POSTGRES_USER`, `POSTGRES_DB`, `PGDATA` and `POSTGRES_PASSWORD`, the last one from the Kubernetes Secret, so environment variables and secret bindings may not use these names on the component. The pod runs as the image's `postgres` account (user and group 999) under the `restricted` Pod Security level and is ready once `pg_isready` accepts connections on `127.0.0.1`. Like every secret, the password requires a K3s server on the controller.
 
 ## Public routes
 

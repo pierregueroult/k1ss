@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use sea_orm::{ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder};
 use serde_json::{Value, json};
@@ -91,7 +91,7 @@ pub(super) async fn reuse_images(
     let source = snapshot(db, baseline.application_id, baseline.revision).await?;
     for workload in &mut plan.workloads {
         if workload.git_commit.is_none()
-            && effective_image(&source, plan.environment, workload.id)
+            && effective_image(&source, plan.environment, workload.id).as_deref()
                 == Some(workload.image.as_str())
             && let Some(pinned) = previous
                 .workloads
@@ -117,7 +117,7 @@ async fn snapshot(
     Ok(serde_json::from_str(&model.snapshot)?)
 }
 
-fn effective_image(config: &Configuration, target: Uuid, component: Uuid) -> Option<&str> {
+fn effective_image(config: &Configuration, target: Uuid, component: Uuid) -> Option<Cow<'_, str>> {
     let item = config.components.iter().find(|item| item.id == component)?;
     config
         .environments
@@ -126,6 +126,12 @@ fn effective_image(config: &Configuration, target: Uuid, component: Uuid) -> Opt
         .and_then(|env| env.overrides.get(&component))
         .and_then(|value| value.image.as_deref())
         .or(item.image.as_deref())
+        .map(Cow::Borrowed)
+        .or_else(|| {
+            item.postgres
+                .as_ref()
+                .map(|postgres| Cow::Owned(postgres.image()))
+        })
 }
 
 pub(in crate::applications) fn effective(config: &Configuration, target: Uuid) -> Option<Value> {
@@ -133,10 +139,16 @@ pub(in crate::applications) fn effective(config: &Configuration, target: Uuid) -
     let workloads = config.components.iter().map(|component| {
         let replicas = environment.overrides.get(&component.id).and_then(|value| value.replicas)
             .unwrap_or(component.replicas);
-        (component.id, json!({
+        let mut workload = json!({
             "kind":component.kind,"replicas":replicas,"image":effective_image(config,target,component.id),
             "git":component.git,"cpu":component.cpu_millis,"memory":component.memory_mib,"probe":component.readiness
-        }))
+        });
+        // Absent before PostgreSQL components existed, so that older
+        // snapshots keep their identity.
+        if let Some(postgres) = &component.postgres {
+            workload["postgres"] = json!(postgres);
+        }
+        (component.id, workload)
     }).collect::<BTreeMap<_,_>>();
     let endpoints = config
         .network

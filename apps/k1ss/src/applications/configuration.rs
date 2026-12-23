@@ -34,6 +34,8 @@ pub(super) struct Component {
     pub(super) memory_mib: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) readiness: Option<Probe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) postgres: Option<super::postgres::Postgres>,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -89,6 +91,12 @@ pub(crate) enum InputKind {
 
 fn enabled() -> bool {
     true
+}
+
+impl Component {
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
 }
 
 impl Environment {
@@ -180,6 +188,7 @@ impl Configuration {
                 .retain(|_, value| value.image.is_some() || value.replicas.is_some());
         }
         super::routes::validate_hostnames(&self.environments)?;
+        super::postgres::validate(self)?;
         self.validate_volumes()
     }
 }
@@ -359,6 +368,28 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&effective)?,
             PRE_LOT3_EFFECTIVE.trim_end()
+        );
+        Ok(())
+    }
+
+    const PRE_LOT4_SNAPSHOT: &str = include_str!("testdata/pre-lot4-snapshot.json");
+    const PRE_LOT4_EFFECTIVE: &str = include_str!("testdata/pre-lot4-effective.json");
+
+    /// A snapshot saved before PostgreSQL components existed, with routes,
+    /// variables, bindings, endpoints and a volume, keeps its bytes and its
+    /// deployment identity.
+    #[test]
+    fn pre_lot4_snapshot_keeps_its_bytes_and_deployment_identity() -> anyhow::Result<()> {
+        let config: Configuration = serde_json::from_str(PRE_LOT4_SNAPSHOT)?;
+        assert!(config.components.iter().all(|item| item.postgres.is_none()));
+        let serialized = serde_json::to_string(&config)?;
+        assert_eq!(serialized, PRE_LOT4_SNAPSHOT.trim_end());
+        assert!(!serialized.contains("\"postgres\""));
+        let effective =
+            super::super::deployment::reconciliation::effective(&config, ENVIRONMENT.parse()?);
+        assert_eq!(
+            serde_json::to_string(&effective)?,
+            PRE_LOT4_EFFECTIVE.trim_end()
         );
         Ok(())
     }
