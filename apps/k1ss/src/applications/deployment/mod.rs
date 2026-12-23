@@ -1,4 +1,6 @@
 pub(super) mod exposure;
+#[cfg(test)]
+pub(crate) use exposure::record as record_routes;
 mod kubernetes;
 mod lifecycle;
 pub(super) mod networking;

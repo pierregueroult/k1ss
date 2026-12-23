@@ -567,12 +567,7 @@ mod tests {
         async fn send_routes(&self) -> Result<()> {
             let active = routes::active(&self.database, self.environment).await?;
             let last = self.operations().await?.pop().expect("an operation");
-            self.database
-                .execute_raw(Statement::from_sql_and_values(
-                    DbBackend::Sqlite,
-                    "UPDATE application_deployment_operations SET public_routes = ? WHERE id = ?",
-                    [serde_json::to_string(&active)?.into(), last.id.into()],
-                ))
+            crate::applications::deployment::record_routes(&self.database, last.id, &active)
                 .await?;
             Ok(())
         }
@@ -644,7 +639,7 @@ mod tests {
         }
 
         /// The routes the last operation was sent with, if any.
-        async fn sent(&self) -> Result<Option<Vec<routes::ActiveRoute>>> {
+        async fn sent(&self) -> Result<Option<Vec<serde_json::Value>>> {
             let last = self.operations().await?.pop().expect("an operation");
             let row = self
                 .database
@@ -660,6 +655,52 @@ mod tests {
                 .map(|routes| serde_json::from_str(&routes))
                 .transpose()?)
         }
+    }
+
+    #[tokio::test]
+    async fn routes_recorded_before_the_redirect_are_deployed_once_more() -> Result<()> {
+        let app = deployed_with_a_route().await?;
+        let resolver = FakeResolver::default();
+        let prober = FakeProber::default();
+        resolver.answer(Ok(&["203.0.113.10"]));
+        run_once(&app.database, &resolver, &prober).await?;
+        assert_eq!(app.operations().await?.len(), 2);
+        app.send_routes().await?;
+        let sent = app.sent().await?.expect("routes sent");
+        assert_eq!(sent[0]["revision"], 1, "recorded at the current revision");
+        app.finish("succeeded").await?;
+        run_once(&app.database, &resolver, &prober).await?;
+        assert_eq!(
+            app.operations().await?.len(),
+            2,
+            "the same routes at the same revision are not deployed again"
+        );
+
+        // A deployment made before the redirect recorded no revision.
+        let last = app.operations().await?.pop().expect("an operation");
+        let before = sent
+            .into_iter()
+            .map(|mut item| {
+                item.as_object_mut().expect("a route").remove("revision");
+                item
+            })
+            .collect::<Vec<_>>();
+        app.database
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Sqlite,
+                "UPDATE application_deployment_operations SET public_routes = ? WHERE id = ?",
+                [serde_json::to_string(&before)?.into(), last.id.into()],
+            ))
+            .await?;
+        run_once(&app.database, &resolver, &prober).await?;
+        let all = app.operations().await?;
+        assert_eq!(all.len(), 3, "deployed once more for the new objects");
+        assert_eq!(all[2].phase, "applying");
+        app.send_routes().await?;
+        app.finish("succeeded").await?;
+        run_once(&app.database, &resolver, &prober).await?;
+        assert_eq!(app.operations().await?.len(), 3, "and only once");
+        Ok(())
     }
 
     /// The route is served by a deployment that then failed.

@@ -132,7 +132,7 @@ pub(crate) fn remove(address: Ipv4Addr) -> Result<()> {
 /// `error: the server doesn't have a resource type "ingressroutetcp"`.
 /// `no matches for kind` is the same refusal when a kind is resolved from a
 /// manifest.
-fn crd_absent(stderr: &str) -> bool {
+pub(crate) fn crd_absent(stderr: &str) -> bool {
     stderr.contains("the server doesn't have a resource type")
         || stderr.contains("no matches for kind")
 }

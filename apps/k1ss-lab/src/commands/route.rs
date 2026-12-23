@@ -1,6 +1,7 @@
 //! `route-test`: makes the Agent VM a public entry, declares a domain, checks
 //! it against the lab DNS server, exposes the demo application over HTTPS with
-//! a Pebble certificate and checks each step, isolation included. The
+//! a Pebble certificate, redirects plain HTTP to it and checks each step,
+//! isolation included. The
 //! controller is driven through its HTTP API; the cluster, the lab DNS server
 //! and the HTTPS answers are inspected from the lab VMs.
 //!
@@ -60,7 +61,11 @@ const SERVE_LIMIT: Duration = Duration::from_secs(90);
 /// The controller probes the routes when it starts, then every 10 minutes:
 /// the test restarts it, so the first probe comes within this limit.
 const PROBE_LIMIT: Duration = Duration::from_secs(90);
-const CHECKS: usize = 9;
+const CHECKS: usize = 10;
+/// A path and query that the plain HTTP redirect must keep.
+const REDIRECTED: &str = "/reservations/suite?nuits=2&chambre=12";
+/// The Ingress that stands in for a cert-manager HTTP-01 solver.
+const SOLVER: &str = "k1ss-lab-acme-solver";
 /// The lab owner's sign-in through the passthrough waits out `Retry-After`
 /// at most this many times.
 const SIGN_IN_WAITS: usize = 2;
@@ -79,6 +84,17 @@ const PLAIN_BASE: &str = "http://127.0.0.1:5477";
 const KUBE: &str = r#"set -euo pipefail
 binary=$(/usr/local/libexec/k1ss/k1ss stage-k3s)
 kube() { "$binary" kubectl --kubeconfig /etc/k1ss/k3s/admin.yaml --server https://10.77.0.1:6443 "$@"; }
+"#;
+
+/// Requests `http://<host><target>` through `address` with `method` and
+/// prints the HTTP status and the redirect target, then the start of the
+/// body. curl does not follow the redirect.
+const PLAIN: &str = r#"host=$1 address=$2 method=$3 target=$4
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+curl -sS --max-time 10 -X "$method" --resolve "$host:80:$address" \
+    -o "$work/body" -w '%{http_code} %{redirect_url}\n' "http://$host$target"
+head -c 4096 "$work/body" 2> /dev/null || true
 "#;
 
 /// Fetches `https://<host>/` through `address` and prints the curl exit code
@@ -212,6 +228,8 @@ struct Resources<'run> {
     roles: Vec<(Uuid, String)>,
     records: BTreeSet<&'static str>,
     namespace: Option<String>,
+    /// The namespace of the stand-in HTTP-01 solver Ingress.
+    solver: Option<String>,
 }
 
 impl Drop for Resources<'_> {
@@ -257,6 +275,12 @@ impl Drop for Resources<'_> {
                 tls::set_address(self.lima, self.paths, record, &[]),
             );
         }
+        if let Some(namespace) = self.solver.take() {
+            outcome(
+                &format!("deleted the Ingress {SOLVER}"),
+                remove_solver(self.lima, self.paths, &namespace),
+            );
+        }
         if let Some(namespace) = self.namespace.take() {
             outcome(
                 &format!("deleted namespace {namespace}"),
@@ -291,6 +315,9 @@ impl Resources<'_> {
         }
         if let Some(namespace) = &self.namespace {
             println!("Kept namespace {namespace} and its probe pod");
+        }
+        if let Some(namespace) = &self.solver {
+            println!("Kept the Ingress {SOLVER} in {namespace}");
         }
     }
 
@@ -351,6 +378,7 @@ pub(super) fn run(lima: &Lima<'_>, paths: &Paths, keep: bool) -> Result<()> {
         roles: Vec::new(),
         records: BTreeSet::new(),
         namespace: None,
+        solver: None,
     };
     let outcome = checks(&lab, &mut resources);
     drop(resources);
@@ -555,7 +583,18 @@ fn checks(lab: &Lab, resources: &mut Resources<'_>) -> Result<()> {
         },
     )?;
 
-    check(5, "only the exposed component is reachable", || {
+    check(
+        5,
+        "plain HTTP redirected, HTTP-01 challenges excepted",
+        || {
+            let redirect = plain_redirect(lima, paths, agent)?;
+            let challenge =
+                solver_reached(lima, paths, resources, agent, &lab.namespace, &backend)?;
+            Ok((format!("{redirect}; {challenge}"), ()))
+        },
+    )?;
+
+    check(6, "only the exposed component is reachable", || {
         let namespace = format!("{NAMESPACE_PREFIX}{}", lab.run);
         resources.namespace = Some(namespace.clone());
         let isolated = isolation_from_namespace(lima, paths, &namespace, &lab.namespace, &backend)?;
@@ -576,7 +615,7 @@ fn checks(lab: &Lab, resources: &mut Resources<'_>) -> Result<()> {
         ))
     })?;
 
-    check(6, "hostname taken by a second application", || {
+    check(7, "hostname taken by a second application", || {
         let second = second_application(lab.cluster, &lab.run);
         match api.post::<Revision>("/applications", second) {
             Ok(created) => {
@@ -596,15 +635,15 @@ fn checks(lab: &Lab, resources: &mut Resources<'_>) -> Result<()> {
     })?;
 
     let mut limit = None;
-    check(7, "controller domain passed through Traefik", || {
+    check(8, "controller domain passed through Traefik", || {
         resources.grant(&lab.controller_node)?;
         let pod = poll("Traefik on the controller VM", ROLE_LIMIT, || {
             traefik_ready(lima, paths, CONTROLLER_NODE)
         })?;
         let relayed = tls::run_shared(lima, paths, |controller| {
             let relayed = relayed_sign_in(lima, paths, lab, controller)?;
-            // Check 8 needs the Controller to serve HTTPS too; it is reported
-            // after check 7.
+            // Check 9 needs the Controller to serve HTTPS too; it is reported
+            // after check 8.
             limit = Some(sign_in_limit(lima, paths, controller));
             Ok(relayed)
         })?;
@@ -614,30 +653,49 @@ fn checks(lab: &Lab, resources: &mut Resources<'_>) -> Result<()> {
         ))
     })?;
 
-    check(8, "sign-in limit behind the passthrough", || {
+    check(9, "sign-in limit behind the passthrough", || {
         let detail = limit.context("the check did not run")??;
         Ok((detail, ()))
     })?;
 
-    check(9, "route removal takes it down", || {
+    check(10, "route removal takes it down", || {
         edit_routes(api, demo, |routes| {
             routes.retain(|item| item["id"] != json!(route));
         })?;
         resources.route = None;
         let name = format!("route-{}", route.simple());
         poll(
-            "the Ingress and its TLS Secret to be removed",
+            "the Ingresses and the TLS Secret to be removed",
             ROUTE_LIMIT,
             || {
                 let left = kube(
                     lima,
                     paths,
-                    r#"kube -n "$1" get "ingress/$2" "secret/$2-tls" --ignore-not-found -o name"#,
+                    r#"kube -n "$1" get "ingress/$2" "ingress/$2-http" "secret/$2-tls" --ignore-not-found -o name"#,
                     &[&lab.namespace, &name],
                 )?;
                 Ok(left.is_empty().then_some(()))
             },
         )?;
+        let middleware = kube(
+            lima,
+            paths,
+            r#"routes=$(kube -n "$1" get ingresses -l k1ss.dev/resource=public-route -o name)
+middleware=$(kube -n "$1" get middlewares.traefik.io k1ss-https --ignore-not-found -o name)
+printf '%s|%s\n' "$([ -n "$routes" ] && echo routes)" "$middleware""#,
+            &[&lab.namespace],
+        )?;
+        let middleware = match middleware.split_once('|') {
+            Some(("", "")) => "Middleware k1ss-https deleted with the last route",
+            Some(("routes", kept)) if !kept.is_empty() => {
+                "Middleware k1ss-https kept for the other routes"
+            }
+            _ => bail!("Middleware k1ss-https outlived the last route: {middleware}"),
+        };
+        let plain = poll("plain HTTP to stop redirecting", SERVE_LIMIT, || {
+            let answer = plain(lima, paths, agent, "GET", "/")?;
+            Ok((answer.status == "404").then_some(answer))
+        })?;
         let refused = poll("the certificate to be withdrawn", SERVE_LIMIT, || {
             let fetched = fetch(lima, paths, HOSTNAME, agent, true)?;
             match fetched.exit {
@@ -659,7 +717,8 @@ fn checks(lab: &Lab, resources: &mut Resources<'_>) -> Result<()> {
         ensure!(listed.is_none(), "the API still lists the removed route");
         Ok((
             format!(
-                "{name} and {name}-tls deleted, trusted HTTPS fails (curl {}: {}), any certificate gets 404",
+                "{name}, {name}-http and {name}-tls deleted, {middleware}, http://{HOSTNAME}/ gets {}, trusted HTTPS fails (curl {}: {}), any certificate gets 404",
+                plain.status,
                 refused.exit,
                 refused
                     .error
@@ -938,6 +997,19 @@ fn sweep(lima: &Lima<'_>, paths: &Paths, api: &Api, demo: &Seeded) -> Result<()>
     for name in [CHECK_NAME, HOSTNAME] {
         tls::set_address(lima, paths, name, &[])?;
     }
+    let namespace = environment(&application.configuration, demo.environment)?["namespace"]
+        .as_str()
+        .context("The demo environment has no namespace")?;
+    let solver = kube(
+        lima,
+        paths,
+        r#"kube -n "$1" get "ingress/$2" --ignore-not-found -o name"#,
+        &[namespace, SOLVER],
+    )?;
+    if !solver.is_empty() {
+        remove_solver(lima, paths, namespace)?;
+        println!("Deleted the Ingress {SOLVER} left by an earlier run");
+    }
     let namespaces = kube(
         lima,
         paths,
@@ -954,7 +1026,7 @@ done"#,
 }
 
 /// Removes the `gateway` role from both lab VMs and waits until no node
-/// carries the label nor runs Traefik, so checks 1 and 7 start from scratch.
+/// carries the label nor runs Traefik, so checks 1 and 8 start from scratch.
 fn remove_gateways(lima: &Lima<'_>, paths: &Paths, api: &Api) -> Result<()> {
     for node in api.get::<Vec<Node>>("/fleet/nodes")? {
         let lab_vm = node.address == Some(CONTROLLER_ADDRESS) || node.hostname == AGENT;
@@ -1585,6 +1657,145 @@ fn limited(output: &str) -> Result<String> {
         "{} wrong passwords answered 401, the next 429 with Retry-After {seconds} and \"{text}\"",
         failures.len()
     ))
+}
+
+/// A plain HTTP answer seen through a public entry.
+struct Plain {
+    status: String,
+    location: String,
+    body: String,
+}
+
+/// Requests `http://<HOSTNAME><target>` through the public entry `address`.
+fn plain(
+    lima: &Lima<'_>,
+    paths: &Paths,
+    address: Ipv4Addr,
+    method: &str,
+    target: &str,
+) -> Result<Plain> {
+    let output = capture(
+        lima,
+        paths,
+        CONTROLLER,
+        PLAIN,
+        &[HOSTNAME, &address.to_string(), method, target],
+    )?;
+    let (head, body) = output.split_once('\n').unwrap_or((&output, ""));
+    let (status, location) = head.split_once(' ').unwrap_or((head, ""));
+    Ok(Plain {
+        status: status.to_owned(),
+        location: location.to_owned(),
+        body: body.to_owned(),
+    })
+}
+
+/// Checks that plain HTTP answers a `GET` with `301` and a `POST` with `308`,
+/// both to the same URL over HTTPS: Traefik's permanent redirect.
+fn plain_redirect(lima: &Lima<'_>, paths: &Paths, agent: Ipv4Addr) -> Result<String> {
+    let expected = format!("https://{HOSTNAME}{REDIRECTED}");
+    let get = poll("the plain HTTP redirect", SERVE_LIMIT, || {
+        let answer = plain(lima, paths, agent, "GET", REDIRECTED)?;
+        Ok((answer.status == "301").then_some(answer))
+    })
+    .with_context(|| format!("http://{HOSTNAME}{REDIRECTED} does not redirect"))?;
+    ensure!(
+        get.location == expected,
+        "GET redirected to {}, not {expected}",
+        get.location
+    );
+    let post = plain(lima, paths, agent, "POST", REDIRECTED)?;
+    ensure!(
+        post.status == "308" && post.location == expected,
+        "POST answered {} {}, not 308 {expected}",
+        post.status,
+        post.location
+    );
+    Ok(format!(
+        "http://{HOSTNAME}{REDIRECTED} answers GET {} and POST {} to {expected}",
+        get.status, post.status
+    ))
+}
+
+/// Stands in for a cert-manager v1.22 HTTP-01 solver: an Ingress of the same
+/// shape (no Traefik annotation, class `traefik`, the hostname, the path
+/// `/.well-known/acme-challenge/<token>` of type `ImplementationSpecific`),
+/// <https://github.com/cert-manager/cert-manager/blob/v1.22.0/pkg/issuer/acme/http/ingress.go>,
+/// pointing at the demo backend. Its path must reach the backend over plain
+/// HTTP while any other challenge path is redirected.
+fn solver_reached(
+    lima: &Lima<'_>,
+    paths: &Paths,
+    resources: &mut Resources<'_>,
+    agent: Ipv4Addr,
+    namespace: &str,
+    backend: &str,
+) -> Result<String> {
+    let (service, port) = backend
+        .split_once(':')
+        .context("Unexpected backend Service")?;
+    let port: u16 = port.parse().context("Unexpected backend port")?;
+    let token = Uuid::new_v4().simple().to_string();
+    let path = format!("/.well-known/acme-challenge/{token}");
+    let solver = json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "Ingress",
+        "metadata": {
+            "name": SOLVER,
+            "namespace": namespace,
+            "annotations": {"nginx.ingress.kubernetes.io/whitelist-source-range": "0.0.0.0/0,::/0"}
+        },
+        "spec": {
+            "ingressClassName": "traefik",
+            "rules": [{"host": HOSTNAME, "http": {"paths": [{
+                "path": path,
+                "pathType": "ImplementationSpecific",
+                "backend": {"service": {"name": service, "port": {"number": port}}}
+            }]}}]
+        }
+    });
+    resources.solver = Some(namespace.to_owned());
+    capture_input(
+        lima,
+        paths,
+        CONTROLLER,
+        &format!("{KUBE}kube apply -f - > /dev/null"),
+        &[],
+        solver.to_string().as_bytes(),
+    )?;
+    let reached = poll("the stand-in solver over plain HTTP", SERVE_LIMIT, || {
+        let answer = plain(lima, paths, agent, "GET", &path)?;
+        Ok((answer.status == "404" && answer.body.contains("nginx")).then_some(answer))
+    })
+    .context("the challenge path does not reach the solver backend")?;
+    let other = plain(
+        lima,
+        paths,
+        agent,
+        "GET",
+        "/.well-known/acme-challenge/unknown",
+    )?;
+    ensure!(
+        other.status == "301",
+        "a challenge path without solver answered {}, not the redirect",
+        other.status
+    );
+    remove_solver(lima, paths, namespace)?;
+    resources.solver = None;
+    Ok(format!(
+        "the solver path reached the backend ({} from nginx, no redirect), another challenge path got {}",
+        reached.status, other.status
+    ))
+}
+
+fn remove_solver(lima: &Lima<'_>, paths: &Paths, namespace: &str) -> Result<()> {
+    kube(
+        lima,
+        paths,
+        r#"kube -n "$1" delete "ingress/$2" --ignore-not-found > /dev/null"#,
+        &[namespace, SOLVER],
+    )
+    .map(drop)
 }
 
 /// Fetches `https://<host>/` through the public entry `address`.

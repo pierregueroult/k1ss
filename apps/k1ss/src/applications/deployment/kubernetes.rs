@@ -122,7 +122,10 @@ fn bootstrap(plan: &Plan) -> [Value; 6] {
                 {"apiGroups":["networking.k8s.io"],"resources":["networkpolicies"],"verbs":["get","create","patch"]},
                 {"apiGroups":["networking.k8s.io"],"resources":["ingresses"],"verbs":["get","list","create","patch","delete"]},
                 {"apiGroups":["networking.k8s.io"],"resources":["networkpolicies"],
-                    "resourceNames":[super::exposure::PUBLIC_ROUTES, super::exposure::ACME_SOLVERS],"verbs":["delete"]}
+                    "resourceNames":[super::exposure::PUBLIC_ROUTES, super::exposure::ACME_SOLVERS],"verbs":["delete"]},
+                {"apiGroups":["traefik.io"],"resources":["middlewares"],"verbs":["create"]},
+                {"apiGroups":["traefik.io"],"resources":["middlewares"],
+                    "resourceNames":[super::exposure::HTTPS_REDIRECT],"verbs":["get","patch","delete"]}
             ]
         }),
         json!({
@@ -501,6 +504,7 @@ mod tests {
         items.push(default_isolation(plan));
         items.extend(super::super::networking::policies(plan));
         items.extend(super::super::networking::endpoint_services(plan));
+        items.extend(super::super::exposure::middlewares(plan, routes));
         items.extend(super::super::exposure::ingresses(plan, routes));
         items.extend(super::super::exposure::policies(plan, routes));
         if !plan.volumes.is_empty() {
@@ -521,7 +525,8 @@ mod tests {
         assert_eq!(serde_json::to_string(&plan)?, PRE_LOT3_PLAN.trim_end());
         let mut expected: Vec<Value> = serde_json::from_str(PRE_LOT3_MANIFESTS)?;
         // The one change: the manager Role may manage the route Ingresses and
-        // delete the two route policies, so that removed routes are cleaned up.
+        // the redirect Middleware and delete the two route policies, so that
+        // removed routes are cleaned up.
         let role = expected
             .iter_mut()
             .find(|item| item["kind"] == "Role" && item["metadata"]["name"] == MANAGER)
@@ -535,6 +540,7 @@ mod tests {
             json!({"apiGroups":["networking.k8s.io"],"resources":["networkpolicies"],
             "resourceNames":["public-routes","acme-solvers"],"verbs":["delete"]}),
         );
+        rules.extend(redirect_rules());
         assert_eq!(objects(&plan, &[]), expected);
         Ok(())
     }
@@ -559,8 +565,18 @@ mod tests {
             "port": 8080, "service": "endpoint-a1b2c3d4e5f64a7b8c9d0e1f2a3b4c5d"
         }))?;
         let exposed = objects(&plan, &[route]);
-        assert_eq!(exposed.iter().filter(|item| takes_over(item)).count(), 6);
+        assert_eq!(exposed.iter().filter(|item| takes_over(item)).count(), 8);
         Ok(())
+    }
+
+    /// The Role rules that manage the redirect Middleware.
+    fn redirect_rules() -> [Value; 2] {
+        [
+            json!({"apiGroups":["traefik.io"],"resources":["middlewares"],
+                "verbs":["create"]}),
+            json!({"apiGroups":["traefik.io"],"resources":["middlewares"],
+                "resourceNames":["k1ss-https"],"verbs":["get","patch","delete"]}),
+        ]
     }
 
     #[test]
@@ -593,8 +609,35 @@ mod tests {
                 "hostname": "reservations.hotel-brumelonde.test", "path": "/"},
             "port": 8080, "service": "endpoint-a1b2c3d4e5f64a7b8c9d0e1f2a3b4c5d"
         }))?;
-        let expected: Vec<Value> = serde_json::from_str(PRE_LOT4_MANIFESTS)?;
-        assert_eq!(objects(&plan, &[route]), expected);
+        let mut expected: Vec<Value> = serde_json::from_str(PRE_LOT4_MANIFESTS)?;
+        // The one change: the plain HTTP redirect of the route, its
+        // Middleware before the Ingresses and the Role rules that manage it.
+        let rendered = objects(&plan, &[route]);
+        let role = expected
+            .iter_mut()
+            .find(|item| item["kind"] == "Role" && item["metadata"]["name"] == MANAGER)
+            .expect("manager Role");
+        role["rules"]
+            .as_array_mut()
+            .expect("rules")
+            .extend(redirect_rules());
+        let ingress = expected
+            .iter()
+            .position(|item| item["kind"] == "Ingress")
+            .expect("route Ingress");
+        let added = |kind: &str, name: &str| {
+            rendered
+                .iter()
+                .find(|item| item["kind"] == kind && item["metadata"]["name"] == name)
+                .cloned()
+                .expect("rendered")
+        };
+        expected.insert(
+            ingress + 1,
+            added("Ingress", "route-5bde05c7a0bb40a1b1b2beff7f7ec279-http"),
+        );
+        expected.insert(ingress, added("Middleware", "k1ss-https"));
+        assert_eq!(rendered, expected);
         Ok(())
     }
 
